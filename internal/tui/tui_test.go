@@ -678,3 +678,67 @@ func TestOverlaysUseAltScreenAndCompletionsKeepConstantHeight(t *testing.T) {
 		t.Fatal("expected Esc to return to primary buffer (AltScreen=false)")
 	}
 }
+
+func TestToolSummariesAndLiveTurnProgress(t *testing.T) {
+	now := time.Now()
+	c := newConversation(wire.Session{
+		SessionID: "ses_agy", Agent: "agy", RuntimeVersion: 2, Model: "default", CurrentTurnID: "t1",
+	})
+	// Active turn with Antigravity PascalCase tool payloads (read, edit, in-flight bash).
+	c.applySync(&api.Sync{
+		Session: c.session,
+		Turns:   []wire.Turn{{TurnID: "t1", Status: wire.TurnStatusActive, CreatedAt: now.Add(-12 * time.Second)}},
+		Items: []wire.TranscriptItem{
+			{Sequence: 1, Kind: wire.ItemKindUser, Payload: json.RawMessage(`{"text":"Fix the bug"}`), CreatedAt: now.Add(-12 * time.Second)},
+			{Sequence: 2, TurnID: "t1", Kind: wire.ItemKindToolCall, ToolCallID: "tc1", Payload: json.RawMessage(`{"kind":"read","arguments":{"Path":"/workspace/barad-cli/internal/tui/app.go","StartLine":10,"EndLine":50}}`), CreatedAt: now.Add(-10 * time.Second)},
+			{Sequence: 3, TurnID: "t1", Kind: wire.ItemKindToolResult, ToolCallID: "tc1", Payload: json.RawMessage(`{"status":"completed","result":"package tui\n"}`), CreatedAt: now.Add(-9 * time.Second)},
+			{Sequence: 4, TurnID: "t1", Kind: wire.ItemKindToolCall, ToolCallID: "tc2", Payload: json.RawMessage(`{"kind":"edit","arguments":{"Path":"/workspace/barad-cli/internal/tui/app.go","Target":"oldLine\n","Replacement":"newLine1\nnewLine2\n"}}`), CreatedAt: now.Add(-8 * time.Second)},
+			{Sequence: 5, TurnID: "t1", Kind: wire.ItemKindToolResult, ToolCallID: "tc2", Payload: json.RawMessage(`{"status":"completed","result":"ok"}`), CreatedAt: now.Add(-7 * time.Second)},
+			{Sequence: 6, TurnID: "t1", Kind: wire.ItemKindToolCall, ToolCallID: "tc3", Payload: json.RawMessage(`{"kind":"bash","arguments":{"CommandLine":"go test ./...","toolSummary":"Unit test execution"}}`), CreatedAt: now.Add(-4 * time.Second)},
+		},
+		TranscriptNextCursor: 6,
+	})
+
+	exs := c.exchanges()
+	if len(exs) != 1 || !exs[0].moving {
+		t.Fatalf("expected 1 moving exchange, got %+v", exs)
+	}
+
+	// 1. Live compact view collapses completed steps into an informative summary,
+	// shows the active tool with its summary, and shows "Running bash" in working line.
+	liveCompact := ansi.Strip(strings.Join(renderExchange(c, exs[0], 100, prefs.WorkFolded, 0, now, ""), "\n"))
+	if !strings.Contains(liveCompact, "2 steps: read app.go, edited app.go") {
+		t.Fatalf("expected informative completed-step summary during active turn:\n%s", liveCompact)
+	}
+	if !strings.Contains(liveCompact, "bash Unit test execution") {
+		t.Fatalf("expected active agy bash toolSummary during active turn:\n%s", liveCompact)
+	}
+	if !strings.Contains(liveCompact, "Running bash") {
+		t.Fatalf("expected phase-aware working line 'Running bash':\n%s", liveCompact)
+	}
+
+	// 2. Expanded view renders agy PascalCase read range, edit +2/-1 diff, and bash summary.
+	liveFull := ansi.Strip(strings.Join(renderExchange(c, exs[0], 100, prefs.WorkFull, 0, now, ""), "\n"))
+	if !strings.Contains(liveFull, "barad-cli/internal/tui/app.go:10–50") {
+		t.Fatalf("expected agy read Path + line range in expanded view:\n%s", liveFull)
+	}
+	if !strings.Contains(liveFull, "+2 −1") || !strings.Contains(liveFull, "- oldLine") || !strings.Contains(liveFull, "+ newLine2") {
+		t.Fatalf("expected agy Target/Replacement edit diff & counts:\n%s", liveFull)
+	}
+
+	// 3. Finished turn with <= 4 steps STILL collapses cleanly into 1 informative line in WorkFolded!
+	c.session.CurrentTurnID = ""
+	c.applySync(&api.Sync{
+		Session: c.session,
+		Turns:   []wire.Turn{{TurnID: "t1", Status: wire.TurnStatusCompleted, CreatedAt: now.Add(-12 * time.Second), CompletedAt: now}},
+		Items: []wire.TranscriptItem{
+			{Sequence: 7, TurnID: "t1", Kind: wire.ItemKindToolResult, ToolCallID: "tc3", Payload: json.RawMessage(`{"status":"completed","result":"ok"}`), CreatedAt: now.Add(-1 * time.Second)},
+			{Sequence: 8, TurnID: "t1", Kind: wire.ItemKindAssistant, Payload: json.RawMessage(`{"text":"All fixed!"}`), CreatedAt: now},
+		},
+		TranscriptNextCursor: 8,
+	})
+	doneCompact := ansi.Strip(strings.Join(renderExchange(c, c.exchanges()[0], 100, prefs.WorkFolded, 0, now, ""), "\n"))
+	if !strings.Contains(doneCompact, "▸ 3 steps: read app.go, edited app.go, ran 1 command") {
+		t.Fatalf("expected finished 3-step turn to collapse cleanly into informative summary:\n%s", doneCompact)
+	}
+}

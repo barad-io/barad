@@ -574,11 +574,20 @@ func readPayload(it wire.TranscriptItem) readItem {
 		_ = json.Unmarshal(it.Payload, &p)
 		if len(p.Arguments) > 0 {
 			if json.Unmarshal(p.Arguments, &r.args) != nil {
-				_ = json.Unmarshal(p.Arguments, &r.arrayArgs)
+				if json.Unmarshal(p.Arguments, &r.arrayArgs) != nil {
+					var rawStr string
+					if json.Unmarshal(p.Arguments, &rawStr) == nil && strings.TrimSpace(rawStr) != "" {
+						r.args = map[string]any{"input": rawStr}
+					}
+				}
 			}
 		}
-		if r.args == nil && r.arrayArgs == nil && p.RawArguments != "" {
-			r.args = map[string]any{"arguments": p.RawArguments}
+		if r.args == nil && r.arrayArgs == nil && strings.TrimSpace(p.RawArguments) != "" {
+			if json.Unmarshal([]byte(p.RawArguments), &r.args) != nil {
+				if json.Unmarshal([]byte(p.RawArguments), &r.arrayArgs) != nil {
+					r.args = map[string]any{"input": p.RawArguments}
+				}
+			}
 		}
 		r.kind = strings.ToLower(strings.TrimSpace(p.Kind))
 		if r.kind == "" {
@@ -889,7 +898,7 @@ func renderExchange(c *conversation, ex exchange, w int, work prefs.Work, frame 
 			if len(lines) > 0 && len(lines[len(lines)-1]) > 0 {
 				lines = append(lines, Line{})
 			}
-			lines = append(lines, renderWorkingLine(c, p, frame, now, cancelOn))
+			lines = append(lines, renderWorkingLine(c, ex, p, frame, now, cancelOn))
 		}
 	}
 
@@ -933,27 +942,80 @@ func renderRun(c *conversation, p part, last bool, w int, work prefs.Work, frame
 	}
 
 	var out []Line
-	// In compact mode on finished turns, show each tool call as a single crisp
-	// line if <= 4 calls, or fold into a clean summary line if longer (still
-	// inspectable in full with /tools or Ctrl+T).
-	if !working && work == prefs.WorkFolded && len(p.steps) > 4 {
-		label := fmt.Sprintf("▸ %d steps · %s (Ctrl+T or /tools to inspect)", calls, dur(took))
-		if calls == 0 {
+	// In compact (default) mode on finished turns, always fold the work run into
+	// a single informative summary line (still surfacing any failed step so errors
+	// are never hidden, and fully expandable via Ctrl+T or /tools).
+	if !working && work == prefs.WorkFolded {
+		summary := summarizeSteps(p.steps)
+		var label string
+		switch {
+		case calls == 0:
 			label = fmt.Sprintf("▸ thought · %s", dur(took))
+		case last && hasTurn && t.Status == wire.TurnStatusFailed:
+			label = fmt.Sprintf("▸ stopped after %s · %d %s (%s)", dur(took), calls, plural(calls, "step", "steps"), summary)
+		default:
+			label = fmt.Sprintf("▸ %d %s: %s · %s (Ctrl+T expand)", calls, plural(calls, "step", "steps"), summary, dur(took))
 		}
-		if last && hasTurn && t.Status == wire.TurnStatusFailed {
-			label = fmt.Sprintf("▸ stopped after %s · %d steps", dur(took), calls)
+		out = append(out, Line{S(ansi.Truncate(label, w, "…"), SFaint)})
+		for _, s := range p.steps {
+			if s.kind != "reasoning" && s.result != nil && readResult(s.result).failure(s.kind) != "" {
+				out = append(out, renderStep(s, false, w, prefs.WorkShown, frame)...)
+			}
 		}
-		return []Line{{S(label, SFaint)}}
+		return out
+	}
+
+	// During an active turn in compact (default) mode, keep progress clean and
+	// scannable: collapse completed steps into a single summary line, show any
+	// failed steps, and display live in-flight tools (or current thought snippet).
+	if working && work == prefs.WorkFolded {
+		var completed, active, failed []*step
+		var latestThought *step
+		for _, s := range p.steps {
+			if s.kind == "reasoning" {
+				if strings.TrimSpace(s.think) != "" {
+					latestThought = s
+				}
+				continue
+			}
+			if s.result == nil {
+				active = append(active, s)
+			} else {
+				completed = append(completed, s)
+				if readResult(s.result).failure(s.kind) != "" {
+					failed = append(failed, s)
+				}
+			}
+		}
+		if len(completed) > 0 {
+			lbl := fmt.Sprintf("  ▸ %d %s: %s  (Ctrl+T expand)", len(completed), plural(len(completed), "step", "steps"), summarizeSteps(completed))
+			out = append(out, Line{S(ansi.Truncate(lbl, w, "…"), SFaint)})
+		}
+		if len(failed) > 2 {
+			failed = failed[len(failed)-2:]
+		}
+		for _, s := range failed {
+			out = append(out, renderStep(s, false, w, prefs.WorkFolded, frame)...)
+		}
+		if len(active) > 0 {
+			const maxActive = 3
+			shown := active
+			if len(shown) > maxActive {
+				out = append(out, Line{S(fmt.Sprintf("  … +%d more tools running", len(shown)-maxActive), SFaint)})
+				shown = shown[len(shown)-maxActive:]
+			}
+			for _, s := range shown {
+				out = append(out, renderStep(s, true, w, prefs.WorkFolded, frame)...)
+			}
+		} else if latestThought != nil {
+			out = append(out, renderStep(latestThought, false, w, prefs.WorkFolded, frame)...)
+		}
+		return out
 	}
 
 	steps := p.steps
-	if working && work == prefs.WorkFolded && len(steps) > 6 {
-		out = append(out, Line{S(fmt.Sprintf("  … %d earlier steps", len(steps)-6), SFaint)})
-		steps = steps[len(steps)-6:]
-	}
-	for i, s := range steps {
-		running := working && i == len(steps)-1 && s.result == nil && s.kind != "reasoning"
+	for _, s := range steps {
+		running := working && s.result == nil && s.kind != "reasoning"
 		out = append(out, renderStep(s, running, w, work, frame)...)
 	}
 	return out
@@ -1080,12 +1142,28 @@ func renderStep(s *step, running bool, w int, work prefs.Work, frame int) []Line
 		under(diffLines...)
 		return out
 	case s.kind == "file_change":
-		if text != "" {
-			under(renderPatchLines(text, bodyW, work == prefs.WorkFull)...)
+		patch := text
+		if patch == "" && len(s.arrayArgs) > 0 {
+			var diffs []string
+			for _, item := range s.arrayArgs {
+				if m, ok := item.(map[string]any); ok {
+					if d, _ := m["diff"].(string); strings.TrimSpace(d) != "" {
+						diffs = append(diffs, strings.TrimRight(d, "\n"))
+					}
+				}
+			}
+			patch = strings.Join(diffs, "\n\n")
+		}
+		if patch != "" {
+			under(renderPatchLines(patch, bodyW, work == prefs.WorkFull)...)
 		}
 		return out
 	case s.kind == "write" && work == prefs.WorkFull:
-		if content, _ := s.args["content"].(string); content != "" {
+		content, _ := s.args["content"].(string)
+		if content == "" {
+			content, _ = s.args["Content"].(string)
+		}
+		if content != "" {
 			under(codeLines(content, filepath.Ext(target), bodyW)...)
 		}
 		return out
@@ -1169,9 +1247,15 @@ func renderEditDiff(args map[string]any, w int, full bool) []Line {
 		if oldT == "" {
 			oldT, _ = args["old_text"].(string)
 		}
+		if oldT == "" {
+			oldT, _ = args["Target"].(string)
+		}
 		newT, _ := args["new_string"].(string)
 		if newT == "" {
 			newT, _ = args["new_text"].(string)
+		}
+		if newT == "" {
+			newT, _ = args["Replacement"].(string)
 		}
 		emitPair(oldT, newT)
 	}
@@ -1204,9 +1288,26 @@ func renderPatchLines(text string, w int, full bool) []Line {
 	return out
 }
 
-func renderWorkingLine(c *conversation, p part, frame int, now time.Time, cancelOn string) Line {
+func renderWorkingLine(c *conversation, ex exchange, p part, frame int, now time.Time, cancelOn string) Line {
 	t, hasTurn := c.turns[p.turnID]
-	word := "Working"
+	var activeTools []*step
+	var writing bool
+	for _, ep := range ex.parts {
+		if ep.turnID != p.turnID {
+			continue
+		}
+		if ep.kind == partText && ep.live {
+			writing = true
+		}
+		if ep.kind == partRun {
+			for _, s := range ep.steps {
+				if s.kind != "reasoning" && s.result == nil {
+					activeTools = append(activeTools, s)
+				}
+			}
+		}
+	}
+	word := "Thinking"
 	switch {
 	case cancelOn == p.turnID || (hasTurn && t.CancelRequested):
 		word = "Stopping"
@@ -1214,6 +1315,12 @@ func renderWorkingLine(c *conversation, p part, frame int, now time.Time, cancel
 		word = "Waking workspace"
 	case hasTurn && t.Status == wire.TurnStatusCompacting:
 		word = "Compacting context"
+	case len(activeTools) == 1:
+		word = "Running " + activeTools[0].kind
+	case len(activeTools) > 1:
+		word = fmt.Sprintf("Running %d tools", len(activeTools))
+	case writing:
+		word = "Writing response"
 	}
 	l := Line{S(Spinner[frame%len(Spinner)]+" ", SAccent.Bold(true)), S(word, SText.Bold(true))}
 	if hasTurn && !t.CreatedAt.IsZero() {
@@ -1281,37 +1388,99 @@ func renderProposal(c *conversation, p part, w int, frame int) []Line {
 	return append([]Line{head}, ruled(body, edge)...)
 }
 
+func shortWorkspacePath(p string) string {
+	p = strings.TrimSpace(p)
+	if strings.HasPrefix(p, "/workspace/") && len(p) > len("/workspace/") {
+		return strings.TrimPrefix(p, "/workspace/")
+	}
+	return p
+}
+
+func numArg(args map[string]any, keys ...string) (int, bool) {
+	for _, k := range keys {
+		switch v := args[k].(type) {
+		case float64:
+			if v > 0 {
+				return int(v), true
+			}
+		case int:
+			if v > 0 {
+				return v, true
+			}
+		}
+	}
+	return 0, false
+}
+
 func toolSummary(s *step) string {
 	str := func(keys ...string) string {
 		for _, k := range keys {
-			if v, ok := s.args[k].(string); ok && v != "" {
-				return v
+			if v, ok := s.args[k].(string); ok && strings.TrimSpace(v) != "" {
+				return strings.TrimSpace(v)
 			}
 		}
 		return ""
 	}
 	switch s.kind {
-	case "web_search":
-		return str("query", "q")
-	case "bash", "shell", "exec":
-		return str("command", "cmd")
-	case "read", "write", "edit":
-		return str("file_path", "path")
+	case "web_search", "websearch", "search_web":
+		return str("query", "Query", "q", "input")
+	case "webfetch", "fetch":
+		return str("url", "Url", "URL", "input")
+	case "bash", "shell", "exec", "execute", "run_command":
+		return str("description", "toolSummary", "command", "CommandLine", "cmd", "input")
+	case "read", "read_file":
+		p := shortWorkspacePath(str("file_path", "target_file", "Path", "path", "notebook_path", "input"))
+		if p == "" {
+			return ""
+		}
+		if start, ok := numArg(s.args, "StartLine", "start_line", "offset"); ok {
+			if end, ok := numArg(s.args, "EndLine", "end_line"); ok && end >= start {
+				return fmt.Sprintf("%s:%d–%d", p, start, end)
+			}
+			if lim, ok := numArg(s.args, "limit"); ok {
+				return fmt.Sprintf("%s:%d–%d", p, start, start+lim-1)
+			}
+			return fmt.Sprintf("%s:%d+", p, start)
+		}
+		return p
+	case "write", "write_file", "edit", "edit_file", "notebookedit":
+		return shortWorkspacePath(str("file_path", "target_file", "Path", "path", "notebook_path", "input"))
+	case "glob", "grep", "search":
+		pat := str("pattern", "Pattern", "query", "Query", "input")
+		dir := shortWorkspacePath(str("path", "Path", "Directory", "SearchDirectory", "target_directory"))
+		if pat != "" && dir != "" {
+			return pat + " in " + dir
+		}
+		if pat != "" {
+			return pat
+		}
+		return dir
+	case "agent", "invoke_subagent":
+		return str("Role", "description", "Prompt", "prompt", "input")
+	case "skill":
+		return str("skill", "name", "input")
 	case "fs_list", "fs_read", "publish":
-		return str("path")
+		return shortWorkspacePath(str("path", "Path", "target_directory", "Directory", "input"))
 	case "file_change":
 		if len(s.arrayArgs) > 0 {
 			var files []string
 			for _, item := range s.arrayArgs {
 				if m, ok := item.(map[string]any); ok {
-					p, _ := m["path"].(string)
-					k, _ := m["kind"].(string)
-					if p != "" {
-						if k != "" {
-							files = append(files, p+" ("+k+")")
-						} else {
-							files = append(files, p)
-						}
+					p := shortWorkspacePath(fmt.Sprint(m["path"]))
+					if m["path"] == nil || p == "" {
+						continue
+					}
+					var k string
+					switch kv := m["kind"].(type) {
+					case string:
+						k = kv
+					case map[string]any:
+						k, _ = kv["type"].(string)
+					}
+					if k != "" {
+						files = append(files, p+" ("+k+")")
+					} else {
+						files = append(files, p)
 					}
 				}
 			}
@@ -1319,17 +1488,140 @@ func toolSummary(s *step) string {
 				return strings.Join(files, ", ")
 			}
 		}
-		return str("path", "file_path")
+		return shortWorkspacePath(str("path", "Path", "file_path", "input"))
 	}
-	if v := str("command", "file_path", "path", "query", "pattern", "url"); v != "" {
-		return v
+	if v := str("description", "toolSummary", "title", "command", "CommandLine", "file_path", "target_file", "Path", "path", "query", "Query", "pattern", "Pattern", "url", "Url", "name", "Role", "input"); v != "" {
+		return shortWorkspacePath(v)
+	}
+	var keys []string
+	for k := range s.args {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		if sv, ok := s.args[k].(string); ok {
+			sv = strings.TrimSpace(sv)
+			if sv != "" && !strings.Contains(sv, "\n") && len(sv) <= 120 {
+				return shortWorkspacePath(sv)
+			}
+		}
+	}
+	return ""
+}
+
+func plural(n int, one, many string) string {
+	if n == 1 {
+		return one
+	}
+	return many
+}
+
+// summarizeSteps produces a compact human-readable description of a group of
+// tool steps (e.g. "read 3 files, edited app.go, ran 2 commands").
+func summarizeSteps(steps []*step) string {
+	type bucket struct {
+		key    string
+		count  int
+		single string
+	}
+	order := []string{}
+	byKey := map[string]*bucket{}
+	add := func(key, single string) {
+		b, ok := byKey[key]
+		if !ok {
+			b = &bucket{key: key, single: single}
+			byKey[key] = b
+			order = append(order, key)
+		}
+		b.count++
+		if b.count > 1 {
+			b.single = ""
+		}
+	}
+	baseOf := func(s *step) string {
+		t := toolSummary(s)
+		if idx := strings.IndexByte(t, ':'); idx > 0 {
+			t = t[:idx]
+		}
+		if idx := strings.Index(t, " ("); idx > 0 {
+			t = t[:idx]
+		}
+		t = strings.TrimSpace(t)
+		if t == "" || strings.Contains(t, ",") {
+			return ""
+		}
+		return filepath.Base(t)
+	}
+	for _, s := range steps {
+		if s.kind == "reasoning" {
+			continue
+		}
+		switch s.kind {
+		case "read", "read_file", "fs_read":
+			add("read", baseOf(s))
+		case "edit", "edit_file", "file_change", "notebookedit":
+			add("edit", baseOf(s))
+		case "write", "write_file":
+			add("write", baseOf(s))
+		case "bash", "shell", "exec", "execute", "run_command":
+			add("bash", "")
+		case "grep", "glob", "search", "fs_list":
+			add("search", "")
+		case "web_search", "websearch", "search_web":
+			add("web", "")
+		case "webfetch", "fetch":
+			add("fetch", "")
+		case "screenshot":
+			add("shot", "")
+		case "agent", "invoke_subagent":
+			add("agent", "")
+		default:
+			add("other:"+s.kind, "")
+		}
 	}
 	var parts []string
-	for k, v := range s.args {
-		parts = append(parts, fmt.Sprintf("%s=%v", k, v))
+	for _, k := range order {
+		b := byKey[k]
+		switch k {
+		case "read":
+			if b.count == 1 && b.single != "" {
+				parts = append(parts, "read "+b.single)
+			} else {
+				parts = append(parts, fmt.Sprintf("read %d %s", b.count, plural(b.count, "file", "files")))
+			}
+		case "edit":
+			if b.count == 1 && b.single != "" {
+				parts = append(parts, "edited "+b.single)
+			} else {
+				parts = append(parts, fmt.Sprintf("edited %d %s", b.count, plural(b.count, "file", "files")))
+			}
+		case "write":
+			if b.count == 1 && b.single != "" {
+				parts = append(parts, "wrote "+b.single)
+			} else {
+				parts = append(parts, fmt.Sprintf("wrote %d %s", b.count, plural(b.count, "file", "files")))
+			}
+		case "bash":
+			parts = append(parts, fmt.Sprintf("ran %d %s", b.count, plural(b.count, "command", "commands")))
+		case "search":
+			parts = append(parts, fmt.Sprintf("%d %s", b.count, plural(b.count, "search", "searches")))
+		case "web":
+			parts = append(parts, fmt.Sprintf("%d %s", b.count, plural(b.count, "web search", "web searches")))
+		case "fetch":
+			parts = append(parts, fmt.Sprintf("fetched %d %s", b.count, plural(b.count, "page", "pages")))
+		case "shot":
+			parts = append(parts, fmt.Sprintf("%d %s", b.count, plural(b.count, "screenshot", "screenshots")))
+		case "agent":
+			parts = append(parts, fmt.Sprintf("%d %s", b.count, plural(b.count, "subagent", "subagents")))
+		default:
+			name := strings.TrimPrefix(k, "other:")
+			parts = append(parts, fmt.Sprintf("%d %s", b.count, name))
+		}
 	}
-	sort.Strings(parts)
-	return strings.Join(parts, " ")
+	if len(parts) > 3 {
+		parts = append(parts[:3], fmt.Sprintf("+%d more", len(parts)-3))
+	}
+	return strings.Join(parts, ", ")
 }
 
 func codeLines(content, ext string, w int) []Line {
@@ -1395,9 +1687,15 @@ func editCounts(args map[string]any) (add, del int) {
 	if oldT == "" {
 		oldT, _ = args["old_text"].(string)
 	}
+	if oldT == "" {
+		oldT, _ = args["Target"].(string)
+	}
 	newT, _ := args["new_string"].(string)
 	if newT == "" {
 		newT, _ = args["new_text"].(string)
+	}
+	if newT == "" {
+		newT, _ = args["Replacement"].(string)
 	}
 	countPair(oldT, newT)
 	return add, del
