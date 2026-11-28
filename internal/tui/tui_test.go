@@ -524,3 +524,42 @@ func TestTranscriptPgUpPgDnNavigation(t *testing.T) {
 		t.Fatal("expected Esc to exit transcript pager")
 	}
 }
+
+func TestSessionSwitchClearsScrollback(t *testing.T) {
+	a, _ := setupApp(t, Options{SessionQuery: "checkout"})
+	if a.conv == nil || a.conv.id != "ses_checkout" {
+		t.Fatalf("expected initial attach to ses_checkout, got %+v", a.conv)
+	}
+	if a.clearingScrollback {
+		t.Fatal("initial attach must not set clearingScrollback")
+	}
+	// Switching to a different session must gate flushCommitted until ClearScreen
+	// flushes, then flush cleanly once scrollbackClearedMsg arrives.
+	var other wire.Session
+	for _, s := range a.sessions {
+		if s.SessionID != a.conv.id {
+			other = s
+			break
+		}
+	}
+	if other.SessionID == "" {
+		t.Fatal("expected a second session in fakeapi")
+	}
+	cmd := a.attachSession(other)
+	if !a.clearingScrollback {
+		t.Fatal("expected clearingScrollback=true while switching sessions")
+	}
+	// Drive sync while clearingScrollback is still true -> header must wait.
+	runCmd(a, cmd)
+	if a.headerPrinted {
+		t.Fatal("flushCommitted must wait until scrollbackClearedMsg arrives")
+	}
+	// Once scrollbackClearedMsg arrives, clearingScrollback clears and header prints.
+	_, next := a.Update(scrollbackClearedMsg{id: other.SessionID})
+	if a.clearingScrollback {
+		t.Fatal("expected scrollbackClearedMsg to clear clearingScrollback")
+	}
+	if !a.headerPrinted || next == nil {
+		t.Fatalf("expected flushCommitted to print new session header after clear (headerPrinted=%v, next=%v)", a.headerPrinted, next != nil)
+	}
+}

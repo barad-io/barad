@@ -75,12 +75,14 @@ type app struct {
 	status              statusTracker
 
 	// Active session + primary-buffer scrollback state.
-	conv              *conversation
-	flushed           int  // settled exchanges already printed via tea.Println
-	headerPrinted     bool // whether the attached session header divider was printed
-	lastActiveTurnID  string
-	cancelRequestedOn string
-	lastCtrlC         time.Time
+	conv               *conversation
+	everAttached       bool // whether any session has been attached in this run
+	clearingScrollback bool // wait for ClearScreen's FPS flush before next tea.Println
+	flushed            int  // settled exchanges already printed via tea.Println
+	headerPrinted      bool // whether the attached session header divider was printed
+	lastActiveTurnID   string
+	cancelRequestedOn  string
+	lastCtrlC          time.Time
 
 	// Composer & overlays.
 	comp       Editor
@@ -171,8 +173,9 @@ func (a *app) follow(ctx context.Context, p *tea.Program) {
 // ---------------------------------------------------------------- messages
 
 type (
-	tickMsg   time.Time
-	onlineMsg struct {
+	tickMsg              time.Time
+	scrollbackClearedMsg struct{ id string }
+	onlineMsg            struct {
 		online bool
 		err    error
 	}
@@ -343,6 +346,13 @@ func (a *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			cmds = append(cmds, c)
 		}
 		return a, tea.Batch(cmds...)
+
+	case scrollbackClearedMsg:
+		if a.conv != nil && a.conv.id == msg.id {
+			a.clearingScrollback = false
+			return a, a.flushCommitted()
+		}
+		return a, nil
 
 	case onlineMsg:
 		wasOffline := !a.online
@@ -782,7 +792,7 @@ func (a *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			a.flushed = 0
 			a.headerPrinted = false
 			a.ov = &pickerOverlay{}
-			cmds = append(cmds, a.status.clear())
+			cmds = append(cmds, clearTerminalScrollback(), a.status.clear())
 		}
 		if msg.relist {
 			cmds = append(cmds, a.list())
@@ -989,36 +999,37 @@ func (a *app) View() tea.View {
 
 	// 1. Live active/unflushed exchange (streaming text, active tools, spinner).
 	if a.conv != nil {
-		if !a.conv.initialized {
+		if !a.conv.initialized || a.clearingScrollback {
 			sections = append(sections, "", Line{S("  "+Spinner[a.frame%len(Spinner)]+" Loading conversation…", SMuted)}.Paint(nil, 0))
-		}
-		if a.conv.loadingOlder {
-			sections = append(sections, "", Line{S("  "+Spinner[a.frame%len(Spinner)]+" Loading earlier history…", SMuted)}.Paint(nil, 0))
-		}
-		exs := a.conv.exchanges()
-		start := min(a.flushed, len(exs))
-		for i := start; i < len(exs); i++ {
-			if i > 0 || a.flushed > 0 || a.headerPrinted {
-				sections = append(sections, "")
+		} else {
+			if a.conv.loadingOlder {
+				sections = append(sections, "", Line{S("  "+Spinner[a.frame%len(Spinner)]+" Loading earlier history…", SMuted)}.Paint(nil, 0))
 			}
-			rendered := renderExchange(a.conv, exs[i], w, a.prefs.Work, a.frame, a.now, a.cancelRequestedOn)
-			sections = append(sections, rendered...)
-		}
-		// Auth Gate / legacy notices.
-		if a.conv.session.AuthRequired() {
-			sections = append(sections, "", Line{
-				S("⚠ ", SWarn.Bold(true)),
-				S("Sign-in required for "+harnessLabel(a.conv.session.HarnessID())+" — run ", SWarn),
-				S("/login", SAccent.Bold(true)),
-				S(" to authenticate and run queued prompts", SWarn),
-			}.Paint(nil, 0))
-		} else if !a.conv.session.IsV2() {
-			sections = append(sections, "", Line{
-				S("ℹ ", SAgent),
-				S("Legacy read-only session — run ", SMuted),
-				S("/continue", SAccent.Bold(true)),
-				S(" to continue in a new v2 session", SMuted),
-			}.Paint(nil, 0))
+			exs := a.conv.exchanges()
+			start := min(a.flushed, len(exs))
+			for i := start; i < len(exs); i++ {
+				if i > 0 || a.flushed > 0 || a.headerPrinted {
+					sections = append(sections, "")
+				}
+				rendered := renderExchange(a.conv, exs[i], w, a.prefs.Work, a.frame, a.now, a.cancelRequestedOn)
+				sections = append(sections, rendered...)
+			}
+			// Auth Gate / legacy notices.
+			if a.conv.session.AuthRequired() {
+				sections = append(sections, "", Line{
+					S("⚠ ", SWarn.Bold(true)),
+					S("Sign-in required for "+harnessLabel(a.conv.session.HarnessID())+" — run ", SWarn),
+					S("/login", SAccent.Bold(true)),
+					S(" to authenticate and run queued prompts", SWarn),
+				}.Paint(nil, 0))
+			} else if !a.conv.session.IsV2() {
+				sections = append(sections, "", Line{
+					S("ℹ ", SAgent),
+					S("Legacy read-only session — run ", SMuted),
+					S("/continue", SAccent.Bold(true)),
+					S(" to continue in a new v2 session", SMuted),
+				}.Paint(nil, 0))
+			}
 		}
 	}
 
@@ -1069,7 +1080,7 @@ func (a *app) windowTitle() string {
 // primary scrollback via tea.Println so native scroll, selection, and copy work
 // seamlessly without ever fighting the terminal emulator or multiplexer.
 func (a *app) flushCommitted() tea.Cmd {
-	if a.conv == nil || !a.conv.initialized || a.transcript != nil {
+	if a.conv == nil || !a.conv.initialized || a.transcript != nil || a.clearingScrollback {
 		return nil
 	}
 	var lines []string
@@ -1125,9 +1136,22 @@ func printlnChunked(lines []string, termH int) tea.Cmd {
 
 // ---------------------------------------------------------------- actions & API calls
 
+// clearTerminalScrollback erases both the visible screen (CSI 2 J) and the
+// terminal scrollback buffer (CSI 3 J), homes the cursor (CSI H), and resets
+// Bubble Tea's renderer state so switching sessions starts from a clean slate.
+func clearTerminalScrollback() tea.Cmd {
+	return tea.Sequence(
+		tea.Raw("\x1b[2J\x1b[3J\x1b[H"),
+		tea.ClearScreen,
+	)
+}
+
 func (a *app) attachSession(s wire.Session) tea.Cmd {
+	switching := a.everAttached && (a.conv == nil || a.conv.id != s.SessionID)
+	a.everAttached = true
 	a.conv = newConversation(s)
 	a.transcript = nil
+	a.clearingScrollback = switching
 	a.flushed = 0
 	a.headerPrinted = false
 	a.lastActiveTurnID = s.CurrentTurnID
@@ -1137,7 +1161,17 @@ func (a *app) attachSession(s wire.Session) tea.Cmd {
 		p.LastSession = s.SessionID
 		p.Read([]wire.Session{s})
 	})
-	return tea.Batch(a.syncConv(a.conv), a.status.emit(a.conv))
+	cmds := []tea.Cmd{a.syncConv(a.conv), a.status.emit(a.conv)}
+	if switching {
+		sid := s.SessionID
+		// Let Bubble Tea's 60Hz FPS renderer flush ClearScreen before the new
+		// session's tea.Println chunks write into the fresh scrollback.
+		cmds = append(cmds, tea.Sequence(
+			clearTerminalScrollback(),
+			tea.Tick(35*time.Millisecond, func(time.Time) tea.Msg { return scrollbackClearedMsg{id: sid} }),
+		))
+	}
+	return tea.Batch(cmds...)
 }
 
 func (a *app) resolveStartupSession() (wire.Session, bool) {
