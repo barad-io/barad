@@ -2,6 +2,7 @@ package tui
 
 import (
 	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -100,6 +101,8 @@ func press(s string) tea.KeyPressMsg {
 		return tea.KeyPressMsg{Code: 'r', Mod: tea.ModCtrl}
 	case "ctrl+c":
 		return tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl}
+	case "ctrl+d":
+		return tea.KeyPressMsg{Code: 'd', Mod: tea.ModCtrl}
 	}
 	r := []rune(s)
 	return tea.KeyPressMsg{Code: r[0], Text: s}
@@ -744,5 +747,56 @@ func TestToolSummariesAndLiveTurnProgress(t *testing.T) {
 	doneCompact := ansi.Strip(strings.Join(renderExchange(c, c.exchanges()[0], 100, prefs.WorkFolded, 0, now, ""), "\n"))
 	if !strings.Contains(doneCompact, "▸ 3 steps: read app.go, edited app.go, ran 1 command") {
 		t.Fatalf("expected finished 3-step turn to collapse cleanly into informative summary:\n%s", doneCompact)
+	}
+}
+
+func TestCtrlDQuitsAndCtrlCDoesNotQuit(t *testing.T) {
+	a, _ := setupApp(t, Options{SessionQuery: "checkout"})
+
+	// Ctrl+C clears composer input first, and on empty input flashes hint instead of quitting.
+	typeStr(a, "draft")
+	_, cmd := a.Update(press("ctrl+c"))
+	if a.comp.Value() != "" {
+		t.Fatalf("expected Ctrl+C to clear input, got %q", a.comp.Value())
+	}
+	if cmd != nil {
+		t.Fatal("Ctrl+C on non-empty input must not return quit cmd")
+	}
+	_, cmd = a.Update(press("ctrl+c"))
+	if cmd != nil {
+		t.Fatal("Ctrl+C on empty input must not quit barad")
+	}
+	if !strings.Contains(a.toast, "Ctrl+D") {
+		t.Fatalf("expected Ctrl+C hint to mention Ctrl+D, got %q", a.toast)
+	}
+
+	// Ctrl+D returns tea.Quit (wrapped in batch with status clear).
+	_, quitCmd := a.Update(press("ctrl+d"))
+	if quitCmd == nil {
+		t.Fatal("expected Ctrl+D to return quit command")
+	}
+	var sawQuit bool
+	var walk func(tea.Cmd)
+	walk = func(c tea.Cmd) {
+		if c == nil {
+			return
+		}
+		m := c()
+		if _, ok := m.(tea.QuitMsg); ok {
+			sawQuit = true
+			return
+		}
+		rv := reflect.ValueOf(m)
+		if rv.IsValid() && rv.Kind() == reflect.Slice && rv.Type().Elem() == reflect.TypeOf((tea.Cmd)(nil)) {
+			for i := 0; i < rv.Len(); i++ {
+				if sub, ok := rv.Index(i).Interface().(tea.Cmd); ok {
+					walk(sub)
+				}
+			}
+		}
+	}
+	walk(quitCmd)
+	if !sawQuit {
+		t.Fatal("expected Ctrl+D command to emit tea.QuitMsg")
 	}
 }

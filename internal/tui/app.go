@@ -84,7 +84,6 @@ type app struct {
 	headerPrinted        bool // whether the attached session header divider was printed
 	lastActiveTurnID     string
 	cancelRequestedOn    string
-	lastCtrlC            time.Time
 
 	// Composer & overlays.
 	comp       Editor
@@ -930,29 +929,33 @@ func (a *app) handleKey(k tea.KeyPressMsg) tea.Cmd {
 		}
 		return a.openPicker("")
 	}
-	// Global Ctrl+C handling: close transcript pager / overlay, stop turn, clear input, or quit on double press.
+	// Global Ctrl+D quits barad cleanly.
+	if ks == "ctrl+d" {
+		return a.quit()
+	}
+	// Global Ctrl+C cancels/clears without quitting (use Ctrl+D or /quit to exit).
 	if ks == "ctrl+c" {
 		if a.transcript != nil {
 			return a.exitTranscriptPager()
 		}
 		if a.ov != nil {
 			if a.conv == nil {
-				return a.quit()
+				a.flash("Press Ctrl+D or Esc to quit", false)
+				return nil
 			}
 			a.ov = nil
 			return nil
 		}
-		if a.conv != nil && a.conv.session.CurrentTurnID != "" && a.comp.Value() == "" && a.now.Sub(a.lastCtrlC) > 2*time.Second {
-			a.lastCtrlC = a.now
+		if a.conv != nil && a.conv.session.CurrentTurnID != "" && a.comp.Value() == "" {
 			return a.cancelTurn()
 		}
 		if a.comp.Value() != "" {
 			a.comp.Reset()
-			a.lastCtrlC = a.now
-			a.flash("Cleared input (press Ctrl+C again to quit)", false)
+			a.flash("Cleared input", false)
 			return nil
 		}
-		return a.quit()
+		a.flash("Press Ctrl+D or /quit to exit", false)
+		return nil
 	}
 
 	if a.transcript != nil {

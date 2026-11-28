@@ -139,8 +139,6 @@ func (p *transcriptPager) Key(a *app, k tea.KeyPressMsg) tea.Cmd {
 		p.scroll = min(maxScroll, p.scroll+pageStep)
 	case "f", "space", " ":
 		p.scroll = min(maxScroll, p.scroll+pageStep)
-	case "ctrl+d":
-		p.scroll = min(maxScroll, p.scroll+halfStep)
 	case "up", "k":
 		if p.scroll > 0 {
 			p.scroll--

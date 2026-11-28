@@ -28,7 +28,7 @@ func (e *Editor) Key(k tea.KeyPressMsg, width int) (submit bool) {
 			e.Text = append(e.Text[:e.Pos-1], e.Text[e.Pos:]...)
 			e.Pos--
 		}
-	case "delete", "ctrl+d":
+	case "delete":
 		if e.Pos < len(e.Text) {
 			e.Text = append(e.Text[:e.Pos], e.Text[e.Pos+1:]...)
 		}

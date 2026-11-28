@@ -61,7 +61,7 @@ Signing in never asks for your password. `barad login` prints a short code such 
 | `/continue` | Continue a legacy read-only session into a new v2 session |
 | `/open` | Open the latest screenshot or attached image URL in your browser |
 | `/stop` | Gracefully stop the active turn |
-| `/quit` | Exit barad |
+| `/quit` (`Ctrl+D`) | Exit barad |
 
 ## Scriptable CLI
 
