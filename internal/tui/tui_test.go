@@ -619,6 +619,9 @@ func TestBackgroundSessionNotifications(t *testing.T) {
 	if !strings.Contains(persistedFooter, "1 unread") {
 		t.Fatalf("expected persistent unread badge in footer, got:\n%s", persistedFooter)
 	}
+	if !strings.HasPrefix(persistedFooter, "awake · ") {
+		t.Fatalf("expected VM/session state 'awake' at the leftmost edge of the status bar:\n%s", persistedFooter)
+	}
 	if strings.Index(persistedFooter, "awake") > strings.Index(persistedFooter, "1 unread") {
 		t.Fatalf("expected session state 'awake' on the left and Barad-wide '1 unread' on the right:\n%s", persistedFooter)
 	}

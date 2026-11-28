@@ -371,7 +371,7 @@ func (a *app) otherSessionsBadge(w int) Line {
 
 // renderFooter draws the single thin bottom status line:
 //
-//	left (this session):  session name · harness/model/effort (+fast) · ctx % · state
+//	left (this session):  state · session name · harness/model/effort (+fast) · ctx %
 //	right (barad-wide):   ● N unread · M running · offline
 //
 // Adapts gracefully down to narrow Rex/tmux splits (~32 cols).
@@ -433,37 +433,36 @@ func (a *app) renderFooter(w int) Line {
 	if len(right) > 0 {
 		availLeft = max(8, w-right.Width()-2)
 	}
-	stateTail := Line{S(" · ", SFaint), S(stateWord, stateSt)}
-	stateTailW := stateTail.Width()
+	stateHead := Line{S(stateWord, stateSt), S(" · ", SFaint)}
+	stateHeadW := stateHead.Width()
 
-	// Narrow mode (< 56 cols): show compact "name · harness · state".
+	// Narrow mode (< 56 cols): show compact "state · name · harness".
 	if w < 56 {
-		budget := max(6, availLeft-stateTailW)
+		budget := max(6, availLeft-stateHeadW)
 		compact := ansi.Truncate(name, max(6, budget/2), "…") + " · " + harness
 		if ctxStr != "" && ansi.StringWidth(compact)+len(" · ")+len(ctxStr) <= budget {
 			compact += " · " + ctxStr
 		}
-		left := append(Line{S(ansi.Truncate(compact, budget, "…"), SMuted)}, stateTail...)
+		left := append(append(Line{}, stateHead...), S(ansi.Truncate(compact, budget, "…"), SMuted))
 		if len(right) > 0 {
 			return spread(left, right, w)
 		}
 		return left
 	}
 
-	var left Line
-	// Allocate space cleanly between session name, spec, ctx %, and session state
-	// while keeping the session state intact on the left side.
+	left := append(Line{}, stateHead...)
+	// Allocate remaining space cleanly between session name, spec, and ctx %.
 	suffix := " · " + spec
 	if ctxStr != "" {
 		suffix += " · ctx " + ctxStr
 	}
-	budget := max(10, availLeft-stateTailW)
+	budget := max(10, availLeft-stateHeadW)
 	maxName := budget - ansi.StringWidth(suffix)
 	if maxName < 10 {
-		// Truncate spec if very long so name and state still stay readable.
+		// Truncate spec if very long so name still stays readable.
 		maxName = min(ansi.StringWidth(name), max(10, budget/3))
 		left = append(left, S(ansi.Truncate(name, maxName, "…"), SSec.Bold(true)))
-		rem := max(0, budget-left.Width())
+		rem := max(0, budget-(left.Width()-stateHeadW))
 		left = append(left, S(ansi.Truncate(suffix, rem, "…"), SFaint))
 	} else {
 		left = append(left, S(ansi.Truncate(name, maxName, "…"), SSec.Bold(true)))
@@ -476,7 +475,6 @@ func (a *app) renderFooter(w int) Line {
 			left = append(left, S(" · ctx "+ctxStr, ctxSt))
 		}
 	}
-	left = append(left, stateTail...)
 	if len(right) > 0 {
 		return spread(left, right, w)
 	}
