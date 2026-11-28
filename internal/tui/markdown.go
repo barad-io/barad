@@ -2,6 +2,9 @@ package tui
 
 import (
 	"fmt"
+	"net/url"
+	"path"
+	"regexp"
 	"strings"
 
 	"charm.land/lipgloss/v2"
@@ -272,23 +275,40 @@ func (r *mdRenderer) inline(n ast.Node, base lipgloss.Style) []Seg {
 				}
 			case *east.Strikethrough:
 				walk(c, st.Strikethrough(true))
-			case *ast.Link: // the label, and the address when it differs, both open it
-				url := string(c.Destination)
+			case *ast.Link: // file links show clean paths; web links keep label + OSC 8 address
+				dest := string(c.Destination)
+				if ref, ok := parseFileLink(dest); ok {
+					before := len(segs)
+					walk(c, st)
+					label := ""
+					for _, s := range segs[before:] {
+						label += s.Text
+					}
+					if fileLinkLabelRedundant(label, ref, dest) {
+						segs = append(segs[:before], S(ref.display, st.Foreground(Success)))
+					} else {
+						segs = append(segs, S(" ("+ref.display+")", SFaint))
+					}
+					break
+				}
 				before := len(segs)
-				walk(c, linked(st.Foreground(Agent).Underline(true), url))
+				walk(c, linked(st.Foreground(Agent).Underline(true), dest))
 				label := ""
 				for _, s := range segs[before:] {
 					label += s.Text
 				}
-				if url != "" && url != label {
-					segs = append(segs, S(" ("+url+")", linked(SFaint, url)))
+				if dest != "" && dest != label {
+					segs = append(segs, S(" ("+dest+")", linked(SFaint, dest)))
 				}
 			case *ast.AutoLink:
-				url := string(c.URL(r.src))
+				dest := string(c.URL(r.src))
 				if c.AutoLinkType == ast.AutoLinkEmail {
-					url = "mailto:" + url
+					dest = "mailto:" + dest
+				} else if ref, ok := parseFileLink(dest); ok {
+					segs = append(segs, S(ref.display, st.Foreground(Success)))
+					break
 				}
-				segs = append(segs, S(string(c.Label(r.src)), linked(st.Foreground(Agent).Underline(true), url)))
+				segs = append(segs, S(string(c.Label(r.src)), linked(st.Foreground(Agent).Underline(true), dest)))
 			case *ast.Image:
 				segs = append(segs, S("▣ "+string(c.Destination), SMuted))
 			case *ast.RawHTML:
@@ -424,4 +444,94 @@ func tokenStyle(t chroma.TokenType) lipgloss.Style {
 		return Fg(Danger)
 	}
 	return Fg(Text)
+}
+
+type fileLinkRef struct {
+	path    string
+	display string
+}
+
+var (
+	reScheme      = regexp.MustCompile(`(?i)^[a-z][a-z0-9+.-]*:`)
+	reFileScheme  = regexp.MustCompile(`(?i)^(?:file://(?:localhost)?|vscode://file)(/.*)$`)
+	reColonLine   = regexp.MustCompile(`^(.*?):(\d+(?:-\d+)?(?::\d+)?)$`)
+	reHashLine    = regexp.MustCompile(`(?i)^L(\d+)(?:C\d+)?(?:-L?(\d+)(?:C\d+)?)?$`)
+	reLineOnly    = regexp.MustCompile(`(?i)^(?:L\d+(?:C\d+)?(?:-L?\d+(?:C\d+)?)?|lines?\s+\d+(?:\s*[-–]\s*\d+)?)$`)
+	reLabelSuffix = regexp.MustCompile(`(?i)(?::\d+(?:-\d+)?(?::\d+)?|#L\d+(?:C\d+)?(?:-L?\d+(?:C\d+)?)?)$`)
+)
+
+// parseFileLink recognizes local/workspace file links (file:///, file://localhost/,
+// vscode://file/, /workspace/..., and relative file paths) and formats them as a
+// clean workspace-relative path with normalized :line / :start-end suffix.
+func parseFileLink(raw string) (fileLinkRef, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return fileLinkRef{}, false
+	}
+	target, frag, _ := strings.Cut(s, "#")
+	if target == "" || strings.Contains(target, "?") {
+		return fileLinkRef{}, false
+	}
+	if m := reFileScheme.FindStringSubmatch(target); m != nil {
+		target = m[1]
+	} else if reScheme.MatchString(target) || strings.HasPrefix(target, "//") {
+		return fileLinkRef{}, false
+	}
+
+	lineSuffix := ""
+	if m := reColonLine.FindStringSubmatch(target); m != nil && m[1] != "" {
+		target = m[1]
+		lineSuffix = ":" + m[2]
+	}
+
+	decoded, err := url.PathUnescape(target)
+	if err != nil {
+		decoded = target
+	}
+	trailingSlash := strings.HasSuffix(decoded, "/") && decoded != "/"
+	clean := path.Clean(decoded)
+	if clean == "." {
+		return fileLinkRef{}, false
+	}
+	if strings.HasPrefix(clean, "/workspace/") {
+		clean = strings.TrimPrefix(clean, "/workspace/")
+	}
+	if trailingSlash && !strings.HasSuffix(clean, "/") {
+		clean += "/"
+	}
+
+	suffix := lineSuffix
+	if frag != "" {
+		if m := reHashLine.FindStringSubmatch(frag); m != nil {
+			if m[2] != "" {
+				suffix = ":" + m[1] + "-" + m[2]
+			} else {
+				suffix = ":" + m[1]
+			}
+		} else if suffix == "" {
+			suffix = "#" + frag
+		}
+	}
+
+	return fileLinkRef{path: clean, display: clean + suffix}, true
+}
+
+func fileLinkLabelRedundant(label string, ref fileLinkRef, rawURL string) bool {
+	clean := strings.TrimSpace(label)
+	clean = strings.Trim(clean, "`")
+	clean = strings.TrimSpace(clean)
+	if clean == "" || clean == rawURL || clean == ref.display || clean == ref.path {
+		return true
+	}
+	if reLineOnly.MatchString(clean) {
+		return true
+	}
+	noLine := strings.TrimPrefix(reLabelSuffix.ReplaceAllString(clean, ""), "./")
+	if noLine == "" {
+		return true
+	}
+	if noLine == ref.path || strings.HasSuffix(ref.path, "/"+noLine) {
+		return true
+	}
+	return false
 }

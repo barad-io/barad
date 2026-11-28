@@ -942,3 +942,98 @@ func TestMarkdownWrapsCodeBlocksQuotesAndTables(t *testing.T) {
 		}
 	}
 }
+
+func TestMarkdownFileLinksRenderCleanPaths(t *testing.T) {
+	cases := []struct {
+		name    string
+		md      string
+		want    string
+		notWant []string
+	}{
+		{
+			name:    "agy file URL with basename label",
+			md:      "Updated [composer.go](file:///workspace/barad-cli/internal/tui/composer.go).",
+			want:    "Updated barad-cli/internal/tui/composer.go.",
+			notWant: []string{"file://", "/workspace/"},
+		},
+		{
+			name:    "agy file URL with line range fragment",
+			md:      "See [markdown.go](file:///workspace/barad-cli/internal/tui/markdown.go#L10-L20).",
+			want:    "See barad-cli/internal/tui/markdown.go:10-20.",
+			notWant: []string{"file://", "#L10"},
+		},
+		{
+			name:    "agy file URL with line-only label",
+			md:      "Check [L959](file:///workspace/barad-cli/internal/tui/transcript.go#L959).",
+			want:    "Check barad-cli/internal/tui/transcript.go:959.",
+			notWant: []string{"file://", "L959"},
+		},
+		{
+			name:    "agy file URL with code-span relative label",
+			md:      "Edited [`web/styles.css`](file:///workspace/barad/web/styles.css).",
+			want:    "Edited barad/web/styles.css.",
+			notWant: []string{"file://", "(barad/"},
+		},
+		{
+			name:    "agy file URL with descriptive prose label",
+			md:      "Look at [the markdown renderer](file:///workspace/barad-cli/internal/tui/markdown.go#L263).",
+			want:    "Look at the markdown renderer (barad-cli/internal/tui/markdown.go:263).",
+			notWant: []string{"file://", "/workspace/"},
+		},
+		{
+			name:    "non-workspace file URL strips scheme",
+			md:      "Read [environment.md](file:///etc/barad/environment.md).",
+			want:    "Read /etc/barad/environment.md.",
+			notWant: []string{"file://"},
+		},
+		{
+			name:    "file localhost and vscode file URLs",
+			md:      "Both [a.md](file://localhost/workspace/a.md) and [app.go](vscode://file/workspace/app.go:12).",
+			want:    "Both a.md and app.go:12.",
+			notWant: []string{"file://", "vscode://"},
+		},
+		{
+			name:    "autolink file URL",
+			md:      "Path: <file:///workspace/barad/web/app.js#L42>",
+			want:    "Path: barad/web/app.js:42",
+			notWant: []string{"file://"},
+		},
+		{
+			name:    "codex workspace path with line suffix",
+			md:      "See [app.js](/workspace/barad/web/app.js:12:3).",
+			want:    "See barad/web/app.js:12:3.",
+			notWant: []string{"/workspace/"},
+		},
+		{
+			name:    "percent encoded colon stays part of filename",
+			md:      "Open [report:12](file:///workspace/report%3A12).",
+			want:    "Open report:12.",
+			notWant: []string{"file://", "%3A"},
+		},
+		{
+			name:    "normal web link preserved",
+			md:      "Docs at [Barad](https://barad.io/docs).",
+			want:    "Docs at Barad (https://barad.io/docs).",
+			notWant: nil,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			lines := Markdown(tc.md, 120)
+			var out []string
+			for _, l := range lines {
+				out = append(out, ansi.Strip(l.Paint(nil, 0)))
+			}
+			got := strings.Join(out, "\n")
+			if got != tc.want {
+				t.Fatalf("Markdown(%q) =\n  %q\nwant:\n  %q", tc.md, got, tc.want)
+			}
+			for _, bad := range tc.notWant {
+				if strings.Contains(got, bad) {
+					t.Fatalf("Markdown(%q) unexpectedly contained %q: %q", tc.md, bad, got)
+				}
+			}
+		})
+	}
+}
