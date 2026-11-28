@@ -76,7 +76,6 @@ type app struct {
 
 	// Active session + primary-buffer scrollback state.
 	conv                 *conversation
-	everAttached         bool // whether any session has been attached in this run
 	wasAltScreen         bool // AltScreen state at the start of the current Update call
 	awaitingAltExit      bool // wait for AltScreen exit before primary tea.Println
 	pendingClearAfterAlt bool // defer clearTerminalScrollback until back on primary screen
@@ -1228,11 +1227,10 @@ func clearTerminalScrollback() tea.Cmd {
 }
 
 func (a *app) attachSession(s wire.Session) tea.Cmd {
-	switching := a.everAttached && (a.conv == nil || a.conv.id != s.SessionID)
-	a.everAttached = true
+	shouldClear := a.conv == nil || a.conv.id != s.SessionID
 	a.conv = newConversation(s)
 	a.transcript = nil
-	a.clearingScrollback = switching
+	a.clearingScrollback = shouldClear
 	a.flushed = 0
 	a.headerPrinted = false
 	a.lastActiveTurnID = s.CurrentTurnID
@@ -1243,7 +1241,7 @@ func (a *app) attachSession(s wire.Session) tea.Cmd {
 		p.Read([]wire.Session{s})
 	})
 	cmds := []tea.Cmd{a.syncConv(a.conv), a.status.emit(a.conv)}
-	if switching {
+	if shouldClear {
 		if a.wasAltScreen && !a.inAltScreen() {
 			// Wait for Bubble Tea to exit AltScreen back to primary buffer before
 			// emitting CSI 2J + CSI 3J so we clear the primary scrollback.

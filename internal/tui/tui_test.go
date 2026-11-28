@@ -27,6 +27,10 @@ func setupApp(t *testing.T, opts Options) (*app, *fakeapi.API) {
 	a.w, a.h = 100, 32
 	// Drive initial commands synchronously.
 	runCmd(a, a.list())
+	if a.conv != nil && a.clearingScrollback {
+		_, next := a.Update(scrollbackClearedMsg{id: a.conv.id})
+		runCmd(a, next)
+	}
 	runCmd(a, a.loadAgents())
 	runCmd(a, a.loadProjects())
 	return a, f
@@ -531,7 +535,7 @@ func TestSessionSwitchClearsScrollback(t *testing.T) {
 		t.Fatalf("expected initial attach to ses_checkout, got %+v", a.conv)
 	}
 	if a.clearingScrollback {
-		t.Fatal("initial attach must not set clearingScrollback")
+		t.Fatal("expected initial scrollback clear to have finished in setupApp")
 	}
 	// Switching to a different session must gate flushCommitted until ClearScreen
 	// flushes, then flush cleanly once scrollbackClearedMsg arrives.
