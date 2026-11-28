@@ -72,7 +72,7 @@ func (r *mdRenderer) block(n ast.Node, width int) []Line {
 		return CodeBlock(r.lines(n), "", width)
 	case *ast.Blockquote:
 		var out []Line
-		for _, l := range r.blocks(n, width-2) {
+		for _, l := range r.blocks(n, max(8, width-2)) {
 			out = append(out, append(Line{S("▎ ", Fg(BorderDefault))}, quiet(l)...))
 		}
 		return out
@@ -193,18 +193,30 @@ func (r *mdRenderer) table(n *east.Table, width int) []Line {
 	}
 	var out []Line
 	for ri, row := range rows {
-		var l Line
+		wrapped := make([][]Line, cols)
+		maxH := 1
 		for i := 0; i < cols; i++ {
-			if i > 0 {
-				l = append(l, S(" │ ", Fg(BorderDefault)))
+			if i < len(row) && len(row[i]) > 0 {
+				wrapped[i] = Wrap(row[i], widths[i])
+			} else {
+				wrapped[i] = []Line{{}}
 			}
-			var cell Line
-			if i < len(row) {
-				cell = row[i]
-			}
-			l = append(l, S(Line(cell).Paint(nil, widths[i]), lipgloss.NewStyle()))
+			maxH = max(maxH, len(wrapped[i]))
 		}
-		out = append(out, l)
+		for li := 0; li < maxH; li++ {
+			var l Line
+			for i := 0; i < cols; i++ {
+				if i > 0 {
+					l = append(l, S(" │ ", Fg(BorderDefault)))
+				}
+				var cell Line
+				if li < len(wrapped[i]) {
+					cell = wrapped[i][li]
+				}
+				l = append(l, S(cell.Paint(nil, widths[i]), lipgloss.NewStyle()))
+			}
+			out = append(out, l)
+		}
 		if ri == 0 {
 			var rule []string
 			for _, w := range widths {
@@ -300,8 +312,10 @@ func (r *mdRenderer) inline(n ast.Node, base lipgloss.Style) []Seg {
 }
 
 // CodeBlock highlights code w cells wide on a thin rule: no surface, so it
-// copies clean and its colours carry it.
+// copies clean and its colours carry it. Long lines wrap cleanly instead of
+// truncating so fenced prompts, markdown quotes, and code stay 100% readable.
 func CodeBlock(code, lang string, width int) []Line {
+	innerW := max(8, width-2)
 	lexer := lexers.Get(lang)
 	if lexer == nil {
 		lexer = lexers.Analyse(code)
@@ -314,7 +328,7 @@ func CodeBlock(code, lang string, width int) []Line {
 	cur := Line{}
 	it, err := lexer.Tokenise(nil, code)
 	if err != nil {
-		rows = Wrap([]Seg{S(code, SSec)}, width-2)
+		rows = Wrap([]Seg{S(code, SSec)}, innerW)
 	} else {
 		for tok := it(); tok != chroma.EOF; tok = it() {
 			for pi, p := range strings.Split(tok.Value, "\n") {
@@ -331,12 +345,61 @@ func CodeBlock(code, lang string, width int) []Line {
 			rows = append(rows, cur)
 		}
 	}
-	for i, r := range rows {
-		if r.Width() > width-2 {
-			rows[i] = Line{S(ansi.Truncate(r.Paint(nil, 0), width-3, "…"), lipgloss.NewStyle())}
+	var wrapped []Line
+	for _, r := range rows {
+		wrapped = append(wrapped, wrapCodeLine(r, innerW)...)
+	}
+	return ruled(wrapped, BorderDefault)
+}
+
+// wrapCodeLine wraps a single syntax-highlighted line to width cells while
+// preserving leading indentation and styling (never truncating content).
+func wrapCodeLine(line Line, width int) []Line {
+	width = max(width, 1)
+	if len(line) == 0 || line.Width() <= width {
+		return []Line{line}
+	}
+	var out []Line
+	var cur Line
+	curW := 0
+	flush := func() {
+		out = append(out, cur)
+		cur, curW = nil, 0
+	}
+	for _, seg := range line {
+		for _, tok := range splitKeepSpaces(seg.Text) {
+			w := ansi.StringWidth(tok)
+			// Preserve leading indentation on the first line; drop only spaces
+			// that fall right at a soft-wrap break on continuation lines.
+			if tok == " " && curW == 0 && len(out) > 0 {
+				continue
+			}
+			if curW+w > width && curW > 0 {
+				flush()
+				if tok == " " {
+					continue
+				}
+			}
+			for w > width {
+				head := ansi.Truncate(tok, width, "")
+				if head == "" {
+					break
+				}
+				cur = append(cur, Seg{head, seg.Style})
+				flush()
+				tok = tok[len(head):]
+				w = ansi.StringWidth(tok)
+			}
+			if tok != "" {
+				cur = append(cur, Seg{tok, seg.Style})
+				curW += w
+			}
 		}
 	}
-	return ruled(rows, BorderDefault)
+	if len(cur) > 0 || len(out) == 0 {
+		flush()
+	}
+	return out
 }
 
 func tokenStyle(t chroma.TokenType) lipgloss.Style {

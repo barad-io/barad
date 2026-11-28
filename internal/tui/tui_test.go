@@ -911,3 +911,34 @@ func TestActiveTurnNeverShrinksViewportMidTurn(t *testing.T) {
 		t.Fatalf("expected turnPeakLines to reset to 0 on turn settle, got %d", a.turnPeakLines)
 	}
 }
+
+func TestMarkdownWrapsCodeBlocksQuotesAndTables(t *testing.T) {
+	src := strings.Join([]string{
+		"```markdown",
+		"We want to evolve Barad v2 harness execution from one-shot processes to hydration-scoped duplex workers END_MARKER_CODE.",
+		"    indented line preserved cleanly",
+		"```",
+		"",
+		"> Quoted paragraph that is deliberately much longer than forty terminal columns so it wraps completely END_MARKER_QUOTE.",
+		"",
+		"| Col A | Col B |",
+		"|---|---|",
+		"| short | A very long table cell value that should wrap across rows rather than truncating END_MARKER_TABLE |",
+	}, "\n")
+
+	lines := Markdown(src, 44)
+	var rendered []string
+	for _, l := range lines {
+		plain := ansi.Strip(l.Paint(nil, 0))
+		if ansi.StringWidth(plain) > 44 {
+			t.Fatalf("markdown line exceeded width 44 (%d cols): %q", ansi.StringWidth(plain), plain)
+		}
+		rendered = append(rendered, plain)
+	}
+	full := strings.Join(rendered, "\n")
+	for _, want := range []string{"END_MARKER_CODE", "    indented line", "END_MARKER_QUOTE", "END_MARKER_TABLE"} {
+		if !strings.Contains(full, want) {
+			t.Fatalf("expected wrapped markdown to preserve %q without truncation:\n%s", want, full)
+		}
+	}
+}
