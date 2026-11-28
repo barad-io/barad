@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/barad-io/barad/internal/api"
@@ -35,6 +36,8 @@ type Prefs struct {
 	// seen. Nil until the first list arrives, which counts as read: the
 	// web app assumes the same.
 	Reviewed map[string]string `json:"reviewed"`
+	// Drafts stores unsent composer text per session ID.
+	Drafts map[string]string `json:"drafts,omitempty"`
 	// Newline makes Enter start a new line in the composer; Alt+Enter sends.
 	Newline bool `json:"enter_newline"`
 	// Silent stops the desktop notification when a session finishes out of sight.
@@ -110,4 +113,24 @@ func (p *Prefs) Unread(sessionID string) {
 		p.Reviewed = map[string]string{}
 	}
 	p.Reviewed[sessionID] = ""
+}
+
+// SetDraft stores or clears an unsent composer draft for sessionID.
+func (p *Prefs) SetDraft(sessionID, text string) {
+	if sessionID == "" {
+		return
+	}
+	if strings.TrimSpace(text) == "" {
+		if p.Drafts != nil {
+			delete(p.Drafts, sessionID)
+			if len(p.Drafts) == 0 {
+				p.Drafts = nil
+			}
+		}
+		return
+	}
+	if p.Drafts == nil {
+		p.Drafts = map[string]string{}
+	}
+	p.Drafts[sessionID] = text
 }

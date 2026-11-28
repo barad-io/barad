@@ -92,6 +92,7 @@ type app struct {
 	// Composer & overlays.
 	comp       Editor
 	attach     []attachment
+	drafts     map[string]sessionDraft
 	compSel    int
 	ov         overlay
 	transcript *transcriptPager
@@ -99,6 +100,12 @@ type app struct {
 	toast    string
 	toastBad bool
 	toastAt  time.Time
+}
+
+type sessionDraft struct {
+	text   string
+	pos    int
+	attach []attachment
 }
 
 // Run launches the primary-buffer inline Barad TUI for a signed-in client.
@@ -131,7 +138,13 @@ func newApp(client *api.Client, opts Options) *app {
 		envs:                map[string]*wire.EnvironmentView{},
 		envLoading:          map[string]bool{},
 		wsFiles:             map[string][]string{},
+		drafts:              map[string]sessionDraft{},
 		usageDays:           30,
+	}
+	for sid, text := range a.prefs.Drafts {
+		if strings.TrimSpace(text) != "" {
+			a.drafts[sid] = sessionDraft{text: text, pos: len([]rune(text))}
+		}
 	}
 	applyTheme(resolveTheme(a.prefs.Theme, nil))
 	if opts.SessionQuery == "" && !opts.Resume {
@@ -319,6 +332,16 @@ func (a *app) Init() tea.Cmd {
 }
 
 func (a *app) quit() tea.Cmd {
+	if a.conv != nil {
+		sid := a.conv.id
+		a.saveCurrentDraft()
+		text := a.comp.Value()
+		if strings.TrimSpace(text) != strings.TrimSpace(a.prefs.Drafts[sid]) || text != a.prefs.Drafts[sid] {
+			a.prefs, _ = prefs.Update(func(p *prefs.Prefs) {
+				p.SetDraft(sid, text)
+			})
+		}
+	}
 	return tea.Sequence(a.status.clear(), tea.Quit)
 }
 
@@ -614,6 +637,23 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					a.comp.Insert(msg.text)
 				}
 				a.attach = append(msg.attach, a.attach...)
+			} else if msg.id != "" {
+				// User switched sessions before the send failed: keep the failed
+				// prompt in that session's draft so it is not lost.
+				d := a.drafts[msg.id]
+				if strings.TrimSpace(d.text) == "" && strings.TrimSpace(msg.text) != "" {
+					d.text = msg.text
+					d.pos = len([]rune(msg.text))
+				}
+				if len(msg.attach) > 0 {
+					d.attach = append(slices.Clone(msg.attach), d.attach...)
+				}
+				if strings.TrimSpace(d.text) != "" || len(d.attach) > 0 {
+					a.drafts[msg.id] = d
+					a.prefs, _ = prefs.Update(func(p *prefs.Prefs) {
+						p.SetDraft(msg.id, d.text)
+					})
+				}
 			}
 			a.flash(msg.err.Error(), true)
 			return a, nil
@@ -868,7 +908,19 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 		if msg.detach {
+			if a.conv != nil {
+				sid := a.conv.id
+				delete(a.drafts, sid)
+				if a.prefs.Drafts[sid] != "" {
+					a.prefs, _ = prefs.Update(func(p *prefs.Prefs) {
+						p.SetDraft(sid, "")
+					})
+				}
+			}
 			a.conv = nil
+			a.comp.Reset()
+			a.attach = nil
+			a.compSel = 0
 			a.transcript = nil
 			a.turnPeakLines = 0
 			a.pendingFlush = nil
@@ -1308,9 +1360,62 @@ func clearTerminalScrollback() tea.Cmd {
 	)
 }
 
+func (a *app) saveCurrentDraft() {
+	if a.conv == nil {
+		return
+	}
+	sid := a.conv.id
+	text := a.comp.Value()
+	if strings.TrimSpace(text) == "" && len(a.attach) == 0 {
+		delete(a.drafts, sid)
+		return
+	}
+	a.drafts[sid] = sessionDraft{
+		text:   text,
+		pos:    a.comp.Pos,
+		attach: slices.Clone(a.attach),
+	}
+}
+
+func (a *app) loadDraft(sid string) {
+	a.comp.Reset()
+	a.attach = nil
+	a.compSel = 0
+	d, ok := a.drafts[sid]
+	if !ok {
+		return
+	}
+	if d.text != "" {
+		a.comp.Insert(d.text)
+		a.comp.Pos = min(max(0, d.pos), len(a.comp.Text))
+	}
+	a.attach = slices.Clone(d.attach)
+}
+
+func (a *app) hasDraft(sid string) bool {
+	if sid == "" {
+		return false
+	}
+	if a.conv != nil && a.conv.id == sid {
+		return strings.TrimSpace(a.comp.Value()) != "" || len(a.attach) > 0
+	}
+	d, ok := a.drafts[sid]
+	return ok && (strings.TrimSpace(d.text) != "" || len(d.attach) > 0)
+}
+
 func (a *app) attachSession(s wire.Session) tea.Cmd {
 	shouldClear := a.conv == nil || a.conv.id != s.SessionID
+	prevID := ""
+	prevText := ""
+	if a.conv != nil && a.conv.id != s.SessionID {
+		prevID = a.conv.id
+		prevText = a.comp.Value()
+		a.saveCurrentDraft()
+	}
 	a.conv = newConversation(s)
+	if shouldClear {
+		a.loadDraft(s.SessionID)
+	}
 	a.transcript = nil
 	a.clearingScrollback = shouldClear
 	a.turnPeakLines = 0
@@ -1324,6 +1429,9 @@ func (a *app) attachSession(s wire.Session) tea.Cmd {
 	a.prefs, _ = prefs.Update(func(p *prefs.Prefs) {
 		p.LastSession = s.SessionID
 		p.Read([]wire.Session{s})
+		if prevID != "" {
+			p.SetDraft(prevID, prevText)
+		}
 	})
 	cmds := []tea.Cmd{a.syncConv(a.conv), a.status.emit(a.conv)}
 	if shouldClear {
@@ -1400,7 +1508,14 @@ func (a *app) sendMessage() tea.Cmd {
 	c.changed()
 	a.comp.Reset()
 	a.attach = nil
+	a.compSel = 0
 	id := c.id
+	delete(a.drafts, id)
+	if a.prefs.Drafts[id] != "" {
+		a.prefs, _ = prefs.Update(func(p *prefs.Prefs) {
+			p.SetDraft(id, "")
+		})
+	}
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 		defer cancel()

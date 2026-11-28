@@ -397,7 +397,11 @@ func (p *pickerOverlay) View(a *app, w, maxH int) []Line {
 		} else if w >= 48 {
 			metaStr = standing.Word + " · " + ago(sessionActivity(s), a.now)
 		}
-		right := Line{S(metaStr, statusSt)}
+		var right Line
+		if a.hasDraft(s.SessionID) {
+			right = append(right, S("draft", SWarn), S(" · ", SFaint))
+		}
+		right = append(right, S(metaStr, statusSt))
 		nameSt := SSec
 		if selected {
 			nameSt = SText.Bold(true)

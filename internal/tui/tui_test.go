@@ -2,6 +2,7 @@ package tui
 
 import (
 	"encoding/json"
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
@@ -1035,5 +1036,111 @@ func TestMarkdownFileLinksRenderCleanPaths(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestComposerDraftsAreSessionSpecificAndPersist(t *testing.T) {
+	a, _ := setupApp(t, Options{SessionQuery: "ses_checkout"})
+	if a.conv == nil || a.conv.id != "ses_checkout" {
+		t.Fatalf("expected ses_checkout attached, got %+v", a.conv)
+	}
+
+	var sdkSession wire.Session
+	for _, s := range a.sessions {
+		if s.SessionID == "ses_sdk" {
+			sdkSession = s
+			break
+		}
+	}
+	if sdkSession.SessionID == "" {
+		t.Fatal("missing ses_sdk fixture session")
+	}
+
+	// Draft text, non-end cursor position, and an attachment in ses_checkout.
+	a.comp.Insert("investigate retry bug")
+	a.comp.Pos = 11
+	a.attach = []attachment{{name: "trace.png", mediaType: "image/png", data: []byte("png")}}
+
+	// Switch to ses_sdk: composer must be clean and NOT carry ses_checkout's draft.
+	runCmd(a, a.attachSession(sdkSession))
+	if a.conv.id != "ses_sdk" {
+		t.Fatalf("expected ses_sdk attached, got %s", a.conv.id)
+	}
+	if a.comp.Value() != "" || len(a.attach) != 0 {
+		t.Fatalf("expected clean composer after switching sessions, got text=%q attach=%d", a.comp.Value(), len(a.attach))
+	}
+
+	// Verify /sessions picker shows the draft badge for ses_checkout.
+	picker := &pickerOverlay{}
+	var pickerText strings.Builder
+	for _, l := range picker.View(a, 100, 20) {
+		pickerText.WriteString(ansi.Strip(l.Paint(nil, 0)))
+		pickerText.WriteByte('\n')
+	}
+	if !strings.Contains(pickerText.String(), "draft") {
+		t.Fatalf("expected picker to display draft indicator:\n%s", pickerText.String())
+	}
+
+	// Write a separate draft in ses_sdk.
+	a.comp.Insert("bump sdk version")
+	a.comp.Pos = 4
+
+	// Switch back to ses_checkout: exact text, cursor position, and attachments return.
+	var checkoutSession wire.Session
+	for _, s := range a.sessions {
+		if s.SessionID == "ses_checkout" {
+			checkoutSession = s
+			break
+		}
+	}
+	runCmd(a, a.attachSession(checkoutSession))
+	if a.comp.Value() != "investigate retry bug" {
+		t.Fatalf("expected ses_checkout draft restored, got %q", a.comp.Value())
+	}
+	if a.comp.Pos != 11 {
+		t.Fatalf("expected cursor pos 11 restored, got %d", a.comp.Pos)
+	}
+	if len(a.attach) != 1 || a.attach[0].name != "trace.png" {
+		t.Fatalf("expected attachment restored, got %+v", a.attach)
+	}
+
+	// Failed send for another session stores failed prompt in that session's draft
+	// without overwriting the active session's composer.
+	a.Update(sentMsg{
+		id:        "ses_other",
+		requestID: "req_1",
+		text:      "failed prompt text",
+		attach:    []attachment{{name: "shot.png", mediaType: "image/png", data: []byte("x")}},
+		err:       errors.New("network error"),
+	})
+	if a.comp.Value() != "investigate retry bug" {
+		t.Fatalf("foreign send failure clobbered active composer: %q", a.comp.Value())
+	}
+	if d := a.drafts["ses_other"]; d.text != "failed prompt text" || len(d.attach) != 1 {
+		t.Fatalf("expected foreign failed send saved to its session draft, got %+v", d)
+	}
+
+	// Sending ses_checkout's message clears only ses_checkout's draft; ses_sdk remains.
+	a.attach = nil
+	runCmd(a, a.sendMessage())
+	if a.hasDraft("ses_checkout") {
+		t.Fatal("expected ses_checkout draft cleared after send")
+	}
+	if !a.hasDraft("ses_sdk") {
+		t.Fatal("expected ses_sdk draft preserved after sending in ses_checkout")
+	}
+
+	// Persist current draft on quit and verify a fresh app reloads persisted drafts.
+	runCmd(a, a.attachSession(sdkSession))
+	a.comp.Insert("!")
+	_ = a.quit()
+
+	reloaded := newApp(a.api, Options{SessionQuery: "ses_sdk"})
+	runCmd(reloaded, reloaded.list())
+	if reloaded.conv == nil || reloaded.conv.id != "ses_sdk" {
+		t.Fatalf("expected reloaded app on ses_sdk, got %+v", reloaded.conv)
+	}
+	if reloaded.comp.Value() != "bump! sdk version" {
+		t.Fatalf("expected persisted draft on reload, got %q", reloaded.comp.Value())
 	}
 }
