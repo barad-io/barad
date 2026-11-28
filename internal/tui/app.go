@@ -335,11 +335,19 @@ func (a *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.frame++
 		a.now = time.Time(msg)
 		cmds := []tea.Cmd{tick()}
-		// Fallback sync poll while turn active or waking (in case WS reconnects).
+		// Fallback sync/list poll while turn active or waking (in case WS reconnects).
 		if a.conv != nil && !a.conv.syncing && a.frame%25 == 0 {
 			s := a.conv.session
 			if s.CurrentTurnID != "" || s.MachineStatus == wire.MachineStatusHydrating || s.PendingTurn || len(a.conv.pending) > 0 {
 				cmds = append(cmds, a.syncConv(a.conv))
+			}
+		}
+		if a.listed && !a.listing && a.frame%125 == 0 {
+			for _, s := range a.sessions {
+				if (a.conv == nil || s.SessionID != a.conv.id) && (s.CurrentTurnID != "" || s.MachineStatus == wire.MachineStatusHydrating) {
+					cmds = append(cmds, a.list())
+					break
+				}
 			}
 		}
 		if c := a.status.emit(a.conv); c != nil {
@@ -391,6 +399,14 @@ func (a *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			a.flash(msg.err.Error(), true)
 			return a, tea.Batch(cmds...)
 		}
+		wasListed := a.listed
+		var prevByID map[string]wire.Session
+		if wasListed {
+			prevByID = make(map[string]wire.Session, len(a.sessions))
+			for _, ps := range a.sessions {
+				prevByID[ps.SessionID] = ps
+			}
+		}
 		a.listed = true
 		a.sessions, a.archived = nil, nil
 		for _, s := range msg.sessions {
@@ -408,6 +424,10 @@ func (a *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					p.Read(msg.sessions)
 				}
 			})
+		}
+		// Notify when another (non-attached) session completes, fails, or hits Auth Gate.
+		if wasListed && a.conv != nil {
+			a.notifyBackgroundTransitions(prevByID)
 		}
 		// Keep attached session metadata fresh.
 		if a.conv != nil {
@@ -1485,6 +1505,42 @@ func (a *app) loadAccountInfo() tea.Cmd {
 		}
 		id, _ := a.api.GitSettings(ctx)
 		return accountInfoMsg{github: gh, identity: id}
+	}
+}
+
+func (a *app) notifyBackgroundTransitions(prevByID map[string]wire.Session) {
+	var authNames, failNames, doneNames []string
+	for _, s := range a.sessions {
+		if a.conv != nil && s.SessionID == a.conv.id {
+			continue
+		}
+		prev, existed := prevByID[s.SessionID]
+		if s.AuthRequired() && (!existed || !prev.AuthRequired()) {
+			authNames = append(authNames, sessionTitle(s))
+			continue
+		}
+		if s.LatestTerminalTurnID != "" && (!existed || s.LatestTerminalTurnID != prev.LatestTerminalTurnID) {
+			switch s.LatestTerminalTurnStatus {
+			case wire.TurnStatusFailed:
+				failNames = append(failNames, sessionTitle(s))
+			case wire.TurnStatusCompleted:
+				doneNames = append(doneNames, sessionTitle(s))
+			}
+		}
+	}
+	switch {
+	case len(authNames) == 1:
+		a.flash("⚠ "+authNames[0]+" needs sign-in · Ctrl+P", true)
+	case len(authNames) > 1:
+		a.flash(fmt.Sprintf("⚠ %d sessions need sign-in · Ctrl+P", len(authNames)), true)
+	case len(failNames) == 1:
+		a.flash("✕ "+failNames[0]+" failed · Ctrl+P", true)
+	case len(failNames) > 1:
+		a.flash(fmt.Sprintf("✕ %d sessions failed · Ctrl+P", len(failNames)), true)
+	case len(doneNames) == 1:
+		a.flash("✓ "+doneNames[0]+" finished · Ctrl+P", false)
+	case len(doneNames) > 1:
+		a.flash(fmt.Sprintf("✓ %d sessions finished · Ctrl+P", len(doneNames)), false)
 	}
 }
 

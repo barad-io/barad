@@ -9,6 +9,7 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 
+	"github.com/barad-io/barad/internal/api"
 	"github.com/barad-io/barad/wire"
 )
 
@@ -290,34 +291,112 @@ func (a *app) renderComposer(w int) []Line {
 	return out
 }
 
+// otherSessionsSummary counts non-attached sessions that have unseen updates
+// (unread completion/failure, sign-in required, broken VM) or are running.
+func (a *app) otherSessionsSummary() (needs, alerts, running int) {
+	for _, s := range a.sessions {
+		if a.conv != nil && s.SessionID == a.conv.id {
+			continue
+		}
+		if s.AuthRequired() || s.MachineStatus == wire.MachineStatusBroken {
+			needs++
+			alerts++
+			continue
+		}
+		if s.CurrentTurnID != "" || s.MachineStatus == wire.MachineStatusHydrating {
+			running++
+			continue
+		}
+		if api.Unread(s, a.prefs.Reviewed[s.SessionID]) {
+			needs++
+			if s.LatestTerminalTurnStatus == wire.TurnStatusFailed {
+				alerts++
+			}
+		}
+	}
+	return needs, alerts, running
+}
+
+// otherSessionsBadge renders a compact notification segment for the status bar
+// when background sessions have unread updates, alerts, or active turns.
+func (a *app) otherSessionsBadge(w int) Line {
+	needs, alerts, running := a.otherSessionsSummary()
+	var out Line
+	if needs > 0 {
+		st := SAccent.Bold(true)
+		dot := "●"
+		if alerts > 0 {
+			st = SWarn.Bold(true)
+			if alerts == needs {
+				dot = "⚠"
+			}
+		}
+		switch {
+		case w < 64:
+			out = append(out, S(fmt.Sprintf("%s%d", dot, needs), st))
+		case alerts > 0 && alerts == needs:
+			noun := "alert"
+			if alerts > 1 {
+				noun = "alerts"
+			}
+			out = append(out, S(fmt.Sprintf("%s %d %s", dot, alerts, noun), st))
+		default:
+			out = append(out, S(fmt.Sprintf("%s %d unread", dot, needs), st))
+		}
+	}
+	if running > 0 && ((needs == 0 && w >= 72) || (needs > 0 && w >= 116)) {
+		if len(out) > 0 {
+			out = append(out, S(" · ", SFaint))
+		}
+		out = append(out, S(fmt.Sprintf("%d running", running), SMuted))
+	}
+	return out
+}
+
 // renderFooter draws the single thin bottom status line:
 //
-//	session name · harness / model / effort (+ fast) · ctx % · state
+//	session name · harness / model / effort (+ fast) · ctx % · notifications · state
 //
 // Adapts gracefully down to narrow Rex/tmux splits (~32 cols).
 func (a *app) renderFooter(w int) Line {
 	w = max(w, 24)
-	if a.toast != "" && a.now.Sub(a.toastAt) < 4*time.Second {
+	if a.toast != "" && a.now.Sub(a.toastAt) < 5*time.Second {
 		st := SOk
 		if a.toastBad {
 			st = SDanger
 		}
 		return Line{S(ansi.Truncate(a.toast, w, "…"), st)}
 	}
+	badge := a.otherSessionsBadge(w)
 	if a.conv == nil {
 		left := Line{S("barad", SAccent.Bold(true)), S(" · ", SFaint), S("/sessions · /new · /quit", SFaint)}
+		var right Line
+		if len(badge) > 0 {
+			right = append(right, badge...)
+		}
 		if !a.online {
-			return spread(left, Line{S("connecting…", SWarn)}, w)
+			if len(right) > 0 {
+				right = append(right, S(" · ", SFaint))
+			}
+			right = append(right, S("connecting…", SWarn))
+		}
+		if len(right) > 0 {
+			return spread(left, right, w)
 		}
 		return left
 	}
 
 	s := a.conv.session
 	stateWord, stateSt := footerState(s, a.conv)
-	right := Line{S(stateWord, stateSt)}
-	if !a.online {
-		right = append(Line{S("offline · ", SWarn)}, right...)
+	var right Line
+	if len(badge) > 0 {
+		right = append(right, badge...)
+		right = append(right, S(" · ", SFaint))
 	}
+	if !a.online {
+		right = append(right, S("offline · ", SWarn))
+	}
+	right = append(right, S(stateWord, stateSt))
 
 	// Context percentage (Claude, Codex, Antigravity report context_window_tokens).
 	ctxStr := ""

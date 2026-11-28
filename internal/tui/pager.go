@@ -188,10 +188,15 @@ func (p *transcriptPager) View(a *app, w, h int) string {
 		S(" · "+harnessLabel(s.HarnessID())+"/"+a.displayModel(s), SMuted),
 	}
 	var headRight Line
+	if badge := a.otherSessionsBadge(w); len(badge) > 0 {
+		headRight = append(headRight, S(" ", SFaint))
+		headRight = append(headRight, badge...)
+		headRight = append(headRight, S(" ·", SFaint))
+	}
 	if s.CurrentTurnID != "" {
-		headRight = Line{S(" "+Spinner[a.frame%len(Spinner)]+" working ", SAccent)}
+		headRight = append(headRight, S(" "+Spinner[a.frame%len(Spinner)]+" working ", SAccent))
 	} else {
-		headRight = Line{S(" Transcript ", SFaint)}
+		headRight = append(headRight, S(" Transcript ", SFaint))
 	}
 	if pad := w - headLeft.Width() - headRight.Width(); pad > 1 {
 		headLeft = append(headLeft, S(" "+strings.Repeat("─", pad-1), Fg(BorderDefault)))

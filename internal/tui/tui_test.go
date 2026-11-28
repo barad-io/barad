@@ -563,3 +563,78 @@ func TestSessionSwitchClearsScrollback(t *testing.T) {
 		t.Fatalf("expected flushCommitted to print new session header after clear (headerPrinted=%v, next=%v)", a.headerPrinted, next != nil)
 	}
 }
+
+func TestBackgroundSessionNotifications(t *testing.T) {
+	a, _ := setupApp(t, Options{SessionQuery: "checkout"})
+	if a.conv == nil || a.conv.id != "ses_checkout" {
+		t.Fatalf("expected attach to ses_checkout, got %+v", a.conv)
+	}
+	// Mark all sessions read initially so we start from a clean baseline.
+	a.prefs, _ = prefs.Update(func(p *prefs.Prefs) { p.Read(a.sessions) })
+	// Simulate another session ("ses_bg") actively running.
+	bg := wire.Session{
+		SessionID:      "ses_bg",
+		Name:           "Refactor billing API",
+		Agent:          "codex",
+		RuntimeVersion: 2,
+		Model:          "gpt-5.5",
+		CurrentTurnID:  "turn_bg_1",
+		MachineStatus:  wire.MachineStatusHydrated,
+	}
+	all := append(append([]wire.Session{}, a.sessions...), bg)
+	_, _ = a.Update(sessionsMsg{sessions: all})
+	a.toast = "" // ignore any unrelated toast
+
+	// Footer should show running background session count.
+	footer := ansi.Strip(a.renderFooter(110).Paint(nil, 0))
+	if !strings.Contains(footer, "running") {
+		t.Fatalf("expected running background indicator in footer, got:\n%s", footer)
+	}
+
+	// Now "ses_bg" finishes its turn in the background.
+	bgDone := bg
+	bgDone.CurrentTurnID = ""
+	bgDone.LatestTerminalTurnID = "turn_bg_1"
+	bgDone.LatestTerminalTurnStatus = wire.TurnStatusCompleted
+	allDone := append(append([]wire.Session{}, a.sessions[:len(a.sessions)-1]...), bgDone)
+	_, _ = a.Update(sessionsMsg{sessions: allDone})
+
+	// 1. Immediate toast notifies which session finished.
+	toastFooter := ansi.Strip(a.renderFooter(110).Paint(nil, 0))
+	if !strings.Contains(toastFooter, "Refactor billing API finished") {
+		t.Fatalf("expected completion toast in footer, got:\n%s", toastFooter)
+	}
+
+	// 2. Once toast fades, persistent unread badge remains in status bar.
+	a.toast = ""
+	persistedFooter := ansi.Strip(a.renderFooter(110).Paint(nil, 0))
+	if !strings.Contains(persistedFooter, "1 unread") {
+		t.Fatalf("expected persistent unread badge in footer, got:\n%s", persistedFooter)
+	}
+	// Compact width still displays compact badge.
+	narrowFooter := ansi.Strip(a.renderFooter(48).Paint(nil, 0))
+	if !strings.Contains(narrowFooter, "●1") {
+		t.Fatalf("expected compact unread badge on narrow footer, got:\n%s", narrowFooter)
+	}
+
+	// 3. Another session hitting Auth Gate triggers a sign-in alert toast + alert badge.
+	unauth := false
+	bgAuth := bgDone
+	bgAuth.SessionID = "ses_auth_bg"
+	bgAuth.Name = "Auth check"
+	bgAuth.AgentAuthenticated = &unauth
+	allAuth := append(append([]wire.Session{}, allDone...), bgAuth)
+	_, _ = a.Update(sessionsMsg{sessions: allAuth})
+	authToast := ansi.Strip(a.renderFooter(110).Paint(nil, 0))
+	if !strings.Contains(authToast, "Auth check needs sign-in") {
+		t.Fatalf("expected sign-in alert toast, got:\n%s", authToast)
+	}
+
+	// 4. Marking background sessions read removes unread badge for completed session.
+	a.toast = ""
+	a.prefs, _ = prefs.Update(func(p *prefs.Prefs) { p.Read([]wire.Session{bgDone}) })
+	afterRead := ansi.Strip(a.renderFooter(110).Paint(nil, 0))
+	if !strings.Contains(afterRead, "1 alert") {
+		t.Fatalf("expected remaining auth alert badge after reading bgDone, got:\n%s", afterRead)
+	}
+}
