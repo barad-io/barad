@@ -367,10 +367,10 @@ func TestPickerGroupsCtrlRReadToggleAndDefaultModelDisplay(t *testing.T) {
 	if !strings.Contains(footer, "agy/default (Gemini 4 Neon)/high") {
 		t.Fatalf("footer did not show resolved default model:\n%s", footer)
 	}
-	// Verify single empty line between transcript and composer divider.
+	// Verify single empty line above composer divider and between composer and status bar.
 	lines := strings.Split(footer, "\n")
-	if len(lines) < 3 || lines[0] != "" || !strings.HasPrefix(lines[1], "────") {
-		t.Fatalf("expected single empty line above composer divider, got lines=%q", lines)
+	if len(lines) < 5 || lines[0] != "" || !strings.HasPrefix(lines[1], "────") || lines[len(lines)-2] != "" {
+		t.Fatalf("expected single empty line above composer divider and between composer and status bar, got lines=%q", lines)
 	}
 	// Verify /model shows "CLI Default (Gemini 4 Neon)".
 	a.openModelOverlay()

@@ -1138,8 +1138,8 @@ func (a *app) View() tea.View {
 		sections = append(sections, cl.Paint(nil, 0))
 	}
 
-	// 5. Single thin status footer.
-	sections = append(sections, a.renderFooter(w).Paint(nil, 0))
+	// 5. Single empty line, then thin status footer.
+	sections = append(sections, "", a.renderFooter(w).Paint(nil, 0))
 
 	v := tea.NewView(strings.Join(sections, "\n"))
 	v.AltScreen = false
