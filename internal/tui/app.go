@@ -81,6 +81,7 @@ type app struct {
 	pendingClearAfterAlt bool     // defer clearTerminalScrollback until back on primary screen
 	clearingScrollback   bool     // wait for ClearScreen's FPS flush before next tea.Println
 	lastViewLines        int      // line count of the last rendered primary-buffer View()
+	turnPeakLines        int      // monotonic View() height floor during an active turn so status bar never jumps up
 	pendingFlush         []string // settled scrollback lines waiting 1 FPS frame for View() to shrink
 	flushGen             uint64   // invalidates stale flushPendingMsg across session switches
 	flushed              int      // settled exchanges already printed via tea.Println
@@ -354,6 +355,9 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			a.w = msg.Width
 		}
 		if msg.Height > 0 {
+			if msg.Height != a.h {
+				a.turnPeakLines = 0
+			}
 			a.h = msg.Height
 		}
 		return a, nil
@@ -866,6 +870,7 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.detach {
 			a.conv = nil
 			a.transcript = nil
+			a.turnPeakLines = 0
 			a.pendingFlush = nil
 			a.flushGen++
 			a.flushed = 0
@@ -1141,22 +1146,40 @@ func (a *app) View() tea.View {
 		sections = append(sections, ql.Paint(nil, 0))
 	}
 
+	// Build bottom chrome (spacer/completion + composer + empty line + status bar).
+	var bottom []string
 	// 3. Single-line completion strip (/commands or @files) occupies the exact
 	// spacer row above the composer divider so opening/closing completions
 	// never shifts the composer height or leaves blank rows below it.
 	if compLine, ok := a.renderCompletionStrip(w); ok {
-		sections = append(sections, compLine.Paint(nil, 0))
+		bottom = append(bottom, compLine.Paint(nil, 0))
 	} else if a.conv != nil && (len(sections) == 0 || sections[len(sections)-1] != "") {
-		sections = append(sections, "")
+		bottom = append(bottom, "")
 	}
 
 	// 4. Pinned bottom composer.
 	for _, cl := range a.renderComposer(w) {
-		sections = append(sections, cl.Paint(nil, 0))
+		bottom = append(bottom, cl.Paint(nil, 0))
 	}
 
 	// 5. Single empty line, then thin status footer.
-	sections = append(sections, "", a.renderFooter(w).Paint(nil, 0))
+	bottom = append(bottom, "", a.renderFooter(w).Paint(nil, 0))
+
+	// During an active turn, keep View() height monotonically non-decreasing
+	// (capped to terminal height) so transient drops in live tool/thought lines
+	// never lift the composer and status bar off the bottom row.
+	if a.hasMovingExchange() {
+		rawLen := len(sections) + len(bottom)
+		if rawLen > a.turnPeakLines {
+			a.turnPeakLines = rawLen
+		}
+		target := min(a.turnPeakLines, max(a.h, 8))
+		for len(sections)+len(bottom) < target {
+			sections = append(sections, "")
+		}
+	}
+
+	sections = append(sections, bottom...)
 	a.lastViewLines = len(sections)
 
 	v := tea.NewView(strings.Join(sections, "\n"))
@@ -1164,6 +1187,22 @@ func (a *app) View() tea.View {
 	v.MouseMode = tea.MouseModeNone
 	v.WindowTitle = a.windowTitle()
 	return v
+}
+
+func (a *app) hasMovingExchange() bool {
+	if a.conv == nil || !a.conv.initialized || a.clearingScrollback {
+		return false
+	}
+	if a.conv.session.CurrentTurnID != "" {
+		return true
+	}
+	exs := a.conv.exchanges()
+	for i := min(a.flushed, len(exs)); i < len(exs); i++ {
+		if exs[i].moving {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *app) windowTitle() string {
@@ -1210,6 +1249,9 @@ func (a *app) flushCommitted() tea.Cmd {
 	}
 	if len(lines) == 0 {
 		return nil
+	}
+	if !a.hasMovingExchange() {
+		a.turnPeakLines = 0
 	}
 	// If the previous primary-buffer View() was taller than the idle 5-line
 	// composer (e.g. streaming text, live tools, or "Loading conversation…"),
@@ -1271,6 +1313,7 @@ func (a *app) attachSession(s wire.Session) tea.Cmd {
 	a.conv = newConversation(s)
 	a.transcript = nil
 	a.clearingScrollback = shouldClear
+	a.turnPeakLines = 0
 	a.pendingFlush = nil
 	a.flushGen++
 	a.flushed = 0

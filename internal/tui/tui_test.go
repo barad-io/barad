@@ -853,3 +853,61 @@ func TestDeferredFlushAfterTallLiveView(t *testing.T) {
 		t.Fatalf("expected flushPendingMsg to drain pendingFlush (rem=%d, cmd=%v)", len(a.pendingFlush), drainCmd != nil)
 	}
 }
+
+func TestActiveTurnNeverShrinksViewportMidTurn(t *testing.T) {
+	a, _ := setupApp(t, Options{SessionQuery: "checkout"})
+	now := time.Now()
+	a.conv.session.CurrentTurnID = "t_burst"
+
+	// 1. Burst of 4 parallel active tools collapses to 1 active-tool line ("+3 more running").
+	a.conv.applySync(&api.Sync{
+		Session: a.conv.session,
+		Turns:   []wire.Turn{{TurnID: "t_burst", Status: wire.TurnStatusActive, CreatedAt: now}},
+		Items: []wire.TranscriptItem{
+			{Sequence: 100, Kind: wire.ItemKindUser, Payload: json.RawMessage(`{"text":"Inspect files"}`), CreatedAt: now},
+			{Sequence: 101, TurnID: "t_burst", Kind: wire.ItemKindToolCall, ToolCallID: "b1", Payload: json.RawMessage(`{"kind":"read","arguments":{"Path":"/workspace/a.go"}}`), CreatedAt: now},
+			{Sequence: 102, TurnID: "t_burst", Kind: wire.ItemKindToolCall, ToolCallID: "b2", Payload: json.RawMessage(`{"kind":"read","arguments":{"Path":"/workspace/b.go"}}`), CreatedAt: now},
+			{Sequence: 103, TurnID: "t_burst", Kind: wire.ItemKindToolCall, ToolCallID: "b3", Payload: json.RawMessage(`{"kind":"read","arguments":{"Path":"/workspace/c.go"}}`), CreatedAt: now},
+			{Sequence: 104, TurnID: "t_burst", Kind: wire.ItemKindToolCall, ToolCallID: "b4", Payload: json.RawMessage(`{"kind":"read","arguments":{"Path":"/workspace/d.go"}}`), CreatedAt: now},
+		},
+		TranscriptNextCursor: 104,
+	})
+	v1 := ansi.Strip(a.View().Content)
+	h1 := len(strings.Split(v1, "\n"))
+	if !strings.Contains(v1, "+3 more running") {
+		t.Fatalf("expected 4 parallel tools to render in 1 compact line with '+3 more running':\n%s", v1)
+	}
+
+	// 2. All 4 tools finish while turn stays active (waiting for next model response):
+	// View() height must NOT shrink mid-turn so the status bar stays locked at the bottom!
+	a.conv.applySync(&api.Sync{
+		Session: a.conv.session,
+		Turns:   []wire.Turn{{TurnID: "t_burst", Status: wire.TurnStatusActive, CreatedAt: now}},
+		Items: []wire.TranscriptItem{
+			{Sequence: 105, TurnID: "t_burst", Kind: wire.ItemKindToolResult, ToolCallID: "b1", Payload: json.RawMessage(`{"status":"completed","result":"ok"}`), CreatedAt: now},
+			{Sequence: 106, TurnID: "t_burst", Kind: wire.ItemKindToolResult, ToolCallID: "b2", Payload: json.RawMessage(`{"status":"completed","result":"ok"}`), CreatedAt: now},
+			{Sequence: 107, TurnID: "t_burst", Kind: wire.ItemKindToolResult, ToolCallID: "b3", Payload: json.RawMessage(`{"status":"completed","result":"ok"}`), CreatedAt: now},
+			{Sequence: 108, TurnID: "t_burst", Kind: wire.ItemKindToolResult, ToolCallID: "b4", Payload: json.RawMessage(`{"status":"completed","result":"ok"}`), CreatedAt: now},
+		},
+		TranscriptNextCursor: 108,
+	})
+	h2 := len(strings.Split(a.View().Content, "\n"))
+	if h2 < h1 {
+		t.Fatalf("View() shrank mid-turn from %d to %d lines when tools finished", h1, h2)
+	}
+
+	// 3. Turn finishes -> flushCommitted resets turnPeakLines cleanly.
+	a.conv.session.CurrentTurnID = ""
+	a.conv.applySync(&api.Sync{
+		Session: a.conv.session,
+		Turns:   []wire.Turn{{TurnID: "t_burst", Status: wire.TurnStatusCompleted, CreatedAt: now, CompletedAt: now}},
+		Items: []wire.TranscriptItem{
+			{Sequence: 109, TurnID: "t_burst", Kind: wire.ItemKindAssistant, Payload: json.RawMessage(`{"text":"Done."}`), CreatedAt: now},
+		},
+		TranscriptNextCursor: 109,
+	})
+	_ = a.flushCommitted()
+	if a.turnPeakLines != 0 {
+		t.Fatalf("expected turnPeakLines to reset to 0 on turn settle, got %d", a.turnPeakLines)
+	}
+}

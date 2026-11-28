@@ -997,16 +997,10 @@ func renderRun(c *conversation, p part, last bool, w int, work prefs.Work, frame
 		for _, s := range failed {
 			out = append(out, renderStep(s, false, w, prefs.WorkFolded, frame)...)
 		}
-		if len(active) > 0 {
-			const maxActive = 3
-			shown := active
-			if len(shown) > maxActive {
-				out = append(out, Line{S(fmt.Sprintf("  … +%d more tools running", len(shown)-maxActive), SFaint)})
-				shown = shown[len(shown)-maxActive:]
-			}
-			for _, s := range shown {
-				out = append(out, renderStep(s, true, w, prefs.WorkFolded, frame)...)
-			}
+		if len(active) == 1 {
+			out = append(out, renderStep(active[0], true, w, prefs.WorkFolded, frame)...)
+		} else if len(active) > 1 {
+			out = append(out, renderActiveToolSummary(active, w, frame))
 		} else if latestThought != nil {
 			out = append(out, renderStep(latestThought, false, w, prefs.WorkFolded, frame)...)
 		}
@@ -1019,6 +1013,28 @@ func renderRun(c *conversation, p part, last bool, w int, work prefs.Work, frame
 		out = append(out, renderStep(s, running, w, work, frame)...)
 	}
 	return out
+}
+
+// renderActiveToolSummary collapses multiple parallel in-flight tool calls into
+// a single line so live viewport height stays rock-steady during parallel bursts.
+func renderActiveToolSummary(active []*step, w, frame int) Line {
+	cur := active[len(active)-1]
+	dot := S(Spinner[frame%len(Spinner)]+" ", SAgent.Bold(true))
+	kindName := cur.kind
+	target := strings.TrimSpace(toolSummary(cur))
+	if nl := strings.IndexByte(target, '\n'); nl >= 0 {
+		target = target[:nl] + " …"
+	}
+	if len(kindName) > 18 {
+		kindName = ansi.Truncate(kindName, 18, "…")
+	}
+	meta := Line{S(fmt.Sprintf("+%d more running", len(active)-1), SAgent)}
+	left := Line{dot, S(kindName, SSec.Bold(true))}
+	if target != "" {
+		avail := max(8, w-left.Width()-meta.Width()-3)
+		left = append(left, S(" "+ansi.Truncate(target, avail, "…"), SMuted))
+	}
+	return spread(left, meta, w)
 }
 
 func renderStep(s *step, running bool, w int, work prefs.Work, frame int) []Line {
