@@ -371,7 +371,8 @@ func (a *app) otherSessionsBadge(w int) Line {
 
 // renderFooter draws the single thin bottom status line:
 //
-//	session name · harness / model / effort (+ fast) · ctx % · notifications · state
+//	left (this session):  session name · harness/model/effort (+fast) · ctx % · state
+//	right (barad-wide):   ● N unread · M running · offline
 //
 // Adapts gracefully down to narrow Rex/tmux splits (~32 cols).
 func (a *app) renderFooter(w int) Line {
@@ -384,18 +385,22 @@ func (a *app) renderFooter(w int) Line {
 		return Line{S(ansi.Truncate(a.toast, w, "…"), st)}
 	}
 	badge := a.otherSessionsBadge(w)
+	var right Line
+	if len(badge) > 0 {
+		right = append(right, badge...)
+	}
+	if !a.online {
+		if len(right) > 0 {
+			right = append(right, S(" · ", SFaint))
+		}
+		word := "offline"
+		if a.conv == nil {
+			word = "connecting…"
+		}
+		right = append(right, S(word, SWarn))
+	}
 	if a.conv == nil {
 		left := Line{S("barad", SAccent.Bold(true)), S(" · ", SFaint), S("/sessions · /new · /quit", SFaint)}
-		var right Line
-		if len(badge) > 0 {
-			right = append(right, badge...)
-		}
-		if !a.online {
-			if len(right) > 0 {
-				right = append(right, S(" · ", SFaint))
-			}
-			right = append(right, S("connecting…", SWarn))
-		}
 		if len(right) > 0 {
 			return spread(left, right, w)
 		}
@@ -404,15 +409,6 @@ func (a *app) renderFooter(w int) Line {
 
 	s := a.conv.session
 	stateWord, stateSt := footerState(s, a.conv)
-	var right Line
-	if len(badge) > 0 {
-		right = append(right, badge...)
-		right = append(right, S(" · ", SFaint))
-	}
-	if !a.online {
-		right = append(right, S("offline · ", SWarn))
-	}
-	right = append(right, S(stateWord, stateSt))
 
 	// Context percentage (Claude, Codex, Antigravity report context_window_tokens).
 	ctxStr := ""
@@ -433,29 +429,41 @@ func (a *app) renderFooter(w int) Line {
 	}
 
 	name := sessionTitle(s)
-	availLeft := max(8, w-right.Width()-2)
+	availLeft := w
+	if len(right) > 0 {
+		availLeft = max(8, w-right.Width()-2)
+	}
+	stateTail := Line{S(" · ", SFaint), S(stateWord, stateSt)}
+	stateTailW := stateTail.Width()
 
-	// Narrow mode (< 56 cols): show compact "name · harness · ctx%" or "harness/model · ctx%".
+	// Narrow mode (< 56 cols): show compact "name · harness · state".
 	if w < 56 {
-		compact := ansi.Truncate(name, max(8, availLeft/2), "…") + " · " + harness
-		if ctxStr != "" {
+		budget := max(6, availLeft-stateTailW)
+		compact := ansi.Truncate(name, max(6, budget/2), "…") + " · " + harness
+		if ctxStr != "" && ansi.StringWidth(compact)+len(" · ")+len(ctxStr) <= budget {
 			compact += " · " + ctxStr
 		}
-		return spread(Line{S(ansi.Truncate(compact, availLeft, "…"), SMuted)}, right, w)
+		left := append(Line{S(ansi.Truncate(compact, budget, "…"), SMuted)}, stateTail...)
+		if len(right) > 0 {
+			return spread(left, right, w)
+		}
+		return left
 	}
 
 	var left Line
-	// Allocate space cleanly between session name, spec, and ctx %.
+	// Allocate space cleanly between session name, spec, ctx %, and session state
+	// while keeping the session state intact on the left side.
 	suffix := " · " + spec
 	if ctxStr != "" {
 		suffix += " · ctx " + ctxStr
 	}
-	maxName := availLeft - ansi.StringWidth(suffix)
+	budget := max(10, availLeft-stateTailW)
+	maxName := budget - ansi.StringWidth(suffix)
 	if maxName < 10 {
-		// Truncate spec if very long so name still gets >= 10 cols.
-		maxName = min(len(name), max(10, availLeft/3))
+		// Truncate spec if very long so name and state still stay readable.
+		maxName = min(ansi.StringWidth(name), max(10, budget/3))
 		left = append(left, S(ansi.Truncate(name, maxName, "…"), SSec.Bold(true)))
-		rem := max(0, availLeft-left.Width())
+		rem := max(0, budget-left.Width())
 		left = append(left, S(ansi.Truncate(suffix, rem, "…"), SFaint))
 	} else {
 		left = append(left, S(ansi.Truncate(name, maxName, "…"), SSec.Bold(true)))
@@ -468,7 +476,11 @@ func (a *app) renderFooter(w int) Line {
 			left = append(left, S(" · ctx "+ctxStr, ctxSt))
 		}
 	}
-	return spread(left, right, w)
+	left = append(left, stateTail...)
+	if len(right) > 0 {
+		return spread(left, right, w)
+	}
+	return left
 }
 
 func footerState(s wire.Session, c *conversation) (string, lipgloss.Style) {

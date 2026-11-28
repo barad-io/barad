@@ -612,11 +612,15 @@ func TestBackgroundSessionNotifications(t *testing.T) {
 		t.Fatalf("expected completion toast in footer, got:\n%s", toastFooter)
 	}
 
-	// 2. Once toast fades, persistent unread badge remains in status bar.
+	// 2. Once toast fades, persistent unread badge remains on the right side of the status bar,
+	// while this session's state ("awake") sits on the left with the session metadata.
 	a.toast = ""
 	persistedFooter := ansi.Strip(a.renderFooter(110).Paint(nil, 0))
 	if !strings.Contains(persistedFooter, "1 unread") {
 		t.Fatalf("expected persistent unread badge in footer, got:\n%s", persistedFooter)
+	}
+	if strings.Index(persistedFooter, "awake") > strings.Index(persistedFooter, "1 unread") {
+		t.Fatalf("expected session state 'awake' on the left and Barad-wide '1 unread' on the right:\n%s", persistedFooter)
 	}
 	// Compact width still displays compact badge.
 	narrowFooter := ansi.Strip(a.renderFooter(48).Paint(nil, 0))
