@@ -800,3 +800,49 @@ func TestCtrlDQuitsAndCtrlCDoesNotQuit(t *testing.T) {
 		t.Fatal("expected Ctrl+D command to emit tea.QuitMsg")
 	}
 }
+
+func TestDeferredFlushAfterTallLiveView(t *testing.T) {
+	a, _ := setupApp(t, Options{SessionQuery: "checkout"})
+	// Simulate a tall streaming turn currently rendered in the live primary View().
+	now := time.Now()
+	a.conv.session.CurrentTurnID = "t_live"
+	a.conv.applySync(&api.Sync{
+		Session: a.conv.session,
+		Turns:   []wire.Turn{{TurnID: "t_live", Status: wire.TurnStatusActive, CreatedAt: now}},
+		Items: []wire.TranscriptItem{
+			{Sequence: 90, Kind: wire.ItemKindUser, Payload: json.RawMessage(`{"text":"Write a long response"}`), CreatedAt: now},
+			{Sequence: 91, TurnID: "t_live", Kind: wire.ItemKindAssistant, Payload: json.RawMessage(`{"text":"line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8"}`), Streaming: true, CreatedAt: now},
+		},
+		TranscriptNextCursor: 91,
+	})
+	_ = a.View()
+	if a.lastViewLines <= 5 {
+		t.Fatalf("expected tall live view (>5 lines), got %d", a.lastViewLines)
+	}
+
+	// Turn finishes: flushCommitted must defer Println into pendingFlush so
+	// View() shrinks to 5 lines before insertAbove runs (preventing blank rows below status bar).
+	a.conv.session.CurrentTurnID = ""
+	a.conv.applySync(&api.Sync{
+		Session: a.conv.session,
+		Turns:   []wire.Turn{{TurnID: "t_live", Status: wire.TurnStatusCompleted, CreatedAt: now, CompletedAt: now}},
+		Items: []wire.TranscriptItem{
+			{Sequence: 91, TurnID: "t_live", Kind: wire.ItemKindAssistant, Payload: json.RawMessage(`{"text":"line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8"}`), Streaming: false, CreatedAt: now},
+		},
+		TranscriptNextCursor: 91,
+	})
+	_ = a.flushCommitted()
+	if len(a.pendingFlush) == 0 {
+		t.Fatal("expected settled turn after tall live View() to stage lines in pendingFlush")
+	}
+	// Next View() has already shrunk back to idle 5 lines.
+	_ = a.View()
+	if a.lastViewLines != 5 {
+		t.Fatalf("expected shrunk idle View() of 5 lines before Println, got %d", a.lastViewLines)
+	}
+	// flushPendingMsg drains pendingFlush cleanly.
+	_, drainCmd := a.Update(flushPendingMsg{gen: a.flushGen})
+	if len(a.pendingFlush) != 0 || drainCmd == nil {
+		t.Fatalf("expected flushPendingMsg to drain pendingFlush (rem=%d, cmd=%v)", len(a.pendingFlush), drainCmd != nil)
+	}
+}

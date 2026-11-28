@@ -76,12 +76,15 @@ type app struct {
 
 	// Active session + primary-buffer scrollback state.
 	conv                 *conversation
-	wasAltScreen         bool // AltScreen state at the start of the current Update call
-	awaitingAltExit      bool // wait for AltScreen exit before primary tea.Println
-	pendingClearAfterAlt bool // defer clearTerminalScrollback until back on primary screen
-	clearingScrollback   bool // wait for ClearScreen's FPS flush before next tea.Println
-	flushed              int  // settled exchanges already printed via tea.Println
-	headerPrinted        bool // whether the attached session header divider was printed
+	wasAltScreen         bool     // AltScreen state at the start of the current Update call
+	awaitingAltExit      bool     // wait for AltScreen exit before primary tea.Println
+	pendingClearAfterAlt bool     // defer clearTerminalScrollback until back on primary screen
+	clearingScrollback   bool     // wait for ClearScreen's FPS flush before next tea.Println
+	lastViewLines        int      // line count of the last rendered primary-buffer View()
+	pendingFlush         []string // settled scrollback lines waiting 1 FPS frame for View() to shrink
+	flushGen             uint64   // invalidates stale flushPendingMsg across session switches
+	flushed              int      // settled exchanges already printed via tea.Println
+	headerPrinted        bool     // whether the attached session header divider was printed
 	lastActiveTurnID     string
 	cancelRequestedOn    string
 
@@ -176,6 +179,7 @@ func (a *app) follow(ctx context.Context, p *tea.Program) {
 type (
 	tickMsg              time.Time
 	scrollbackClearedMsg struct{ id string }
+	flushPendingMsg      struct{ gen uint64 }
 	altExitedMsg         struct {
 		sessionID       string
 		clearScrollback bool
@@ -397,12 +401,21 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			a.clearingScrollback = false
 			return a, nil
 		}
+		if len(a.pendingFlush) > 0 {
+			return a, a.drainPendingFlush()
+		}
 		return a, a.flushCommitted()
 
 	case scrollbackClearedMsg:
 		if a.conv != nil && a.conv.id == msg.id {
 			a.clearingScrollback = false
 			return a, a.flushCommitted()
+		}
+		return a, nil
+
+	case flushPendingMsg:
+		if msg.gen == a.flushGen && len(a.pendingFlush) > 0 && !a.inAltScreen() && !a.clearingScrollback && !a.awaitingAltExit {
+			return a, a.drainPendingFlush()
 		}
 		return a, nil
 
@@ -853,6 +866,8 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.detach {
 			a.conv = nil
 			a.transcript = nil
+			a.pendingFlush = nil
+			a.flushGen++
 			a.flushed = 0
 			a.headerPrinted = false
 			a.ov = &pickerOverlay{}
@@ -1142,6 +1157,7 @@ func (a *app) View() tea.View {
 
 	// 5. Single empty line, then thin status footer.
 	sections = append(sections, "", a.renderFooter(w).Paint(nil, 0))
+	a.lastViewLines = len(sections)
 
 	v := tea.NewView(strings.Join(sections, "\n"))
 	v.AltScreen = false
@@ -1195,6 +1211,27 @@ func (a *app) flushCommitted() tea.Cmd {
 	if len(lines) == 0 {
 		return nil
 	}
+	// If the previous primary-buffer View() was taller than the idle 5-line
+	// composer (e.g. streaming text, live tools, or "Loading conversation…"),
+	// wait one FPS tick (25ms) so Bubble Tea shrinks cellbuf.Height() BEFORE
+	// tea.Println (insertAbove) runs. Otherwise insertAbove reserves the old
+	// taller height and leaves blank dead rows underneath the status bar.
+	const idleComposerLines = 5
+	if a.lastViewLines > idleComposerLines {
+		a.pendingFlush = append(a.pendingFlush, lines...)
+		a.flushGen++
+		gen := a.flushGen
+		return tea.Tick(25*time.Millisecond, func(time.Time) tea.Msg { return flushPendingMsg{gen: gen} })
+	}
+	return printlnChunked(lines, a.h)
+}
+
+func (a *app) drainPendingFlush() tea.Cmd {
+	lines := a.pendingFlush
+	a.pendingFlush = nil
+	if len(lines) == 0 {
+		return nil
+	}
 	return printlnChunked(lines, a.h)
 }
 
@@ -1234,6 +1271,8 @@ func (a *app) attachSession(s wire.Session) tea.Cmd {
 	a.conv = newConversation(s)
 	a.transcript = nil
 	a.clearingScrollback = shouldClear
+	a.pendingFlush = nil
+	a.flushGen++
 	a.flushed = 0
 	a.headerPrinted = false
 	a.lastActiveTurnID = s.CurrentTurnID
