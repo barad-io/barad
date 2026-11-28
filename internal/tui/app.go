@@ -75,14 +75,17 @@ type app struct {
 	status              statusTracker
 
 	// Active session + primary-buffer scrollback state.
-	conv               *conversation
-	everAttached       bool // whether any session has been attached in this run
-	clearingScrollback bool // wait for ClearScreen's FPS flush before next tea.Println
-	flushed            int  // settled exchanges already printed via tea.Println
-	headerPrinted      bool // whether the attached session header divider was printed
-	lastActiveTurnID   string
-	cancelRequestedOn  string
-	lastCtrlC          time.Time
+	conv                 *conversation
+	everAttached         bool // whether any session has been attached in this run
+	wasAltScreen         bool // AltScreen state at the start of the current Update call
+	awaitingAltExit      bool // wait for AltScreen exit before primary tea.Println
+	pendingClearAfterAlt bool // defer clearTerminalScrollback until back on primary screen
+	clearingScrollback   bool // wait for ClearScreen's FPS flush before next tea.Println
+	flushed              int  // settled exchanges already printed via tea.Println
+	headerPrinted        bool // whether the attached session header divider was printed
+	lastActiveTurnID     string
+	cancelRequestedOn    string
+	lastCtrlC            time.Time
 
 	// Composer & overlays.
 	comp       Editor
@@ -175,7 +178,11 @@ func (a *app) follow(ctx context.Context, p *tea.Program) {
 type (
 	tickMsg              time.Time
 	scrollbackClearedMsg struct{ id string }
-	onlineMsg            struct {
+	altExitedMsg         struct {
+		sessionID       string
+		clearScrollback bool
+	}
+	onlineMsg struct {
 		online bool
 		err    error
 	}
@@ -314,7 +321,31 @@ func (a *app) quit() tea.Cmd {
 
 // ---------------------------------------------------------------- Update
 
+func (a *app) inAltScreen() bool {
+	return a.ov != nil || a.transcript != nil
+}
+
 func (a *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	wasAlt := a.inAltScreen()
+	a.wasAltScreen = wasAlt
+	m, cmd := a.update(msg)
+	if wasAlt && !a.inAltScreen() {
+		a.awaitingAltExit = true
+		sid := ""
+		if a.conv != nil {
+			sid = a.conv.id
+		}
+		clearAfter := a.pendingClearAfterAlt
+		a.pendingClearAfterAlt = false
+		exitCmd := tea.Tick(25*time.Millisecond, func(time.Time) tea.Msg {
+			return altExitedMsg{sessionID: sid, clearScrollback: clearAfter}
+		})
+		return m, tea.Batch(cmd, exitCmd)
+	}
+	return m, cmd
+}
+
+func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		if msg.Width > 0 {
@@ -354,6 +385,21 @@ func (a *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			cmds = append(cmds, c)
 		}
 		return a, tea.Batch(cmds...)
+
+	case altExitedMsg:
+		a.awaitingAltExit = false
+		if msg.clearScrollback {
+			if a.conv != nil && a.conv.id == msg.sessionID {
+				sid := msg.sessionID
+				return a, tea.Sequence(
+					clearTerminalScrollback(),
+					tea.Tick(35*time.Millisecond, func(time.Time) tea.Msg { return scrollbackClearedMsg{id: sid} }),
+				)
+			}
+			a.clearingScrollback = false
+			return a, nil
+		}
+		return a, a.flushCommitted()
 
 	case scrollbackClearedMsg:
 		if a.conv != nil && a.conv.id == msg.id {
@@ -1015,6 +1061,26 @@ func (a *app) View() tea.View {
 		v.WindowTitle = a.windowTitle()
 		return v
 	}
+	if a.ov != nil {
+		h := max(a.h, 10)
+		frame := renderOverlayFrame(a.ov, a, w, max(6, h-2))
+		out := make([]string, 0, h)
+		for _, ol := range frame {
+			out = append(out, ol.Paint(nil, 0))
+		}
+		if len(out) > h-1 {
+			out = out[:h-1]
+		}
+		for len(out) < h-1 {
+			out = append(out, "")
+		}
+		out = append(out, a.renderFooter(w).Paint(nil, 0))
+		v := tea.NewView(strings.Join(out, "\n"))
+		v.AltScreen = true
+		v.MouseMode = tea.MouseModeNone
+		v.WindowTitle = a.windowTitle()
+		return v
+	}
 	var sections []string
 
 	// 1. Live active/unflushed exchange (streaming text, active tools, spinner).
@@ -1058,18 +1124,13 @@ func (a *app) View() tea.View {
 		sections = append(sections, ql.Paint(nil, 0))
 	}
 
-	// Ensure exactly one clean empty line between the transcript and the
-	// overlay/composer region whenever attached to a session.
-	if a.conv != nil && (len(sections) == 0 || sections[len(sections)-1] != "") {
+	// 3. Single-line completion strip (/commands or @files) occupies the exact
+	// spacer row above the composer divider so opening/closing completions
+	// never shifts the composer height or leaves blank rows below it.
+	if compLine, ok := a.renderCompletionStrip(w); ok {
+		sections = append(sections, compLine.Paint(nil, 0))
+	} else if a.conv != nil && (len(sections) == 0 || sections[len(sections)-1] != "") {
 		sections = append(sections, "")
-	}
-
-	// 3. On-demand overlay (invisible until invoked).
-	if a.ov != nil {
-		maxH := max(10, min(a.h-6, 20))
-		for _, ol := range renderOverlayFrame(a.ov, a, w, maxH) {
-			sections = append(sections, ol.Paint(nil, 0))
-		}
 	}
 
 	// 4. Pinned bottom composer.
@@ -1100,7 +1161,7 @@ func (a *app) windowTitle() string {
 // primary scrollback via tea.Println so native scroll, selection, and copy work
 // seamlessly without ever fighting the terminal emulator or multiplexer.
 func (a *app) flushCommitted() tea.Cmd {
-	if a.conv == nil || !a.conv.initialized || a.transcript != nil || a.clearingScrollback {
+	if a.conv == nil || !a.conv.initialized || a.inAltScreen() || a.clearingScrollback || a.awaitingAltExit {
 		return nil
 	}
 	var lines []string
@@ -1183,13 +1244,19 @@ func (a *app) attachSession(s wire.Session) tea.Cmd {
 	})
 	cmds := []tea.Cmd{a.syncConv(a.conv), a.status.emit(a.conv)}
 	if switching {
-		sid := s.SessionID
-		// Let Bubble Tea's 60Hz FPS renderer flush ClearScreen before the new
-		// session's tea.Println chunks write into the fresh scrollback.
-		cmds = append(cmds, tea.Sequence(
-			clearTerminalScrollback(),
-			tea.Tick(35*time.Millisecond, func(time.Time) tea.Msg { return scrollbackClearedMsg{id: sid} }),
-		))
+		if a.wasAltScreen && !a.inAltScreen() {
+			// Wait for Bubble Tea to exit AltScreen back to primary buffer before
+			// emitting CSI 2J + CSI 3J so we clear the primary scrollback.
+			a.pendingClearAfterAlt = true
+		} else {
+			sid := s.SessionID
+			// Let Bubble Tea's 60Hz FPS renderer flush ClearScreen before the new
+			// session's tea.Println chunks write into the fresh scrollback.
+			cmds = append(cmds, tea.Sequence(
+				clearTerminalScrollback(),
+				tea.Tick(35*time.Millisecond, func(time.Time) tea.Msg { return scrollbackClearedMsg{id: sid} }),
+			))
+		}
 	}
 	return tea.Batch(cmds...)
 }

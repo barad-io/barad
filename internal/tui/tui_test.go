@@ -638,3 +638,43 @@ func TestBackgroundSessionNotifications(t *testing.T) {
 		t.Fatalf("expected remaining auth alert badge after reading bgDone, got:\n%s", afterRead)
 	}
 }
+
+func TestOverlaysUseAltScreenAndCompletionsKeepConstantHeight(t *testing.T) {
+	a, _ := setupApp(t, Options{SessionQuery: "checkout"})
+	baseView := a.View()
+	if baseView.AltScreen {
+		t.Fatal("normal conversation mode must stay on primary buffer (AltScreen=false)")
+	}
+	baseLines := len(strings.Split(baseView.Content, "\n"))
+
+	// Typing "/" opens the 1-line completion strip in the spacer slot -> ZERO height change!
+	typeStr(a, "/m")
+	compView := a.View()
+	if compView.AltScreen {
+		t.Fatal("inline completion must stay on primary buffer")
+	}
+	compPlain := ansi.Strip(compView.Content)
+	if !strings.Contains(compPlain, "/model") {
+		t.Fatalf("expected /model completion candidate:\n%s", compPlain)
+	}
+	if got := len(strings.Split(compView.Content, "\n")); got != baseLines {
+		t.Fatalf("opening completion changed viewport height from %d to %d lines", baseLines, got)
+	}
+	_, _ = a.Update(press("esc"))
+
+	// Opening Ctrl+P picker switches cleanly to AltScreen (preserving primary screen & composer position).
+	_, _ = a.Update(press("ctrl+p"))
+	ovView := a.View()
+	if !ovView.AltScreen || ovView.MouseMode != tea.MouseModeNone {
+		t.Fatalf("expected AltScreen=true and MouseModeNone for overlay, got alt=%v mouse=%v", ovView.AltScreen, ovView.MouseMode)
+	}
+	if lines := strings.Split(ovView.Content, "\n"); len(lines) != a.h {
+		t.Fatalf("expected overlay to pin footer at exact height %d, got %d lines", a.h, len(lines))
+	}
+
+	// Closing overlay via Esc returns to primary buffer (AltScreen=false).
+	_, _ = a.Update(press("esc"))
+	if a.View().AltScreen {
+		t.Fatal("expected Esc to return to primary buffer (AltScreen=false)")
+	}
+}

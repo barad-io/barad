@@ -105,7 +105,7 @@ func (a *app) exitTranscriptPager() tea.Cmd {
 		return nil
 	}
 	a.transcript = nil
-	return a.flushCommitted()
+	return nil
 }
 
 func (p *transcriptPager) Key(a *app, k tea.KeyPressMsg) tea.Cmd {

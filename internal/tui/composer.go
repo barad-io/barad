@@ -220,31 +220,47 @@ func (a *app) renderQueuedBanner(w int) []Line {
 	return rows
 }
 
-// renderComposer draws the pinned bottom composer with completion popup,
-// attachments, multiline editor, and thin top divider.
+// renderCompletionStrip renders a single-line completion bar (/commands or
+// @workspace-files) that replaces the 1-line spacer above the composer divider,
+// keeping composer height constant so opening/closing completions never shifts
+// the viewport or leaves blank rows below the composer.
+func (a *app) renderCompletionStrip(w int) (Line, bool) {
+	comps := a.completions()
+	if len(comps) == 0 || a.ov != nil {
+		return nil, false
+	}
+	sel := min(max(0, a.compSel), len(comps)-1)
+	cur := comps[sel]
+	out := Line{S("▸ ", SAccent.Bold(true)), S(cur.label, SAccent.Bold(true))}
+	if cur.hint != "" {
+		rem := w - out.Width() - 2
+		if rem > 8 {
+			hintW := rem
+			if len(comps) > 1 {
+				hintW = min(rem, max(16, w/2))
+			}
+			out = append(out, S(" "+ansi.Truncate(cur.hint, hintW, "…"), SMuted))
+		}
+	}
+	for i := 1; i < len(comps); i++ {
+		next := comps[(sel+i)%len(comps)]
+		cand := "  " + next.label
+		if out.Width()+ansi.StringWidth(cand) > w-12 {
+			break
+		}
+		out = append(out, S(cand, SFaint))
+	}
+	if len(comps) > 1 && out.Width()+10 <= w {
+		out = append(out, S("  (↑/↓ Tab)", SFaint))
+	}
+	return out, true
+}
+
+// renderComposer draws the pinned bottom composer with attachments, multiline
+// editor, and thin top divider.
 func (a *app) renderComposer(w int) []Line {
 	w = max(w, 28)
 	var out []Line
-
-	// Inline completion popup (/commands or @workspace-files) sits cleanly above the divider.
-	if comps := a.completions(); len(comps) > 0 && a.ov == nil {
-		sel := min(max(0, a.compSel), len(comps)-1)
-		for i, c := range comps {
-			prefix := "  "
-			labelSt, hintSt := SSec, SFaint
-			if i == sel {
-				prefix = "▸ "
-				labelSt = SAccent.Bold(true)
-				hintSt = SMuted
-			}
-			left := Line{S(prefix, labelSt), S(PadRight(c.label, min(18, max(10, w/3))), labelSt)}
-			rem := max(0, w-left.Width()-1)
-			if rem > 4 && c.hint != "" {
-				left = append(left, S(" "+ansi.Truncate(c.hint, rem, "…"), hintSt))
-			}
-			out = append(out, left)
-		}
-	}
 
 	out = append(out, Line{S(strings.Repeat("─", w), Fg(BorderSubtle))})
 
