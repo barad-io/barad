@@ -83,10 +83,11 @@ type app struct {
 	lastCtrlC         time.Time
 
 	// Composer & overlays.
-	comp    Editor
-	attach  []attachment
-	compSel int
-	ov      overlay
+	comp       Editor
+	attach     []attachment
+	compSel    int
+	ov         overlay
+	transcript *transcriptPager
 
 	toast    string
 	toastBad bool
@@ -484,11 +485,23 @@ func (a *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			a.flash(msg.err.Error(), true)
 			return a, nil
 		}
+		var oldLines int
+		if a.transcript != nil {
+			oldLines = len(a.transcript.lines(a, max(a.w, 32)))
+		}
 		beforeLen := len(a.conv.exchanges())
 		a.conv.applyOlder(msg.data)
 		added := len(a.conv.exchanges()) - beforeLen
 		if added > 0 {
 			a.flushed += added
+			a.flash(fmt.Sprintf("Loaded %d older exchanges", added), false)
+			if a.transcript != nil {
+				newLines := len(a.transcript.lines(a, max(a.w, 32)))
+				delta := max(0, newLines-oldLines)
+				bodyH := a.transcript.bodyHeight(a.h)
+				a.transcript.scroll = max(0, a.transcript.scroll+delta-max(1, bodyH/2))
+				return a, nil
+			}
 			// Print the newly loaded older exchanges to scrollback cleanly.
 			var lines []string
 			lines = append(lines, Line{S("── Earlier history ──", SFaint)}.Paint(nil, 0))
@@ -496,7 +509,6 @@ func (a *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				lines = append(lines, renderExchange(a.conv, ex, a.w, a.prefs.Work, a.frame, a.now, a.cancelRequestedOn)...)
 				lines = append(lines, "")
 			}
-			a.flash(fmt.Sprintf("Loaded %d older exchanges", added), false)
 			return a, printlnChunked(lines, a.h)
 		}
 		a.flash("No older messages", false)
@@ -766,6 +778,7 @@ func (a *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if msg.detach {
 			a.conv = nil
+			a.transcript = nil
 			a.flushed = 0
 			a.headerPrinted = false
 			a.ov = &pickerOverlay{}
@@ -830,6 +843,10 @@ func (a *app) handleKey(k tea.KeyPressMsg) tea.Cmd {
 	ks := k.String()
 	// Global Ctrl+P opens fuzzy session picker (except when already inside picker).
 	if ks == "ctrl+p" {
+		if a.transcript != nil {
+			flush := a.exitTranscriptPager()
+			return tea.Batch(flush, a.openPicker(""))
+		}
 		if _, isPicker := a.ov.(*pickerOverlay); isPicker {
 			if a.conv != nil {
 				a.ov = nil
@@ -838,8 +855,11 @@ func (a *app) handleKey(k tea.KeyPressMsg) tea.Cmd {
 		}
 		return a.openPicker("")
 	}
-	// Global Ctrl+C handling: close overlay, stop turn, clear input, or quit on double press.
+	// Global Ctrl+C handling: close transcript pager / overlay, stop turn, clear input, or quit on double press.
 	if ks == "ctrl+c" {
+		if a.transcript != nil {
+			return a.exitTranscriptPager()
+		}
 		if a.ov != nil {
 			if a.conv == nil {
 				return a.quit()
@@ -858,6 +878,10 @@ func (a *app) handleKey(k tea.KeyPressMsg) tea.Cmd {
 			return nil
 		}
 		return a.quit()
+	}
+
+	if a.transcript != nil {
+		return a.transcript.Key(a, k)
 	}
 
 	if a.ov != nil {
@@ -893,6 +917,13 @@ func (a *app) handleKey(k tea.KeyPressMsg) tea.Cmd {
 	}
 
 	switch ks {
+	case "pgup":
+		if a.conv != nil {
+			return a.openTranscriptPager()
+		}
+		return nil
+	case "pgdown", "pgdn":
+		return nil
 	case "esc":
 		if a.conv != nil && a.conv.session.CurrentTurnID != "" {
 			return a.cancelTurn()
@@ -947,6 +978,13 @@ func (a *app) handleKey(k tea.KeyPressMsg) tea.Cmd {
 
 func (a *app) View() tea.View {
 	w := max(a.w, 32)
+	if a.transcript != nil && a.conv != nil {
+		v := tea.NewView(a.transcript.View(a, w, max(a.h, 8)))
+		v.AltScreen = true
+		v.MouseMode = tea.MouseModeNone
+		v.WindowTitle = a.windowTitle()
+		return v
+	}
 	var sections []string
 
 	// 1. Live active/unflushed exchange (streaming text, active tools, spinner).
@@ -1031,7 +1069,7 @@ func (a *app) windowTitle() string {
 // primary scrollback via tea.Println so native scroll, selection, and copy work
 // seamlessly without ever fighting the terminal emulator or multiplexer.
 func (a *app) flushCommitted() tea.Cmd {
-	if a.conv == nil || !a.conv.initialized {
+	if a.conv == nil || !a.conv.initialized || a.transcript != nil {
 		return nil
 	}
 	var lines []string
@@ -1048,7 +1086,7 @@ func (a *app) flushCommitted() tea.Cmd {
 		}
 		lines = append(lines, "", head.Paint(nil, 0))
 		if a.conv.hasOlder {
-			lines = append(lines, Line{S("  (earlier history available — run /tools and press o to load)", SFaint)}.Paint(nil, 0))
+			lines = append(lines, Line{S("  (earlier history available — press PgUp to scroll back or /tools → o)", SFaint)}.Paint(nil, 0))
 		}
 	}
 
@@ -1089,6 +1127,7 @@ func printlnChunked(lines []string, termH int) tea.Cmd {
 
 func (a *app) attachSession(s wire.Session) tea.Cmd {
 	a.conv = newConversation(s)
+	a.transcript = nil
 	a.flushed = 0
 	a.headerPrinted = false
 	a.lastActiveTurnID = s.CurrentTurnID

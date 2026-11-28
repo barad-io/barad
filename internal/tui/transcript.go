@@ -46,9 +46,13 @@ type conversation struct {
 
 	exs     []exchange
 	derived bool
+	ver     uint64
 }
 
-func (c *conversation) changed() { c.derived = false }
+func (c *conversation) changed() {
+	c.derived = false
+	c.ver++
+}
 
 func newConversation(s wire.Session) *conversation {
 	return &conversation{

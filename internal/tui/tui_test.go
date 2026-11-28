@@ -74,6 +74,14 @@ func press(s string) tea.KeyPressMsg {
 		return tea.KeyPressMsg{Code: tea.KeyLeft}
 	case "right":
 		return tea.KeyPressMsg{Code: tea.KeyRight}
+	case "pgup":
+		return tea.KeyPressMsg{Code: tea.KeyPgUp}
+	case "pgdown":
+		return tea.KeyPressMsg{Code: tea.KeyPgDown}
+	case "home":
+		return tea.KeyPressMsg{Code: tea.KeyHome}
+	case "end":
+		return tea.KeyPressMsg{Code: tea.KeyEnd}
 	case "space":
 		return tea.KeyPressMsg{Code: tea.KeySpace, Text: " "}
 	case "backspace":
@@ -434,5 +442,85 @@ func TestLoadingIndicators(t *testing.T) {
 	syncView := ansi.Strip(a.View().Content)
 	if !strings.Contains(syncView, "Loading conversation…") {
 		t.Fatalf("expected initial conversation loading indicator:\n%s", syncView)
+	}
+}
+
+func TestTranscriptPgUpPgDnNavigation(t *testing.T) {
+	a, _ := setupApp(t, Options{SessionQuery: "checkout"})
+	a.h = 14 // compact height so transcript spans multiple pages
+
+	// Build a multi-page transcript in memory.
+	var items []wire.TranscriptItem
+	for i := 1; i <= 12; i++ {
+		seq := int64(i * 2)
+		items = append(items,
+			wire.TranscriptItem{Sequence: seq - 1, Kind: wire.ItemKindUser, Payload: json.RawMessage(`{"text":"Question line"}`), CreatedAt: time.Now()},
+			wire.TranscriptItem{Sequence: seq, TurnID: "t_hist", Kind: wire.ItemKindAssistant, Payload: json.RawMessage(`{"text":"Answer paragraph\nwith multiple\nlines of detail."}`), CreatedAt: time.Now()},
+		)
+	}
+	a.conv.applySync(&api.Sync{
+		Session:              a.conv.session,
+		Items:                items,
+		TranscriptNextCursor: 24,
+	})
+	// Type a draft into the composer to verify PgUp/PgDn preserves it.
+	typeStr(a, "keep my draft")
+
+	// Normal mode is primary-buffer inline (AltScreen=false).
+	if a.View().AltScreen {
+		t.Fatal("expected primary buffer before PgUp")
+	}
+
+	// Press PgUp -> enters on-demand transcript pager (AltScreen=true, MouseModeNone).
+	_, _ = a.Update(press("pgup"))
+	if a.transcript == nil {
+		t.Fatal("expected PgUp to open transcript pager")
+	}
+	v := a.View()
+	if !v.AltScreen {
+		t.Fatal("expected transcript pager to render on AltScreen so primary scrollback stays clean")
+	}
+	if v.MouseMode != tea.MouseModeNone {
+		t.Fatalf("expected MouseModeNone in transcript pager, got %v", v.MouseMode)
+	}
+	plain := ansi.Strip(v.Content)
+	if !strings.Contains(plain, "Transcript") || !strings.Contains(plain, "PgUp/PgDn") {
+		t.Fatalf("expected transcript pager chrome:\n%s", plain)
+	}
+
+	// Scroll up to top with Home, then down to bottom with End.
+	_, _ = a.Update(press("home"))
+	if a.transcript.scroll != 0 {
+		t.Fatalf("expected Home to jump to top (0), got %d", a.transcript.scroll)
+	}
+	_, _ = a.Update(press("down"))
+	if a.transcript.scroll != 1 {
+		t.Fatalf("expected Down to scroll to line 1, got %d", a.transcript.scroll)
+	}
+	_, _ = a.Update(press("end"))
+	if a.transcript.scroll == 0 {
+		t.Fatal("expected End to scroll down to bottom of multi-page transcript")
+	}
+
+	// Pressing PgDn when already at the bottom exits cleanly back to primary buffer.
+	_, _ = a.Update(press("pgdown"))
+	if a.transcript != nil {
+		t.Fatal("expected PgDn at bottom to exit transcript pager")
+	}
+	if a.View().AltScreen {
+		t.Fatal("expected AltScreen=false after exiting transcript pager")
+	}
+	if a.comp.Value() != "keep my draft" {
+		t.Fatalf("composer draft was lost across transcript pager: got %q", a.comp.Value())
+	}
+
+	// Re-open with PgUp and exit with Esc.
+	_, _ = a.Update(press("pgup"))
+	if a.transcript == nil {
+		t.Fatal("expected second PgUp to open transcript pager")
+	}
+	_, _ = a.Update(press("esc"))
+	if a.transcript != nil {
+		t.Fatal("expected Esc to exit transcript pager")
 	}
 }

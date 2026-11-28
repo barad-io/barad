@@ -36,7 +36,7 @@ Signing in never asks for your password. `barad login` prints a short code such 
 
 ### TUI layout & interaction
 
-- **Primary-buffer inline viewport**: no alternate screen, no permanent sidebars, no mouse hijacking. Settled exchanges print cleanly into your terminal's native scrollback so scrolling, text selection, copying, and narrow Rex/Ghostty/tmux splits work natively.
+- **Primary-buffer inline viewport**: no alternate screen, no permanent sidebars, no mouse hijacking. Settled exchanges print cleanly into your terminal's native scrollback so scrolling, text selection, copying, and narrow Rex/Ghostty/tmux splits work natively. Press `PgUp` anytime to open the on-demand full-screen transcript pager (`PgUp`/`PgDn`, `↑`/`↓`, `Home`/`End`, `Ctrl+T` tool verbosity, automatic older-history loading at the top, `Esc` or `PgDn` at bottom to return with your composer draft and native scrollback intact).
 - **Pinned bottom composer**: multiline input (`Enter` sends, `Shift+Enter` / `Alt+Enter` inserts a newline; configurable via `/account` or `barad config`), inline `/` slash-command completion, `@path` workspace file completion, drag-dropped file paths and `Ctrl+V` clipboard image attachments, uniform post-turn prompt queueing (`Queued · runs after current turn`), and `Esc` to gracefully stop an active turn.
 - **Single-line footer**: `session name · harness/model/effort (+fast on Codex) · ctx % · awake|sleeping|waking|sign-in required`.
 - **Per-pane OSC 7501 status**: emits Rex's Program Status Protocol (`working`, `blocked` for auth/proposals, `done`, `error`, `idle`, `clear`) strictly for the attached session so multiple panes run cleanly side by side.
