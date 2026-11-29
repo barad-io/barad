@@ -106,6 +106,7 @@ func (c *conversation) applySync(d *api.Sync) bool {
 	}
 	c.applyEvents(d.Events)
 	c.merge(d.Items)
+	c.pruneRegatedUserItems(d.PendingMessages)
 	if !c.initialized {
 		c.before, c.hasOlder = d.TranscriptBeforeCursor, d.TranscriptHasOlder
 		if c.before == 0 && len(c.items) > 0 {
@@ -154,6 +155,46 @@ func (c *conversation) hasRequest(id string) bool {
 		}
 	}
 	return false
+}
+
+// pruneRegatedUserItems removes in-memory user items and empty turns that the
+// server atomically reverted back to pending inbox messages after a zero-output
+// auth_required failure, preventing duplicate prompts on Auth Gate recovery.
+func (c *conversation) pruneRegatedUserItems(pending []api.PendingMessage) {
+	if len(pending) == 0 || len(c.items) == 0 {
+		return
+	}
+	pendingIDs := map[string]bool{}
+	for _, p := range pending {
+		if p.Kind == "inbox" && p.RequestID != "" {
+			pendingIDs[p.RequestID] = true
+		}
+	}
+	if len(pendingIDs) == 0 {
+		return
+	}
+	regatedTurns := map[string]bool{}
+	var kept []wire.TranscriptItem
+	for _, it := range c.items {
+		if it.Kind == wire.ItemKindUser {
+			var p wire.UserPromptPayload
+			if json.Unmarshal(it.Payload, &p) == nil && pendingIDs[p.RequestID] {
+				if it.TurnID != "" {
+					regatedTurns[it.TurnID] = true
+				}
+				delete(c.read, it.Sequence)
+				continue
+			}
+		}
+		kept = append(kept, it)
+	}
+	if len(kept) == len(c.items) {
+		return
+	}
+	c.items = kept
+	for tid := range regatedTurns {
+		delete(c.turns, tid)
+	}
 }
 
 func (c *conversation) applyEvents(events []wire.Event) {
@@ -1527,6 +1568,9 @@ func renderWorkingLine(c *conversation, ex exchange, p part, frame int, now time
 		}
 	}
 	word := "Thinking"
+	if hasTurn && t.Origin == wire.TurnOriginAutonomous {
+		word = "Working in background"
+	}
 	switch {
 	case cancelOn == p.turnID || (hasTurn && t.CancelRequested):
 		word = "Stopping"
@@ -1542,6 +1586,9 @@ func renderWorkingLine(c *conversation, ex exchange, p part, frame int, now time
 		word = "Writing response"
 	}
 	l := Line{S(Spinner[frame%len(Spinner)]+" ", SAccent.Bold(true)), S(word, SText.Bold(true))}
+	if n := c.session.ActiveBackgroundTasks; n > 0 {
+		l = append(l, S(" · "+bgTaskShort(n), SAgent))
+	}
 	if hasTurn && !t.CreatedAt.IsZero() {
 		l = append(l, S(" · "+dur(max(0, now.Sub(t.CreatedAt)).Truncate(time.Second)), SMuted))
 	}
@@ -1551,13 +1598,17 @@ func renderWorkingLine(c *conversation, ex exchange, p part, frame int, now time
 
 func renderTurnEnd(t wire.Turn, w int, now time.Time) Line {
 	var l Line
+	bg := ""
+	if t.Origin == wire.TurnOriginAutonomous {
+		bg = " (background)"
+	}
 	switch t.Status {
 	case wire.TurnStatusFailed:
-		l = Line{S("✕ ", SDanger), S("failed", SFaint)}
+		l = Line{S("✕ ", SDanger), S("failed"+bg, SFaint)}
 	case wire.TurnStatusCancelled:
-		l = Line{S("■ ", SFaint), S("stopped", SFaint)}
+		l = Line{S("■ ", SFaint), S("stopped"+bg, SFaint)}
 	default:
-		l = Line{S("✓ ", SFaint), S("done", SFaint)}
+		l = Line{S("✓ ", SFaint), S("done"+bg, SFaint)}
 	}
 	if !t.CompletedAt.IsZero() {
 		l = append(l, S(" · "+clock(t.CompletedAt, now), SFaint))

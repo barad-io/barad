@@ -392,16 +392,16 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.frame++
 		a.now = time.Time(msg)
 		cmds := []tea.Cmd{tick()}
-		// Fallback sync/list poll while turn active or waking (in case WS reconnects).
+		// Fallback sync/list poll while turn active, background tasks running, or waking (in case WS reconnects).
 		if a.conv != nil && !a.conv.syncing && a.frame%25 == 0 {
 			s := a.conv.session
-			if s.CurrentTurnID != "" || s.MachineStatus == wire.MachineStatusHydrating || s.PendingTurn || len(a.conv.pending) > 0 {
+			if s.CurrentTurnID != "" || s.ActiveBackgroundTasks > 0 || s.MachineStatus == wire.MachineStatusHydrating || s.PendingTurn || len(a.conv.pending) > 0 {
 				cmds = append(cmds, a.syncConv(a.conv))
 			}
 		}
 		if a.listed && !a.listing && a.frame%125 == 0 {
 			for _, s := range a.sessions {
-				if (a.conv == nil || s.SessionID != a.conv.id) && (s.CurrentTurnID != "" || s.MachineStatus == wire.MachineStatusHydrating) {
+				if (a.conv == nil || s.SessionID != a.conv.id) && (s.CurrentTurnID != "" || s.ActiveBackgroundTasks > 0 || s.MachineStatus == wire.MachineStatusHydrating) {
 					cmds = append(cmds, a.list())
 					break
 				}
@@ -517,6 +517,8 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					prevTurnID := a.conv.session.CurrentTurnID
 					prevTermID := a.conv.session.LatestTerminalTurnID
 					prevPending := a.conv.session.PendingTurn
+					prevBg := a.conv.session.ActiveBackgroundTasks
+					prevSteer := a.conv.session.SupportsSteering
 					if a.lastActiveTurnID != "" && s.CurrentTurnID == "" && s.LatestTerminalTurnID == a.lastActiveTurnID {
 						a.lastActiveTurnID = ""
 						if s.LatestTerminalTurnStatus == wire.TurnStatusCompleted {
@@ -524,9 +526,11 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 						}
 					}
 					a.conv.session = s
-					if s.CurrentTurnID != prevTurnID || s.LatestTerminalTurnID != prevTermID || s.PendingTurn != prevPending {
+					if s.CurrentTurnID != prevTurnID || s.LatestTerminalTurnID != prevTermID || s.PendingTurn != prevPending || s.ActiveBackgroundTasks != prevBg || s.SupportsSteering != prevSteer {
 						a.conv.changed()
-						cmds = append(cmds, a.syncConv(a.conv))
+						if s.CurrentTurnID != prevTurnID || s.LatestTerminalTurnID != prevTermID || s.PendingTurn != prevPending || s.ActiveBackgroundTasks != prevBg {
+							cmds = append(cmds, a.syncConv(a.conv))
+						}
 					}
 					break
 				}
@@ -1208,7 +1212,10 @@ func (a *app) View() tea.View {
 		}
 	}
 
-	// 2. Uniform post-turn queued prompt banner.
+	// 2. Background task activity + pending steering/queued prompts.
+	for _, bl := range a.renderBackgroundBanner(w) {
+		sections = append(sections, bl.Paint(nil, 0))
+	}
 	for _, ql := range a.renderQueuedBanner(w) {
 		sections = append(sections, ql.Paint(nil, 0))
 	}

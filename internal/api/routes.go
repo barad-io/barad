@@ -35,11 +35,12 @@ func (c *Client) Sessions(ctx context.Context) ([]wire.Session, error) {
 // PendingMessage is a message the server holds for the agent: in the inbox
 // until a turn starts, or steering an active turn at its next step.
 type PendingMessage struct {
-	RequestID string                `json:"request_id"`
-	Text      string                `json:"text"`
-	Kind      string                `json:"kind"`
-	Media     []wire.PromptMediaRef `json:"media,omitempty"`
-	CreatedAt time.Time             `json:"created_at"`
+	RequestID    string                `json:"request_id"`
+	Text         string                `json:"text"`
+	Kind         string                `json:"kind"`
+	DeliveryMode string                `json:"delivery_mode,omitempty"`
+	Media        []wire.PromptMediaRef `json:"media,omitempty"`
+	CreatedAt    time.Time             `json:"created_at"`
 }
 
 // Sync is one page of a session: its state, the transcript after a cursor

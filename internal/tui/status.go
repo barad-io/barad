@@ -43,9 +43,14 @@ func (st *statusTracker) compute(c *conversation) ansi.ProgramStatus {
 		}
 	case s.CurrentTurnID != "":
 		msg := "Working"
-		if t, ok := c.turns[s.CurrentTurnID]; ok && t.Status == wire.TurnStatusCompacting {
-			msg = "Compacting context"
-		} else if s.MachineStatus == wire.MachineStatusHydrating {
+		if t, ok := c.turns[s.CurrentTurnID]; ok {
+			if t.Status == wire.TurnStatusCompacting {
+				msg = "Compacting context"
+			} else if t.Origin == wire.TurnOriginAutonomous {
+				msg = "Working in background"
+			}
+		}
+		if s.MachineStatus == wire.MachineStatusHydrating {
 			msg = "Waking workspace"
 		}
 		return ansi.ProgramStatus{
@@ -53,6 +58,13 @@ func (st *statusTracker) compute(c *conversation) ansi.ProgramStatus {
 			App:     "barad",
 			Title:   title,
 			Message: msg,
+		}
+	case s.ActiveBackgroundTasks > 0 && s.MachineStatus == wire.MachineStatusHydrated:
+		return ansi.ProgramStatus{
+			State:   ansi.ProgramStateWorking,
+			App:     "barad",
+			Title:   title,
+			Message: bgTaskLabel(s.ActiveBackgroundTasks),
 		}
 	case s.AuthRequired():
 		return ansi.ProgramStatus{

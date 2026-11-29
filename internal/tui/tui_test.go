@@ -283,7 +283,7 @@ func TestAuthGateBannerAndQueuedPrompt(t *testing.T) {
 	if !strings.Contains(plain, "Sign-in required") || !strings.Contains(plain, "/login") {
 		t.Fatalf("expected Auth Gate banner:\n%s", plain)
 	}
-	if !strings.Contains(plain, "Queued · runs after /login") {
+	if !strings.Contains(plain, "Waiting for sign-in · will run automatically") {
 		t.Fatalf("expected queued prompt banner:\n%s", plain)
 	}
 	if !strings.Contains(plain, "sign-in required") {
@@ -1256,5 +1256,122 @@ func TestAutonomousTurnRendersLiveAfterCompletedExchange(t *testing.T) {
 	view := ansi.Strip(a.View().Content)
 	if !strings.Contains(view, "go test ./...") {
 		t.Fatalf("expected autonomous turn tool call in live View(), got:\n%s", view)
+	}
+}
+
+func TestDuplexBackgroundTasksSteeringAutonomousAndRegate(t *testing.T) {
+	a, _ := setupApp(t, Options{SessionQuery: "ses_checkout"})
+	if len(a.pendingFlush) > 0 {
+		_, _ = a.Update(flushPendingMsg{gen: a.flushGen})
+	}
+	now := time.Now()
+
+	// 1. Background tasks running with no foreground turn: live banner, footer,
+	//    StandingOf, OSC 7501 working state, and normal composer placeholder.
+	a.conv.session.CurrentTurnID = ""
+	a.conv.session.MachineStatus = wire.MachineStatusHydrated
+	a.conv.session.ActiveBackgroundTasks = 2
+	a.conv.changed()
+	view := ansi.Strip(a.View().Content)
+	for _, want := range []string{"2 background tasks running", "2 bg tasks", "Message agent…"} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("expected background-task view to contain %q:\n%s", want, view)
+		}
+	}
+	st := api.StandingOf(a.conv.session, "", false)
+	if st.Word != "working" || st.Group != api.Running {
+		t.Fatalf("expected StandingOf with active_background_tasks=2 to be working/Running, got %+v", st)
+	}
+	osc := a.status.compute(a.conv)
+	if osc.State != ansi.ProgramStateWorking || osc.Message != "2 background tasks running" {
+		t.Fatalf("expected OSC 7501 working for background tasks, got %+v", osc)
+	}
+	// Other sessions with active background tasks count as running in status bar badge.
+	a.sessions = append(a.sessions, wire.Session{
+		SessionID:             "ses_bg_worker",
+		Name:                  "Subagent worker",
+		Agent:                 "claude",
+		RuntimeVersion:        2,
+		MachineStatus:         wire.MachineStatusHydrated,
+		ActiveBackgroundTasks: 1,
+	})
+	_, _, running := a.otherSessionsSummary()
+	if running < 1 {
+		t.Fatalf("expected background-task session counted as running, got running=%d", running)
+	}
+
+	// 2. Autonomous turn running shows "Working in background" + bg task count.
+	a.conv.session.CurrentTurnID = "turn_auto_1"
+	a.conv.applySync(&api.Sync{
+		Session: a.conv.session,
+		Turns:   []wire.Turn{{TurnID: "turn_auto_1", Origin: wire.TurnOriginAutonomous, Status: wire.TurnStatusActive, CreatedAt: now}},
+		Items:   nil,
+	})
+	autoView := ansi.Strip(a.View().Content)
+	for _, want := range []string{"Working in background", "2 bg tasks"} {
+		if !strings.Contains(autoView, want) {
+			t.Fatalf("expected autonomous turn view to contain %q:\n%s", want, autoView)
+		}
+	}
+	if osc := a.status.compute(a.conv); osc.Message != "Working in background" {
+		t.Fatalf("expected OSC 7501 message 'Working in background', got %+v", osc)
+	}
+	// Completed autonomous turn annotates "(background)" on turn-end divider.
+	endLine := ansi.Strip(renderTurnEnd(wire.Turn{
+		TurnID:      "turn_auto_1",
+		Origin:      wire.TurnOriginAutonomous,
+		Status:      wire.TurnStatusCompleted,
+		CreatedAt:   now,
+		CompletedAt: now.Add(5 * time.Second),
+	}, 80, now).Paint(nil, 0))
+	if !strings.Contains(endLine, "done (background)") {
+		t.Fatalf("expected autonomous turn end to include 'done (background)', got %q", endLine)
+	}
+
+	// 3. Capability-gated Steering vs Queued composer placeholder and pending banner.
+	a.conv.session.ActiveBackgroundTasks = 0
+	a.conv.session.SupportsSteering = true
+	a.conv.pending = []api.PendingMessage{{RequestID: "req_s", Text: "focus on tests", Kind: "inbox", DeliveryMode: wire.DeliveryModeSteer}}
+	steerView := ansi.Strip(a.View().Content)
+	for _, want := range []string{"Steer the running turn…", "Steering · sending to active turn:", "focus on tests"} {
+		if !strings.Contains(steerView, want) {
+			t.Fatalf("expected steering view to contain %q:\n%s", want, steerView)
+		}
+	}
+	a.conv.session.SupportsSteering = false
+	a.conv.pending = []api.PendingMessage{{RequestID: "req_q", Text: "next step", Kind: "inbox", DeliveryMode: wire.DeliveryModeQueue}}
+	queueView := ansi.Strip(a.View().Content)
+	for _, want := range []string{"Queue follow-up message", "Queued · runs after current turn:", "next step"} {
+		if !strings.Contains(queueView, want) {
+			t.Fatalf("expected queued view to contain %q:\n%s", want, queueView)
+		}
+	}
+
+	// 4. Re-gated zero-output auth_required turn prunes the reverted user item + empty turn.
+	unauth := false
+	a.conv.session.CurrentTurnID = ""
+	a.conv.session.AgentAuthenticated = &unauth
+	a.conv.applySync(&api.Sync{
+		Session: a.conv.session,
+		Turns:   []wire.Turn{{TurnID: "turn_expired", Status: wire.TurnStatusActive, CreatedAt: now}},
+		Items: []wire.TranscriptItem{
+			{Sequence: 700, TurnID: "turn_expired", Kind: wire.ItemKindUser, Payload: json.RawMessage(`{"request_id":"req_regate","text":"retry me"}`), CreatedAt: now},
+		},
+		TranscriptNextCursor: 700,
+	})
+	a.conv.applySync(&api.Sync{
+		Session: a.conv.session,
+		PendingMessages: []api.PendingMessage{
+			{RequestID: "req_regate", Text: "retry me", Kind: "inbox"},
+		},
+		TranscriptNextCursor: 700,
+	})
+	for _, it := range a.conv.items {
+		if it.Sequence == 700 {
+			t.Fatal("expected re-gated user item seq 700 to be pruned from conversation items")
+		}
+	}
+	if _, exists := a.conv.turns["turn_expired"]; exists {
+		t.Fatal("expected re-gated empty turn_expired to be pruned from conversation turns")
 	}
 }

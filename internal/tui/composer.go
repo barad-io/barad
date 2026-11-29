@@ -188,12 +188,44 @@ func (a *app) completions() []completionItem {
 	return nil
 }
 
-// renderQueuedBanner renders uniform post-turn queued prompts held by the server
-// or currently uploading.
+func bgTaskLabel(n int) string {
+	if n == 1 {
+		return "1 background task running"
+	}
+	return fmt.Sprintf("%d background tasks running", n)
+}
+
+func bgTaskShort(n int) string {
+	if n == 1 {
+		return "1 bg task"
+	}
+	return fmt.Sprintf("%d bg tasks", n)
+}
+
+// renderBackgroundBanner renders a live activity line when protocol-tracked
+// background tasks/subagents are active with no foreground turn running.
+func (a *app) renderBackgroundBanner(w int) []Line {
+	if a.conv == nil {
+		return nil
+	}
+	s := a.conv.session
+	if s.CurrentTurnID != "" || s.ActiveBackgroundTasks <= 0 || s.MachineStatus != wire.MachineStatusHydrated {
+		return nil
+	}
+	label := bgTaskLabel(s.ActiveBackgroundTasks)
+	return []Line{
+		{},
+		{S(Spinner[a.frame%len(Spinner)]+" ", SAgent.Bold(true)), S(ansi.Truncate(label, max(10, w-2), "…"), SAgent.Bold(true))},
+	}
+}
+
+// renderQueuedBanner renders pending prompts held by the server (annotated with
+// Steering vs Queued delivery mode) or currently uploading.
 func (a *app) renderQueuedBanner(w int) []Line {
 	if a.conv == nil {
 		return nil
 	}
+	s := a.conv.session
 	var rows []Line
 	for _, p := range a.conv.pending {
 		first, _, more := strings.Cut(strings.TrimSpace(p.Text), "\n")
@@ -203,14 +235,23 @@ func (a *app) renderQueuedBanner(w int) []Line {
 		if first == "" && len(p.Media) > 0 {
 			first = fmt.Sprintf("[%d attachment(s)]", len(p.Media))
 		}
+		mode := p.DeliveryMode
+		if mode == "" && s.SupportsSteering && s.CurrentTurnID != "" && s.MachineStatus == wire.MachineStatusHydrated && !s.AuthRequired() {
+			mode = wire.DeliveryModeSteer
+		}
 		badge := "Queued · runs after current turn: "
-		if a.conv.session.AuthRequired() {
-			badge = "Queued · runs after /login: "
-		} else if a.conv.session.CurrentTurnID == "" {
+		badgeSt := SAgent
+		if s.AuthRequired() {
+			badge = "Waiting for sign-in · will run automatically: "
+			badgeSt = SWarn
+		} else if mode == wire.DeliveryModeSteer {
+			badge = "Steering · sending to active turn: "
+			badgeSt = SAccent
+		} else if s.CurrentTurnID == "" {
 			badge = "Queued · starting: "
 		}
 		avail := max(10, w-ansi.StringWidth(badge)-4)
-		rows = append(rows, Line{S("↳ ", SAgent.Bold(true)), S(badge, SAgent), S(ansi.Truncate(first, avail, "…"), SSec)})
+		rows = append(rows, Line{S("↳ ", badgeSt.Bold(true)), S(badge, badgeSt), S(ansi.Truncate(first, avail, "…"), SSec)})
 	}
 	for _, p := range a.conv.sending {
 		first, _, _ := strings.Cut(strings.TrimSpace(p.Text), "\n")
@@ -289,9 +330,18 @@ func (a *app) renderComposer(w int) []Line {
 	} else if !a.conv.session.IsV2() {
 		placeholder = "Legacy read-only session · run /continue to continue in v2"
 	} else if a.conv.session.CurrentTurnID != "" {
-		placeholder = "Queue follow-up message (runs after current turn)… Esc to stop"
-		if w < 62 {
-			placeholder = "Queue next prompt… (Esc stops)"
+		s := a.conv.session
+		canSteer := s.SupportsSteering && !s.AuthRequired() && a.cancelRequestedOn != s.CurrentTurnID
+		if canSteer {
+			placeholder = "Steer the running turn… (Esc to stop)"
+			if w < 62 {
+				placeholder = "Steer turn… (Esc stops)"
+			}
+		} else {
+			placeholder = "Queue follow-up message (runs after current turn)… Esc to stop"
+			if w < 62 {
+				placeholder = "Queue next prompt… (Esc stops)"
+			}
 		}
 	}
 
@@ -319,7 +369,7 @@ func (a *app) otherSessionsSummary() (needs, alerts, running int) {
 			alerts++
 			continue
 		}
-		if s.CurrentTurnID != "" || s.MachineStatus == wire.MachineStatusHydrating {
+		if s.CurrentTurnID != "" || s.ActiveBackgroundTasks > 0 || s.MachineStatus == wire.MachineStatusHydrating {
 			running++
 			continue
 		}
@@ -489,6 +539,8 @@ func footerState(s wire.Session, c *conversation) (string, lipgloss.Style) {
 		return "broken", SDanger.Bold(true)
 	case s.CurrentTurnID != "":
 		return "working", SAgent.Bold(true)
+	case s.ActiveBackgroundTasks > 0 && s.MachineStatus == wire.MachineStatusHydrated:
+		return bgTaskShort(s.ActiveBackgroundTasks), SAgent.Bold(true)
 	case s.AuthRequired():
 		return "sign-in required", SWarn.Bold(true)
 	case s.MachineStatus == wire.MachineStatusHydrating:

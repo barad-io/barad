@@ -14,6 +14,7 @@ type (
 	ReasoningEffort string
 	MachineStatus   string
 	TurnStatus      string
+	TurnOrigin      string
 	ItemKind        string
 	EventKind       string
 )
@@ -35,6 +36,12 @@ const (
 	TurnStatusCompleted  TurnStatus = "completed"
 	TurnStatusFailed     TurnStatus = "failed"
 	TurnStatusCancelled  TurnStatus = "cancelled"
+
+	TurnOriginUser       TurnOrigin = "user"
+	TurnOriginAutonomous TurnOrigin = "autonomous"
+
+	DeliveryModeSteer = "steer"
+	DeliveryModeQueue = "queue"
 
 	ItemKindUser              ItemKind = "user"
 	ItemKindAssistant         ItemKind = "assistant"
@@ -75,20 +82,22 @@ type TokenUsage struct {
 }
 
 type Session struct {
-	SessionID          string          `json:"session_id"`
-	Name               string          `json:"name,omitempty"`
-	ProviderResourceID string          `json:"provider_resource_id"`
-	Provider           Provider        `json:"provider"`
-	Agent              string          `json:"agent,omitempty"`
-	RuntimeVersion     int             `json:"runtime_version,omitempty"`
-	Size               string          `json:"size,omitempty"`
-	AgentAuthenticated *bool           `json:"agent_authenticated,omitempty"`
-	AgentAuthMethod    string          `json:"agent_auth_method,omitempty"`
-	LegacySourceID     string          `json:"legacy_source_id,omitempty"`
-	Model              string          `json:"model"`
-	ReasoningEffort    ReasoningEffort `json:"reasoning_effort,omitempty"`
-	FastMode           bool            `json:"fast_mode"`
-	MachineStatus      MachineStatus   `json:"machine_status"`
+	SessionID             string          `json:"session_id"`
+	Name                  string          `json:"name,omitempty"`
+	ProviderResourceID    string          `json:"provider_resource_id"`
+	Provider              Provider        `json:"provider"`
+	Agent                 string          `json:"agent,omitempty"`
+	RuntimeVersion        int             `json:"runtime_version,omitempty"`
+	Size                  string          `json:"size,omitempty"`
+	AgentAuthenticated    *bool           `json:"agent_authenticated,omitempty"`
+	AgentAuthMethod       string          `json:"agent_auth_method,omitempty"`
+	SupportsSteering      bool            `json:"supports_steering,omitempty"`
+	ActiveBackgroundTasks int             `json:"active_background_tasks,omitempty"`
+	LegacySourceID        string          `json:"legacy_source_id,omitempty"`
+	Model                 string          `json:"model"`
+	ReasoningEffort       ReasoningEffort `json:"reasoning_effort,omitempty"`
+	FastMode              bool            `json:"fast_mode"`
+	MachineStatus         MachineStatus   `json:"machine_status"`
 	// When an idle awake computer sleeps: ten minutes after its last activity. A turn or a
 	// running command keeps it awake.
 	DehydrateAfter            time.Time         `json:"dehydrate_after,omitzero"`
@@ -151,6 +160,7 @@ type ErrorInfo struct {
 
 type Turn struct {
 	TurnID          string     `json:"turn_id"`
+	Origin          TurnOrigin `json:"origin,omitempty"`
 	Status          TurnStatus `json:"status"`
 	CancelRequested bool       `json:"cancel_requested"`
 	Failure         *ErrorInfo `json:"failure,omitempty"`
@@ -232,8 +242,17 @@ type SessionProposalView struct {
 	Decision *SessionProposalDecision `json:"decision,omitempty"`
 }
 
+type InboxMessage struct {
+	RequestID    string           `json:"request_id"`
+	Text         string           `json:"text"`
+	DeliveryMode string           `json:"delivery_mode,omitempty"`
+	Media        []PromptMediaRef `json:"media,omitempty"`
+	CreatedAt    time.Time        `json:"created_at"`
+}
+
 type MessageAdmission struct {
-	Session *Session `json:"session"`
+	Session *Session      `json:"session"`
+	Inbox   *InboxMessage `json:"inbox,omitempty"`
 }
 
 // SessionGitRepository is a repository a session's Git credentials reach.
