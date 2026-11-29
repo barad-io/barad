@@ -359,7 +359,8 @@ func (c *conversation) exchanges() []exchange {
 }
 
 // scrollBlock is one independently committable primary-scrollback unit keyed by
-// immutable identity ("user:<seq>", "compact:<seq>", "turn:<turnID>", or "anon:<seq>").
+// immutable identity ("user:<seq>", "compact:<seq>", "turn:<turnID>" /
+// "turn:<turnID>:<seq>" for post-steer segments, or "anon:<seq>").
 type scrollBlock struct {
 	key    string
 	turnID string
@@ -518,27 +519,41 @@ func (c *conversation) derive() []exchange {
 
 func (c *conversation) deriveBlocks() []scrollBlock {
 	var out []scrollBlock
-	byKey := map[string]int{}
 	calls := map[string]*step{}
 	anonKey := ""
+	seenTurnBlock := map[string]bool{}
+	lastTurnBlock := map[string]int{} // turnID -> latest turn segment block index in out
+	lastItemBlock := map[string]int{} // turnID -> latest block index (incl. steered user/compact) touched by turnID
 
 	blockForTurn := func(turnID string, seq int64) *scrollBlock {
 		if turnID != "" {
 			anonKey = ""
-			key := "turn:" + turnID
-			if idx, ok := byKey[key]; ok {
-				return &out[idx]
+			// Only append to the current tail block when it belongs to the same turn.
+			// Never jump backward across an intervening user (mid-turn steer) or
+			// compaction block, which would pull later responses ahead of the steer.
+			if n := len(out); n > 0 && out[n-1].turnID == turnID {
+				return &out[n-1]
 			}
-			byKey[key] = len(out)
+			key := "turn:" + turnID
+			if seenTurnBlock[turnID] {
+				if seq > 0 {
+					key = fmt.Sprintf("turn:%s:%d", turnID, seq)
+				} else {
+					key = "turn:" + turnID + ":live"
+				}
+			}
+			seenTurnBlock[turnID] = true
+			idx := len(out)
 			out = append(out, scrollBlock{key: key, turnID: turnID})
-			return &out[len(out)-1]
+			lastTurnBlock[turnID] = idx
+			lastItemBlock[turnID] = idx
+			return &out[idx]
 		}
-		if anonKey == "" {
+		if anonKey == "" || len(out) == 0 || out[len(out)-1].key != anonKey {
 			anonKey = fmt.Sprintf("anon:%d", seq)
-			byKey[anonKey] = len(out)
 			out = append(out, scrollBlock{key: anonKey})
 		}
-		return &out[byKey[anonKey]]
+		return &out[len(out)-1]
 	}
 	runFor := func(turnID string, seq int64) *part {
 		b := blockForTurn(turnID, seq)
@@ -556,19 +571,23 @@ func (c *conversation) deriveBlocks() []scrollBlock {
 		case wire.ItemKindUser:
 			anonKey = ""
 			key := fmt.Sprintf("user:%d", it.Sequence)
-			byKey[key] = len(out)
 			out = append(out, scrollBlock{
 				key: key,
 				ex:  exchange{user: &userMessage{text: r.text, media: r.media, at: it.CreatedAt}},
 			})
+			if it.TurnID != "" {
+				lastItemBlock[it.TurnID] = len(out) - 1
+			}
 		case wire.ItemKindContextCompaction:
 			anonKey = ""
 			key := fmt.Sprintf("compact:%d", it.Sequence)
-			byKey[key] = len(out)
 			out = append(out, scrollBlock{
 				key: key,
 				ex:  exchange{parts: []part{{kind: partCompaction, text: r.text}}},
 			})
+			if it.TurnID != "" {
+				lastItemBlock[it.TurnID] = len(out) - 1
+			}
 		case wire.ItemKindReasoning:
 			if r.text != "" {
 				run := runFor(it.TurnID, it.Sequence)
@@ -616,27 +635,55 @@ func (c *conversation) deriveBlocks() []scrollBlock {
 		ended = append(ended, id)
 	}
 	sort.Slice(ended, func(i, j int) bool { return c.turns[ended[i]].CreatedAt.Before(c.turns[ended[j]].CreatedAt) })
+	endBlocksAfter := map[int][]scrollBlock{}
+	var orphanEnds []scrollBlock
 	for _, id := range ended {
 		t := c.turns[id]
 		if t.Status != wire.TurnStatusFailed && t.Status != wire.TurnStatusCompleted && t.Status != wire.TurnStatusCancelled {
 			continue
 		}
-		key := "turn:" + id
-		idx, ok := byKey[key]
-		if !ok {
-			if id != c.session.LatestTerminalTurnID {
-				continue
-			}
-			byKey[key] = len(out)
-			out = append(out, scrollBlock{key: key, turnID: id})
-			idx = len(out) - 1
-		}
+		var endParts []part
 		switch t.Status {
 		case wire.TurnStatusFailed:
-			out[idx].ex.parts = append(out[idx].ex.parts, part{kind: partFailure, turnID: id, turn: &t}, part{kind: partEnd, turnID: id, turn: &t})
+			endParts = []part{{kind: partFailure, turnID: id, turn: &t}, {kind: partEnd, turnID: id, turn: &t}}
 		case wire.TurnStatusCompleted, wire.TurnStatusCancelled:
-			out[idx].ex.parts = append(out[idx].ex.parts, part{kind: partEnd, turnID: id, turn: &t})
+			endParts = []part{{kind: partEnd, turnID: id, turn: &t}}
 		}
+		tbIdx, hasTB := lastTurnBlock[id]
+		itemIdx, hasItem := lastItemBlock[id]
+		switch {
+		case hasTB && (!hasItem || tbIdx >= itemIdx):
+			out[tbIdx].ex.parts = append(out[tbIdx].ex.parts, endParts...)
+		case hasItem:
+			endKey := "turn:" + id
+			if seenTurnBlock[id] {
+				endKey = "turn:" + id + ":end"
+			}
+			endBlocksAfter[itemIdx] = append(endBlocksAfter[itemIdx], scrollBlock{
+				key:    endKey,
+				turnID: id,
+				ex:     exchange{parts: endParts},
+			})
+		case id == c.session.LatestTerminalTurnID:
+			orphanEnds = append(orphanEnds, scrollBlock{
+				key:    "turn:" + id,
+				turnID: id,
+				ex:     exchange{parts: endParts},
+			})
+		}
+	}
+	if len(endBlocksAfter) > 0 {
+		expanded := make([]scrollBlock, 0, len(out)+len(endBlocksAfter))
+		for i, b := range out {
+			expanded = append(expanded, b)
+			if extra := endBlocksAfter[i]; len(extra) > 0 {
+				expanded = append(expanded, extra...)
+			}
+		}
+		out = expanded
+	}
+	if len(orphanEnds) > 0 {
+		out = append(out, orphanEnds...)
 	}
 
 	// Active turn state.

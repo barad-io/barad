@@ -1400,3 +1400,105 @@ func TestDuplexBackgroundTasksSteeringAutonomousAndRegate(t *testing.T) {
 		t.Fatal("expected re-gated empty turn_expired to be pruned from conversation turns")
 	}
 }
+
+func TestSteeredTurnPreservesChronologicalUserAndAssistantOrder(t *testing.T) {
+	a, _ := setupApp(t, Options{SessionQuery: "ses_checkout"})
+	if len(a.pendingFlush) > 0 {
+		_, _ = a.Update(flushPendingMsg{gen: a.flushGen})
+	}
+	now := time.Now()
+	sess := a.conv.session
+	sess.CurrentTurnID = "t_steer"
+	sess.MachineStatus = wire.MachineStatusHydrated
+	sess.UpdatedAt = now.Add(time.Minute)
+
+	// 1. Live steered turn: initial prompt -> pre-steer reply -> steer 1 -> steer 2 -> post-steer reply.
+	a.conv.applySync(&api.Sync{
+		Session: sess,
+		Turns:   []wire.Turn{{TurnID: "t_steer", Status: wire.TurnStatusActive, CreatedAt: now}},
+		Items: []wire.TranscriptItem{
+			{Sequence: 900, TurnID: "t_steer", Kind: wire.ItemKindUser, Payload: json.RawMessage(`{"text":"initial question"}`), CreatedAt: now},
+			{Sequence: 901, TurnID: "t_steer", Kind: wire.ItemKindAssistant, Payload: json.RawMessage(`{"text":"pre-steer investigation"}`), CreatedAt: now.Add(time.Second)},
+			{Sequence: 902, TurnID: "t_steer", Kind: wire.ItemKindUser, Payload: json.RawMessage(`{"text":"steer one: rogue icon"}`), CreatedAt: now.Add(2 * time.Second)},
+			{Sequence: 903, TurnID: "t_steer", Kind: wire.ItemKindUser, Payload: json.RawMessage(`{"text":"steer two: legendary slot"}`), CreatedAt: now.Add(3 * time.Second)},
+			{Sequence: 904, TurnID: "t_steer", Kind: wire.ItemKindAssistant, Payload: json.RawMessage(`{"text":"post-steer answer about rogue icon"}`), CreatedAt: now.Add(4 * time.Second)},
+		},
+		TranscriptNextCursor: 904,
+	})
+	_ = a.flushCommitted()
+	// Initial prompt commits immediately, while pre-steer segment, steers, and post-steer segment stay live in order.
+	if !a.committed["user:900"] {
+		t.Fatal("expected initial user prompt user:900 to commit")
+	}
+	if a.committed["turn:t_steer"] || a.committed["user:902"] || a.committed["user:903"] || a.committed["turn:t_steer:904"] {
+		t.Fatalf("expected active steered turn segments to wait until settled, committed=%v", a.committed)
+	}
+	liveView := ansi.Strip(a.View().Content)
+	iPre := strings.Index(liveView, "pre-steer investigation")
+	iS1 := strings.Index(liveView, "steer one: rogue icon")
+	iS2 := strings.Index(liveView, "steer two: legendary slot")
+	iPost := strings.Index(liveView, "post-steer answer about rogue icon")
+	if !(0 <= iPre && iPre < iS1 && iS1 < iS2 && iS2 < iPost) {
+		t.Fatalf("expected live steered turn in exact chronological order, indices=(%d,%d,%d,%d):\n%s", iPre, iS1, iS2, iPost, liveView)
+	}
+
+	// 2. Turn completes: ✓ done must land AFTER the steers and post-steer reply, never before them.
+	sess.CurrentTurnID = ""
+	sess.LatestTerminalTurnID = "t_steer"
+	sess.LatestTerminalTurnStatus = wire.TurnStatusCompleted
+	sess.UpdatedAt = now.Add(2 * time.Minute)
+	a.conv.applySync(&api.Sync{
+		Session:              sess,
+		Turns:                []wire.Turn{{TurnID: "t_steer", Status: wire.TurnStatusCompleted, CreatedAt: now, CompletedAt: now.Add(10 * time.Second)}},
+		TranscriptNextCursor: 904,
+	})
+	blks := a.conv.blocks()
+	var keys []string
+	var rendered []string
+	for _, b := range blks {
+		if b.key == "user:900" || strings.HasPrefix(b.key, "turn:t_steer") || b.key == "user:902" || b.key == "user:903" {
+			keys = append(keys, b.key)
+			rendered = append(rendered, renderExchange(a.conv, b.ex, 100, a.prefs.Work, a.frame, a.now, "")...)
+		}
+	}
+	wantKeys := []string{"user:900", "turn:t_steer", "user:902", "user:903", "turn:t_steer:904"}
+	if strings.Join(keys, ",") != strings.Join(wantKeys, ",") {
+		t.Fatalf("unexpected block order: got %v, want %v", keys, wantKeys)
+	}
+	full := ansi.Strip(strings.Join(rendered, "\n"))
+	iInit := strings.Index(full, "initial question")
+	iPre = strings.Index(full, "pre-steer investigation")
+	iS1 = strings.Index(full, "steer one: rogue icon")
+	iS2 = strings.Index(full, "steer two: legendary slot")
+	iPost = strings.Index(full, "post-steer answer about rogue icon")
+	iDone := strings.Index(full, "✓ done")
+	if !(0 <= iInit && iInit < iPre && iPre < iS1 && iS1 < iS2 && iS2 < iPost && iPost < iDone) {
+		t.Fatalf("expected settled transcript order init < pre < s1 < s2 < post < done, got (%d,%d,%d,%d,%d,%d):\n%s",
+			iInit, iPre, iS1, iS2, iPost, iDone, full)
+	}
+
+	// 3. Late steer with no further reply before cancel places "■ stopped" AFTER the steer.
+	sess.LatestTerminalTurnID = "t_late"
+	sess.LatestTerminalTurnStatus = wire.TurnStatusCancelled
+	sess.UpdatedAt = now.Add(3 * time.Minute)
+	a.conv.applySync(&api.Sync{
+		Session: sess,
+		Turns:   []wire.Turn{{TurnID: "t_late", Status: wire.TurnStatusCancelled, CreatedAt: now.Add(20 * time.Second), CompletedAt: now.Add(25 * time.Second)}},
+		Items: []wire.TranscriptItem{
+			{Sequence: 910, TurnID: "t_late", Kind: wire.ItemKindUser, Payload: json.RawMessage(`{"text":"second task"}`), CreatedAt: now.Add(20 * time.Second)},
+			{Sequence: 911, TurnID: "t_late", Kind: wire.ItemKindAssistant, Payload: json.RawMessage(`{"text":"starting second task"}`), CreatedAt: now.Add(21 * time.Second)},
+			{Sequence: 912, TurnID: "t_late", Kind: wire.ItemKindUser, Payload: json.RawMessage(`{"text":"nevermind stop"}`), CreatedAt: now.Add(22 * time.Second)},
+		},
+		TranscriptNextCursor: 912,
+	})
+	var lateKeys []string
+	for _, b := range a.conv.blocks() {
+		if b.key == "user:910" || b.key == "user:912" || strings.HasPrefix(b.key, "turn:t_late") {
+			lateKeys = append(lateKeys, b.key)
+		}
+	}
+	wantLate := []string{"user:910", "turn:t_late", "user:912", "turn:t_late:end"}
+	if strings.Join(lateKeys, ",") != strings.Join(wantLate, ",") {
+		t.Fatalf("unexpected late-steer block order: got %v, want %v", lateKeys, wantLate)
+	}
+}
