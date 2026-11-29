@@ -16,6 +16,7 @@ import (
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/barad-io/barad/internal/api"
 	"github.com/barad-io/barad/internal/prefs"
@@ -82,7 +83,9 @@ type app struct {
 	clearingScrollback   bool     // wait for ClearScreen's FPS flush before next tea.Println
 	lastViewLines        int      // line count of the last rendered primary-buffer View()
 	turnPeakLines        int      // monotonic View() height floor during an active turn so status bar never jumps up
+	printedLines         int      // physical terminal rows emitted to primary scrollback since last clear
 	pendingFlush         []string // settled scrollback lines waiting 1 FPS frame for View() to shrink
+	pendingFlushRows     int      // physical terminal rows staged in pendingFlush
 	flushGen             uint64   // invalidates stale flushPendingMsg across session switches
 	flushed              int      // settled exchanges already printed via tea.Println
 	headerPrinted        bool     // whether the attached session header divider was printed
@@ -623,7 +626,7 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				lines = append(lines, renderExchange(a.conv, ex, a.w, a.prefs.Work, a.frame, a.now, a.cancelRequestedOn)...)
 				lines = append(lines, "")
 			}
-			return a, printlnChunked(lines, a.h)
+			return a, a.queueScrollbackPrint(lines)
 		}
 		a.flash("No older messages", false)
 		return a, nil
@@ -923,7 +926,9 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			a.compSel = 0
 			a.transcript = nil
 			a.turnPeakLines = 0
+			a.printedLines = 0
 			a.pendingFlush = nil
+			a.pendingFlushRows = 0
 			a.flushGen++
 			a.flushed = 0
 			a.headerPrinted = false
@@ -1217,18 +1222,27 @@ func (a *app) View() tea.View {
 	// 5. Single empty line, then thin status footer.
 	bottom = append(bottom, "", a.renderFooter(w).Paint(nil, 0))
 
-	// During an active turn, keep View() height monotonically non-decreasing
-	// (capped to terminal height) so transient drops in live tool/thought lines
-	// never lift the composer and status bar off the bottom row.
+	// Keep the composer and status bar anchored to the exact bottom row:
+	// 1. When printed scrollback hasn't filled the viewport yet (brand-new
+	//    session, short history, or tall terminal), pad View() to fill the
+	//    remaining rows (a.h - printed) so nothing floats partway up the screen.
+	// 2. During an active turn, also keep View() height monotonically
+	//    non-decreasing (capped to terminal height) so transient drops in live
+	//    tool/thought lines never lift the status bar off the bottom row.
+	target := 0
+	effectivePrinted := a.printedLines + a.pendingFlushRows
+	if a.h > 0 && effectivePrinted < a.h {
+		target = a.h - effectivePrinted
+	}
 	if a.hasMovingExchange() {
 		rawLen := len(sections) + len(bottom)
 		if rawLen > a.turnPeakLines {
 			a.turnPeakLines = rawLen
 		}
-		target := min(a.turnPeakLines, max(a.h, 8))
-		for len(sections)+len(bottom) < target {
-			sections = append(sections, "")
-		}
+		target = max(target, min(a.turnPeakLines, max(a.h, 8)))
+	}
+	for len(sections)+len(bottom) < target {
+		sections = append(sections, "")
 	}
 
 	sections = append(sections, bottom...)
@@ -1305,27 +1319,58 @@ func (a *app) flushCommitted() tea.Cmd {
 	if !a.hasMovingExchange() {
 		a.turnPeakLines = 0
 	}
-	// If the previous primary-buffer View() was taller than the idle 5-line
-	// composer (e.g. streaming text, live tools, or "Loading conversation…"),
-	// wait one FPS tick (25ms) so Bubble Tea shrinks cellbuf.Height() BEFORE
-	// tea.Println (insertAbove) runs. Otherwise insertAbove reserves the old
-	// taller height and leaves blank dead rows underneath the status bar.
+	return a.queueScrollbackPrint(lines)
+}
+
+// physicalRowCount matches Bubble Tea v2's cursedRenderer.insertAbove row math
+// so a.printedLines tracks the exact number of terminal rows emitted to primary
+// scrollback since the last clearTerminalScrollback.
+func physicalRowCount(lines []string, termW int) int {
+	rows := 0
+	for _, raw := range lines {
+		for _, line := range strings.Split(raw, "\n") {
+			rows++
+			if termW > 0 {
+				if w := ansi.StringWidth(line); w > termW {
+					rows += w / termW
+				}
+			}
+		}
+	}
+	return rows
+}
+
+// queueScrollbackPrint emits lines to Bubble Tea's primary scrollback, deferring
+// by one FPS tick (25ms) whenever View() needs to shrink first so insertAbove
+// never reserves the old taller height and leaves blank rows below the footer.
+func (a *app) queueScrollbackPrint(lines []string) tea.Cmd {
+	if len(lines) == 0 {
+		return nil
+	}
+	incomingRows := physicalRowCount(lines, a.w)
+	futurePrinted := a.printedLines + a.pendingFlushRows + incomingRows
 	const idleComposerLines = 5
-	if a.lastViewLines > idleComposerLines {
+	futureTarget := max(idleComposerLines, a.h-futurePrinted)
+	if len(a.pendingFlush) > 0 || a.lastViewLines > futureTarget {
 		a.pendingFlush = append(a.pendingFlush, lines...)
+		a.pendingFlushRows += incomingRows
 		a.flushGen++
 		gen := a.flushGen
 		return tea.Tick(25*time.Millisecond, func(time.Time) tea.Msg { return flushPendingMsg{gen: gen} })
 	}
+	a.printedLines += incomingRows
 	return printlnChunked(lines, a.h)
 }
 
 func (a *app) drainPendingFlush() tea.Cmd {
 	lines := a.pendingFlush
+	rows := a.pendingFlushRows
 	a.pendingFlush = nil
+	a.pendingFlushRows = 0
 	if len(lines) == 0 {
 		return nil
 	}
+	a.printedLines += rows
 	return printlnChunked(lines, a.h)
 }
 
@@ -1419,7 +1464,11 @@ func (a *app) attachSession(s wire.Session) tea.Cmd {
 	a.transcript = nil
 	a.clearingScrollback = shouldClear
 	a.turnPeakLines = 0
+	if shouldClear {
+		a.printedLines = 0
+	}
 	a.pendingFlush = nil
+	a.pendingFlushRows = 0
 	a.flushGen++
 	a.flushed = 0
 	a.headerPrinted = false

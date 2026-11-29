@@ -375,10 +375,21 @@ func TestPickerGroupsCtrlRReadToggleAndDefaultModelDisplay(t *testing.T) {
 	if !strings.Contains(footer, "agy/default (Gemini 4 Neon)/high") {
 		t.Fatalf("footer did not show resolved default model:\n%s", footer)
 	}
-	// Verify single empty line above composer divider and between composer and status bar.
+	// Verify empty session fills viewport to anchor status bar to the bottom row,
+	// with a single empty line above the composer divider and between composer and status bar.
 	lines := strings.Split(footer, "\n")
-	if len(lines) < 5 || lines[0] != "" || !strings.HasPrefix(lines[1], "────") || lines[len(lines)-2] != "" {
-		t.Fatalf("expected single empty line above composer divider and between composer and status bar, got lines=%q", lines)
+	if len(lines) != a.h {
+		t.Fatalf("expected empty session View() to fill terminal height %d so status bar stays anchored at bottom, got %d lines", a.h, len(lines))
+	}
+	tail := lines[len(lines)-5:]
+	if tail[0] != "" || !strings.HasPrefix(tail[1], "────") || tail[3] != "" {
+		t.Fatalf("expected single empty line above composer divider and between composer and status bar, got tail=%q", tail)
+	}
+	// Once scrollback fills the viewport, idle View() is exactly those 5 lines.
+	a.printedLines = a.h
+	idleLines := strings.Split(ansi.Strip(a.View().Content), "\n")
+	if len(idleLines) != 5 || idleLines[0] != "" || !strings.HasPrefix(idleLines[1], "────") || idleLines[3] != "" {
+		t.Fatalf("expected 5-line idle View() once scrollback fills screen, got lines=%q", idleLines)
 	}
 	// Verify /model shows "CLI Default (Gemini 4 Neon)".
 	a.openModelOverlay()
@@ -1142,5 +1153,81 @@ func TestComposerDraftsAreSessionSpecificAndPersist(t *testing.T) {
 	}
 	if reloaded.comp.Value() != "bump! sdk version" {
 		t.Fatalf("expected persisted draft on reload, got %q", reloaded.comp.Value())
+	}
+}
+
+func TestShortSessionPinsComposerAndFooterToBottom(t *testing.T) {
+	a, _ := setupApp(t, Options{SessionQuery: "ses_checkout"})
+	a.w, a.h = 160, 72
+
+	// Simulate switching into a session whose initial settled history is shorter
+	// than the terminal height (e.g. 64 rows on a 72-row terminal).
+	var target wire.Session
+	for _, s := range a.sessions {
+		if s.SessionID == "ses_sdk" {
+			target = s
+			break
+		}
+	}
+	if target.SessionID == "" {
+		t.Fatal("missing ses_sdk fixture session")
+	}
+
+	_ = a.attachSession(target)
+	if a.printedLines != 0 {
+		t.Fatalf("expected attachSession clear to reset printedLines to 0, got %d", a.printedLines)
+	}
+	// During initial loading, View() fills the full 72 rows so composer+status stay at row 72.
+	_ = a.View()
+	if a.lastViewLines != 72 {
+		t.Fatalf("expected loading View() to fill 72 rows, got %d", a.lastViewLines)
+	}
+
+	// Clear finishes and 64 rows of settled history are ready to flush.
+	a.clearingScrollback = false
+	a.conv.initialized = true
+	a.headerPrinted = true
+	lines64 := make([]string, 64)
+	for i := range lines64 {
+		lines64[i] = "history line"
+	}
+	cmd := a.queueScrollbackPrint(lines64)
+	if cmd == nil || len(a.pendingFlush) != 64 || a.pendingFlushRows != 64 {
+		t.Fatalf("expected 64 lines staged while View() shrinks from 72 -> 8 (staged=%d, rows=%d)", len(a.pendingFlush), a.pendingFlushRows)
+	}
+
+	// Next View() frame shrinks to exact remaining height (72 - 64 = 8 rows).
+	_ = a.View()
+	if a.lastViewLines != 8 {
+		t.Fatalf("expected View() to shrink to remaining 8 rows before Println, got %d", a.lastViewLines)
+	}
+
+	// After drainPendingFlush, printedLines (64) + View() (8) == terminal height (72).
+	_, drainCmd := a.Update(flushPendingMsg{gen: a.flushGen})
+	if drainCmd == nil || a.printedLines != 64 || a.pendingFlushRows != 0 {
+		t.Fatalf("expected drainPendingFlush to record 64 printed rows, got printed=%d pendingRows=%d", a.printedLines, a.pendingFlushRows)
+	}
+	_ = a.View()
+	if a.printedLines+a.lastViewLines != a.h {
+		t.Fatalf("expected printed (%d) + View (%d) == terminal height (%d)", a.printedLines, a.lastViewLines, a.h)
+	}
+
+	// Once additional history pushes printedLines past terminal height, View() settles to 5 idle lines.
+	lines20 := make([]string, 20)
+	for i := range lines20 {
+		lines20[i] = "more history"
+	}
+	_ = a.queueScrollbackPrint(lines20)
+	_ = a.View()
+	if a.lastViewLines != 5 {
+		t.Fatalf("expected idle View() of 5 lines once scrollback fills terminal, got %d", a.lastViewLines)
+	}
+	_, _ = a.Update(flushPendingMsg{gen: a.flushGen})
+	if a.printedLines != 84 {
+		t.Fatalf("expected printedLines=84 after second flush, got %d", a.printedLines)
+	}
+	_ = a.View()
+	if a.lastViewLines != 5 {
+		t.Fatalf("expected 5-line idle View() after scrollback exceeds terminal height, got %d", a.lastViewLines)
 	}
 }
