@@ -315,15 +315,35 @@ func (c *conversation) exchanges() []exchange {
 
 func (c *conversation) derive() []exchange {
 	var out []exchange
-	current := func() *exchange {
+	terminalTurnOf := func(ex *exchange) string {
+		for _, p := range ex.parts {
+			if p.turnID == "" {
+				continue
+			}
+			if t, ok := c.turns[p.turnID]; ok {
+				switch t.Status {
+				case wire.TurnStatusCompleted, wire.TurnStatusFailed, wire.TurnStatusCancelled:
+					return p.turnID
+				}
+			}
+		}
+		return ""
+	}
+	currentForTurn := func(turnID string) *exchange {
 		if len(out) == 0 {
 			out = append(out, exchange{})
+		} else if turnID != "" {
+			if termID := terminalTurnOf(&out[len(out)-1]); termID != "" && termID != turnID {
+				// Autonomous or follow-up turn without a new user item: start a
+				// fresh exchange so already-flushed exchanges never mutate in place.
+				out = append(out, exchange{})
+			}
 		}
 		return &out[len(out)-1]
 	}
 	calls := map[string]*step{}
 	runFor := func(turnID string) *part {
-		ex := current()
+		ex := currentForTurn(turnID)
 		if n := len(ex.parts); n > 0 && ex.parts[n-1].kind == partRun && ex.parts[n-1].turnID == turnID {
 			return &ex.parts[n-1]
 		}
@@ -340,7 +360,8 @@ func (c *conversation) derive() []exchange {
 		case wire.ItemKindReasoning:
 			if r.text != "" {
 				run := runFor(it.TurnID)
-				run.steps = append(run.steps, &step{kind: "reasoning", call: it, think: r.text, live: it.Streaming})
+				live := it.Streaming && (it.TurnID == "" || it.TurnID == c.session.CurrentTurnID)
+				run.steps = append(run.steps, &step{kind: "reasoning", call: it, think: r.text, live: live})
 			}
 		case wire.ItemKindToolCall:
 			s := &step{kind: r.kind, call: it, args: r.args, arrayArgs: r.arrayArgs}
@@ -348,7 +369,7 @@ func (c *conversation) derive() []exchange {
 				calls[it.ToolCallID] = s
 			}
 			if s.kind == string(wire.CommandKindNewSession) {
-				ex := current()
+				ex := currentForTurn(it.TurnID)
 				ex.parts = append(ex.parts, part{kind: partProposal, turnID: it.TurnID, call: it, steps: []*step{s}})
 			} else {
 				run := runFor(it.TurnID)
@@ -363,11 +384,12 @@ func (c *conversation) derive() []exchange {
 			run.steps = append(run.steps, &step{kind: "tool", result: it})
 		case wire.ItemKindAssistant, wire.ItemKindProviderOutput:
 			if r.text != "" {
-				ex := current()
-				ex.parts = append(ex.parts, part{kind: partText, turnID: it.TurnID, text: r.text, live: it.Streaming})
+				ex := currentForTurn(it.TurnID)
+				live := it.Streaming && (it.TurnID == "" || it.TurnID == c.session.CurrentTurnID)
+				ex.parts = append(ex.parts, part{kind: partText, turnID: it.TurnID, text: r.text, live: live})
 			}
 		case wire.ItemKindContextCompaction:
-			ex := current()
+			ex := currentForTurn(it.TurnID)
 			ex.parts = append(ex.parts, part{kind: partCompaction, text: r.text})
 		}
 		if it.TurnID != "" && len(out) > 0 {
@@ -405,8 +427,8 @@ func (c *conversation) derive() []exchange {
 	}
 
 	// Active turn state.
-	if cur := c.session.CurrentTurnID; cur != "" && len(out) > 0 {
-		ex := &out[len(out)-1]
+	if cur := c.session.CurrentTurnID; cur != "" {
+		ex := currentForTurn(cur)
 		hasStreamingText := false
 		for _, p := range ex.parts {
 			if p.kind == partText && p.turnID == cur && p.live {
@@ -423,6 +445,16 @@ func (c *conversation) derive() []exchange {
 			ex.parts = append(ex.parts, part{kind: partText, turnID: cur, text: c.liveText, live: true})
 		}
 		ex.moving = true
+	} else if len(out) > 0 {
+		// Never flush a brand-new unanswered user prompt before its turn starts:
+		// /sync can deliver ItemKindUser slightly before session.CurrentTurnID is set.
+		// If we flushed it early, all subsequent turn steps would attach to an
+		// already-flushed exchange and vanish from View().
+		last := &out[len(out)-1]
+		archived := !c.session.ArchivedAt.IsZero() || c.session.MachineStatus == wire.MachineStatusArchived
+		if !archived && last.user != nil && len(last.parts) == 0 {
+			last.moving = true
+		}
 	}
 
 	for i := range out {

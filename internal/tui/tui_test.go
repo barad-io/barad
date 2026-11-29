@@ -1254,3 +1254,88 @@ func TestShortSessionPinsComposerAndFooterToBottom(t *testing.T) {
 		t.Fatalf("expected 5-line idle View() after scrollback exceeds terminal height, got %d", a.lastViewLines)
 	}
 }
+
+func TestUserPromptBeforeTurnStartsNeverSwallowsActiveTurn(t *testing.T) {
+	a, _ := setupApp(t, Options{SessionQuery: "ses_checkout"})
+	if len(a.pendingFlush) > 0 {
+		_, _ = a.Update(flushPendingMsg{gen: a.flushGen})
+	}
+	baseFlushed := a.flushed
+	now := time.Now()
+
+	// 1. User prompt arrives in /sync BEFORE session.CurrentTurnID is set (common
+	//    when sending from web app or right before relay promotes inbox -> turn).
+	a.conv.session.CurrentTurnID = ""
+	a.conv.applySync(&api.Sync{
+		Session: a.conv.session,
+		Items: []wire.TranscriptItem{
+			{Sequence: 500, Kind: wire.ItemKindUser, Payload: json.RawMessage(`{"text":"for the file:// thing, make links work on web"}`), CreatedAt: now},
+		},
+		TranscriptNextCursor: 500,
+	})
+	_ = a.flushCommitted()
+	if a.flushed != baseFlushed {
+		t.Fatalf("unanswered user prompt was prematurely flushed before turn started (flushed=%d, want %d)", a.flushed, baseFlushed)
+	}
+
+	// 2. Turn starts and streams reasoning + tool calls: View() MUST render them live!
+	a.conv.session.CurrentTurnID = "turn_web_links"
+	a.conv.applySync(&api.Sync{
+		Session: a.conv.session,
+		Turns:   []wire.Turn{{TurnID: "turn_web_links", Status: wire.TurnStatusActive, CreatedAt: now}},
+		Items: []wire.TranscriptItem{
+			{Sequence: 501, TurnID: "turn_web_links", Kind: wire.ItemKindReasoning, Payload: json.RawMessage(`{"text":"Checking openReviewWorkspaceFile in web/app.js"}`), Streaming: true, CreatedAt: now},
+			{Sequence: 502, TurnID: "turn_web_links", Kind: wire.ItemKindToolCall, ToolCallID: "tc_1", Payload: json.RawMessage(`{"kind":"bash","arguments":{"CommandLine":"grep openReviewWorkspaceFile web/app.js"}}`), CreatedAt: now},
+		},
+		TranscriptNextCursor: 502,
+	})
+	view := ansi.Strip(a.View().Content)
+	for _, want := range []string{"for the file:// thing", "grep openReviewWorkspaceFile", "working"} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("expected live View() to display active turn details (%q), got:\n%s", want, view)
+		}
+	}
+
+	// 3. Turn completes -> the entire exchange flushes cleanly once.
+	a.conv.session.CurrentTurnID = ""
+	a.conv.applySync(&api.Sync{
+		Session: a.conv.session,
+		Turns:   []wire.Turn{{TurnID: "turn_web_links", Status: wire.TurnStatusCompleted, CreatedAt: now, CompletedAt: now.Add(time.Second)}},
+		Items: []wire.TranscriptItem{
+			{Sequence: 503, TurnID: "turn_web_links", Kind: wire.ItemKindToolResult, ToolCallID: "tc_1", Payload: json.RawMessage(`{"status":"completed","result":{"output":"ok"}}`), CreatedAt: now},
+			{Sequence: 504, TurnID: "turn_web_links", Kind: wire.ItemKindAssistant, Payload: json.RawMessage(`{"text":"Done — file:// links open in Files sidebar."}`), CreatedAt: now},
+		},
+		TranscriptNextCursor: 504,
+	})
+	_ = a.flushCommitted()
+	if a.flushed != baseFlushed+1 {
+		t.Fatalf("expected completed exchange to flush once (flushed=%d, want %d)", a.flushed, baseFlushed+1)
+	}
+}
+
+func TestAutonomousTurnRendersLiveAfterCompletedExchange(t *testing.T) {
+	a, _ := setupApp(t, Options{SessionQuery: "ses_checkout"})
+	if len(a.pendingFlush) > 0 {
+		_, _ = a.Update(flushPendingMsg{gen: a.flushGen})
+	}
+	baseFlushed := a.flushed
+	now := time.Now()
+
+	// Autonomous turn starts with no new ItemKindUser after prior turn completed.
+	a.conv.session.CurrentTurnID = "turn_auto"
+	a.conv.applySync(&api.Sync{
+		Session: a.conv.session,
+		Turns:   []wire.Turn{{TurnID: "turn_auto", Status: wire.TurnStatusActive, CreatedAt: now}},
+		Items: []wire.TranscriptItem{
+			{Sequence: 600, TurnID: "turn_auto", Kind: wire.ItemKindToolCall, ToolCallID: "tc_auto", Payload: json.RawMessage(`{"kind":"bash","arguments":{"CommandLine":"go test ./..."}}`), CreatedAt: now},
+		},
+		TranscriptNextCursor: 600,
+	})
+	if got := len(a.conv.exchanges()); got != baseFlushed+1 {
+		t.Fatalf("expected autonomous turn to start a new exchange (len=%d, want %d)", got, baseFlushed+1)
+	}
+	view := ansi.Strip(a.View().Content)
+	if !strings.Contains(view, "go test ./...") {
+		t.Fatalf("expected autonomous turn tool call in live View(), got:\n%s", view)
+	}
+}

@@ -88,6 +88,7 @@ type app struct {
 	pendingFlushRows     int      // physical terminal rows staged in pendingFlush
 	flushGen             uint64   // invalidates stale flushPendingMsg across session switches
 	flushed              int      // settled exchanges already printed via tea.Println
+	lastFlushedSum       uint64   // checksum of exs[flushed-1] to detect unexpected post-flush growth
 	headerPrinted        bool     // whether the attached session header divider was printed
 	lastActiveTurnID     string
 	cancelRequestedOn    string
@@ -520,6 +521,9 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if a.conv != nil {
 			for _, s := range msg.sessions {
 				if s.SessionID == a.conv.id {
+					prevTurnID := a.conv.session.CurrentTurnID
+					prevTermID := a.conv.session.LatestTerminalTurnID
+					prevPending := a.conv.session.PendingTurn
 					if a.lastActiveTurnID != "" && s.CurrentTurnID == "" && s.LatestTerminalTurnID == a.lastActiveTurnID {
 						a.lastActiveTurnID = ""
 						if s.LatestTerminalTurnStatus == wire.TurnStatusCompleted {
@@ -527,6 +531,10 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 						}
 					}
 					a.conv.session = s
+					if s.CurrentTurnID != prevTurnID || s.LatestTerminalTurnID != prevTermID || s.PendingTurn != prevPending {
+						a.conv.changed()
+						cmds = append(cmds, a.syncConv(a.conv))
+					}
 					break
 				}
 			}
@@ -931,6 +939,7 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			a.pendingFlushRows = 0
 			a.flushGen++
 			a.flushed = 0
+			a.lastFlushedSum = 0
 			a.headerPrinted = false
 			a.ov = &pickerOverlay{}
 			cmds = append(cmds, clearTerminalScrollback(), a.status.clear())
@@ -1172,6 +1181,14 @@ func (a *app) View() tea.View {
 			}
 			exs := a.conv.exchanges()
 			start := min(a.flushed, len(exs))
+			if start > 0 && start == len(exs) && exs[start-1].moving {
+				liveOnly := exs[start-1]
+				liveOnly.user = nil
+				if len(liveOnly.parts) > 0 {
+					sections = append(sections, "")
+					sections = append(sections, renderExchange(a.conv, liveOnly, w, a.prefs.Work, a.frame, a.now, a.cancelRequestedOn)...)
+				}
+			}
 			for i := start; i < len(exs); i++ {
 				if i > 0 || a.flushed > 0 || a.headerPrinted {
 					sections = append(sections, "")
@@ -1307,10 +1324,20 @@ func (a *app) flushCommitted() tea.Cmd {
 
 	exs := a.conv.exchanges()
 	w := max(a.w, 32)
+	if a.flushed > 0 && a.flushed == len(exs) && !exs[a.flushed-1].moving && a.lastFlushedSum != 0 && exs[a.flushed-1].sum != a.lastFlushedSum {
+		liveOnly := exs[a.flushed-1]
+		liveOnly.user = nil
+		if len(liveOnly.parts) > 0 {
+			lines = append(lines, "")
+			lines = append(lines, renderExchange(a.conv, liveOnly, w, a.prefs.Work, a.frame, a.now, a.cancelRequestedOn)...)
+		}
+		a.lastFlushedSum = exs[a.flushed-1].sum
+	}
 	for a.flushed < len(exs) && !exs[a.flushed].moving {
 		lines = append(lines, "")
 		rendered := renderExchange(a.conv, exs[a.flushed], w, a.prefs.Work, a.frame, a.now, a.cancelRequestedOn)
 		lines = append(lines, rendered...)
+		a.lastFlushedSum = exs[a.flushed].sum
 		a.flushed++
 	}
 	if len(lines) == 0 {
@@ -1478,6 +1505,7 @@ func (a *app) attachSession(s wire.Session) tea.Cmd {
 	a.pendingFlushRows = 0
 	a.flushGen++
 	a.flushed = 0
+	a.lastFlushedSum = 0
 	a.headerPrinted = false
 	a.lastActiveTurnID = s.CurrentTurnID
 	a.cancelRequestedOn = ""
