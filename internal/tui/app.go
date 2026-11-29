@@ -1449,24 +1449,31 @@ func (a *app) hasDraft(sid string) bool {
 }
 
 func (a *app) attachSession(s wire.Session) tea.Cmd {
-	shouldClear := a.conv == nil || a.conv.id != s.SessionID
+	// Re-selecting the already-attached session (e.g. pressing Enter on it in /sessions):
+	// keep the existing scrollback, flushed offset, and composer intact, and only
+	// run an incremental sync so the header and history are never duplicated.
+	if a.conv != nil && a.conv.id == s.SessionID {
+		a.conv.session = s
+		a.status.ackUserInput()
+		a.prefs, _ = prefs.Update(func(p *prefs.Prefs) {
+			p.LastSession = s.SessionID
+			p.Read([]wire.Session{s})
+		})
+		return tea.Batch(a.syncConv(a.conv), a.status.emit(a.conv))
+	}
 	prevID := ""
 	prevText := ""
-	if a.conv != nil && a.conv.id != s.SessionID {
+	if a.conv != nil {
 		prevID = a.conv.id
 		prevText = a.comp.Value()
 		a.saveCurrentDraft()
 	}
 	a.conv = newConversation(s)
-	if shouldClear {
-		a.loadDraft(s.SessionID)
-	}
+	a.loadDraft(s.SessionID)
 	a.transcript = nil
-	a.clearingScrollback = shouldClear
+	a.clearingScrollback = true
 	a.turnPeakLines = 0
-	if shouldClear {
-		a.printedLines = 0
-	}
+	a.printedLines = 0
 	a.pendingFlush = nil
 	a.pendingFlushRows = 0
 	a.flushGen++
@@ -1483,20 +1490,18 @@ func (a *app) attachSession(s wire.Session) tea.Cmd {
 		}
 	})
 	cmds := []tea.Cmd{a.syncConv(a.conv), a.status.emit(a.conv)}
-	if shouldClear {
-		if a.wasAltScreen && !a.inAltScreen() {
-			// Wait for Bubble Tea to exit AltScreen back to primary buffer before
-			// emitting CSI 2J + CSI 3J so we clear the primary scrollback.
-			a.pendingClearAfterAlt = true
-		} else {
-			sid := s.SessionID
-			// Let Bubble Tea's 60Hz FPS renderer flush ClearScreen before the new
-			// session's tea.Println chunks write into the fresh scrollback.
-			cmds = append(cmds, tea.Sequence(
-				clearTerminalScrollback(),
-				tea.Tick(35*time.Millisecond, func(time.Time) tea.Msg { return scrollbackClearedMsg{id: sid} }),
-			))
-		}
+	if a.wasAltScreen && !a.inAltScreen() {
+		// Wait for Bubble Tea to exit AltScreen back to primary buffer before
+		// emitting CSI 2J + CSI 3J so we clear the primary scrollback.
+		a.pendingClearAfterAlt = true
+	} else {
+		sid := s.SessionID
+		// Let Bubble Tea's 60Hz FPS renderer flush ClearScreen before the new
+		// session's tea.Println chunks write into the fresh scrollback.
+		cmds = append(cmds, tea.Sequence(
+			clearTerminalScrollback(),
+			tea.Tick(35*time.Millisecond, func(time.Time) tea.Msg { return scrollbackClearedMsg{id: sid} }),
+		))
 	}
 	return tea.Batch(cmds...)
 }

@@ -581,6 +581,29 @@ func TestSessionSwitchClearsScrollback(t *testing.T) {
 	if !a.headerPrinted || next == nil {
 		t.Fatalf("expected flushCommitted to print new session header after clear (headerPrinted=%v, next=%v)", a.headerPrinted, next != nil)
 	}
+
+	// Re-selecting the ALREADY-attached session in the picker must NOT reset
+	// headerPrinted/flushed or duplicate scrollback.
+	if len(a.pendingFlush) > 0 {
+		_, _ = a.Update(flushPendingMsg{gen: a.flushGen})
+	}
+	prevFlushed := a.flushed
+	prevPrinted := a.printedLines
+	a.comp.Insert("keep my draft")
+	sameCmd := a.attachSession(other)
+	runCmd(a, sameCmd)
+	if !a.headerPrinted {
+		t.Fatal("re-selecting the same session must not reset headerPrinted")
+	}
+	if a.flushed != prevFlushed {
+		t.Fatalf("re-selecting the same session must preserve flushed count %d, got %d", prevFlushed, a.flushed)
+	}
+	if a.printedLines != prevPrinted {
+		t.Fatalf("re-selecting the same session must not re-print scrollback (before=%d, after=%d)", prevPrinted, a.printedLines)
+	}
+	if a.comp.Value() != "keep my draft" {
+		t.Fatalf("re-selecting the same session must preserve composer text, got %q", a.comp.Value())
+	}
 }
 
 func TestBackgroundSessionNotifications(t *testing.T) {
