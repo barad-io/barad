@@ -1266,14 +1266,15 @@ func TestDuplexBackgroundTasksSteeringAutonomousAndRegate(t *testing.T) {
 	}
 	now := time.Now()
 
-	// 1. Background tasks running with no foreground turn: live banner, footer,
-	//    StandingOf, OSC 7501 working state, and normal composer placeholder.
+	// 1. Background tasks running with no foreground turn: live banner with labels,
+	//    footer, StandingOf, OSC 7501 working state, and normal composer placeholder.
 	a.conv.session.CurrentTurnID = ""
 	a.conv.session.MachineStatus = wire.MachineStatusHydrated
 	a.conv.session.ActiveBackgroundTasks = 2
+	a.conv.session.BackgroundTasks = []string{"Run integration tests", "Research auth"}
 	a.conv.changed()
 	view := ansi.Strip(a.View().Content)
-	for _, want := range []string{"2 background tasks running", "2 bg tasks", "Message agent…"} {
+	for _, want := range []string{"2 background tasks running", "Run integration tests, Research auth", "2 bg tasks", "Message agent…"} {
 		if !strings.Contains(view, want) {
 			t.Fatalf("expected background-task view to contain %q:\n%s", want, view)
 		}
@@ -1283,8 +1284,8 @@ func TestDuplexBackgroundTasksSteeringAutonomousAndRegate(t *testing.T) {
 		t.Fatalf("expected StandingOf with active_background_tasks=2 to be working/Running, got %+v", st)
 	}
 	osc := a.status.compute(a.conv)
-	if osc.State != ansi.ProgramStateWorking || osc.Message != "2 background tasks running" {
-		t.Fatalf("expected OSC 7501 working for background tasks, got %+v", osc)
+	if osc.State != ansi.ProgramStateWorking || osc.Message != "2 background tasks running · Run integration tests, Research auth" {
+		t.Fatalf("expected OSC 7501 working with labels for background tasks, got %+v", osc)
 	}
 	// Other sessions with active background tasks count as running in status bar badge.
 	a.sessions = append(a.sessions, wire.Session{

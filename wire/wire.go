@@ -93,6 +93,7 @@ type Session struct {
 	AgentAuthMethod       string          `json:"agent_auth_method,omitempty"`
 	SupportsSteering      bool            `json:"supports_steering,omitempty"`
 	ActiveBackgroundTasks int             `json:"active_background_tasks,omitempty"`
+	BackgroundTasks       []string        `json:"background_tasks,omitempty"`
 	LegacySourceID        string          `json:"legacy_source_id,omitempty"`
 	Model                 string          `json:"model"`
 	ReasoningEffort       ReasoningEffort `json:"reasoning_effort,omitempty"`

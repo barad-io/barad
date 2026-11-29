@@ -202,6 +202,30 @@ func bgTaskShort(n int) string {
 	return fmt.Sprintf("%d bg tasks", n)
 }
 
+func bgTasksDetail(tasks []string, count int) string {
+	var labels []string
+	for _, raw := range tasks {
+		if s := strings.TrimSpace(raw); s != "" {
+			labels = append(labels, s)
+		}
+	}
+	if len(labels) == 0 {
+		return ""
+	}
+	if len(labels) == 1 {
+		if extra := count - 1; extra > 0 {
+			return fmt.Sprintf("%s +%d more", labels[0], extra)
+		}
+		return labels[0]
+	}
+	shown := labels[0] + ", " + labels[1]
+	extra := max(count-2, len(labels)-2)
+	if extra > 0 {
+		return fmt.Sprintf("%s +%d more", shown, extra)
+	}
+	return shown
+}
+
 // renderBackgroundBanner renders a live activity line when protocol-tracked
 // background tasks/subagents are active with no foreground turn running.
 func (a *app) renderBackgroundBanner(w int) []Line {
@@ -212,11 +236,15 @@ func (a *app) renderBackgroundBanner(w int) []Line {
 	if s.CurrentTurnID != "" || s.ActiveBackgroundTasks <= 0 || s.MachineStatus != wire.MachineStatusHydrated {
 		return nil
 	}
-	label := bgTaskLabel(s.ActiveBackgroundTasks)
-	return []Line{
-		{},
-		{S(Spinner[a.frame%len(Spinner)]+" ", SAgent.Bold(true)), S(ansi.Truncate(label, max(10, w-2), "…"), SAgent.Bold(true))},
+	head := bgTaskLabel(s.ActiveBackgroundTasks)
+	detail := bgTasksDetail(s.BackgroundTasks, s.ActiveBackgroundTasks)
+	line := Line{S(Spinner[a.frame%len(Spinner)]+" ", SAgent.Bold(true)), S(head, SAgent.Bold(true))}
+	if detail != "" {
+		if rem := w - line.Width() - 3; rem > 8 {
+			line = append(line, S(" · ", SFaint), S(ansi.Truncate(detail, rem, "…"), SMuted))
+		}
 	}
+	return []Line{{}, line}
 }
 
 // renderQueuedBanner renders pending prompts held by the server (annotated with

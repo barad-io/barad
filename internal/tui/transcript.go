@@ -1587,7 +1587,13 @@ func renderWorkingLine(c *conversation, ex exchange, p part, frame int, now time
 	}
 	l := Line{S(Spinner[frame%len(Spinner)]+" ", SAccent.Bold(true)), S(word, SText.Bold(true))}
 	if n := c.session.ActiveBackgroundTasks; n > 0 {
-		l = append(l, S(" · "+bgTaskShort(n), SAgent))
+		tag := bgTaskShort(n)
+		if n == 1 {
+			if detail := bgTasksDetail(c.session.BackgroundTasks, n); detail != "" {
+				tag = "bg: " + ansi.Truncate(detail, 36, "…")
+			}
+		}
+		l = append(l, S(" · "+tag, SAgent))
 	}
 	if hasTurn && !t.CreatedAt.IsZero() {
 		l = append(l, S(" · "+dur(max(0, now.Sub(t.CreatedAt)).Truncate(time.Second)), SMuted))

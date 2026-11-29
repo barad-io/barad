@@ -518,6 +518,7 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					prevTermID := a.conv.session.LatestTerminalTurnID
 					prevPending := a.conv.session.PendingTurn
 					prevBg := a.conv.session.ActiveBackgroundTasks
+					prevBgLabels := a.conv.session.BackgroundTasks
 					prevSteer := a.conv.session.SupportsSteering
 					if a.lastActiveTurnID != "" && s.CurrentTurnID == "" && s.LatestTerminalTurnID == a.lastActiveTurnID {
 						a.lastActiveTurnID = ""
@@ -526,7 +527,7 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 						}
 					}
 					a.conv.session = s
-					if s.CurrentTurnID != prevTurnID || s.LatestTerminalTurnID != prevTermID || s.PendingTurn != prevPending || s.ActiveBackgroundTasks != prevBg || s.SupportsSteering != prevSteer {
+					if s.CurrentTurnID != prevTurnID || s.LatestTerminalTurnID != prevTermID || s.PendingTurn != prevPending || s.ActiveBackgroundTasks != prevBg || !slices.Equal(s.BackgroundTasks, prevBgLabels) || s.SupportsSteering != prevSteer {
 						a.conv.changed()
 						if s.CurrentTurnID != prevTurnID || s.LatestTerminalTurnID != prevTermID || s.PendingTurn != prevPending || s.ActiveBackgroundTasks != prevBg {
 							cmds = append(cmds, a.syncConv(a.conv))

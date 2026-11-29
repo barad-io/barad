@@ -60,11 +60,15 @@ func (st *statusTracker) compute(c *conversation) ansi.ProgramStatus {
 			Message: msg,
 		}
 	case s.ActiveBackgroundTasks > 0 && s.MachineStatus == wire.MachineStatusHydrated:
+		msg := bgTaskLabel(s.ActiveBackgroundTasks)
+		if detail := bgTasksDetail(s.BackgroundTasks, s.ActiveBackgroundTasks); detail != "" {
+			msg += " · " + detail
+		}
 		return ansi.ProgramStatus{
 			State:   ansi.ProgramStateWorking,
 			App:     "barad",
 			Title:   title,
-			Message: bgTaskLabel(s.ActiveBackgroundTasks),
+			Message: msg,
 		}
 	case s.AuthRequired():
 		return ansi.ProgramStatus{
