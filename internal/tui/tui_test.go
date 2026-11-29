@@ -135,9 +135,9 @@ func TestPrimaryBufferInlineAndNoMouseCapture(t *testing.T) {
 	if !strings.Contains(plain, "Fix the flaky checkout test") || !strings.Contains(plain, "claude/claude-opus-5/high") || !strings.Contains(plain, "ctx 30%") || !strings.Contains(plain, "awake") {
 		t.Fatalf("footer missing expected metadata:\n%s", plain)
 	}
-	// Settled exchanges should have been flushed cleanly to primary scrollback.
-	if a.flushed == 0 {
-		t.Fatal("expected settled exchanges to be flushed via tea.Println")
+	// Settled blocks should have been committed cleanly to primary scrollback.
+	if len(a.committed) == 0 {
+		t.Fatal("expected settled blocks to be committed via tea.Println")
 	}
 }
 
@@ -375,21 +375,11 @@ func TestPickerGroupsCtrlRReadToggleAndDefaultModelDisplay(t *testing.T) {
 	if !strings.Contains(footer, "agy/default (Gemini 4 Neon)/high") {
 		t.Fatalf("footer did not show resolved default model:\n%s", footer)
 	}
-	// Verify empty session fills viewport to anchor status bar to the bottom row,
-	// with a single empty line above the composer divider and between composer and status bar.
+	// Verify clean 5-line inline chrome (no artificial bottom padding):
+	// empty spacer, composer divider, composer prompt, empty line, status bar.
 	lines := strings.Split(footer, "\n")
-	if len(lines) != a.h {
-		t.Fatalf("expected empty session View() to fill terminal height %d so status bar stays anchored at bottom, got %d lines", a.h, len(lines))
-	}
-	tail := lines[len(lines)-5:]
-	if tail[0] != "" || !strings.HasPrefix(tail[1], "────") || tail[3] != "" {
-		t.Fatalf("expected single empty line above composer divider and between composer and status bar, got tail=%q", tail)
-	}
-	// Once scrollback fills the viewport, idle View() is exactly those 5 lines.
-	a.printedLines = a.h
-	idleLines := strings.Split(ansi.Strip(a.View().Content), "\n")
-	if len(idleLines) != 5 || idleLines[0] != "" || !strings.HasPrefix(idleLines[1], "────") || idleLines[3] != "" {
-		t.Fatalf("expected 5-line idle View() once scrollback fills screen, got lines=%q", idleLines)
+	if len(lines) != 5 || lines[0] != "" || !strings.HasPrefix(lines[1], "────") || lines[3] != "" {
+		t.Fatalf("expected 5-line inline View() with single empty line above divider and between composer and status bar, got lines=%q", lines)
 	}
 	// Verify /model shows "CLI Default (Gemini 4 Neon)".
 	a.openModelOverlay()
@@ -583,23 +573,19 @@ func TestSessionSwitchClearsScrollback(t *testing.T) {
 	}
 
 	// Re-selecting the ALREADY-attached session in the picker must NOT reset
-	// headerPrinted/flushed or duplicate scrollback.
+	// headerPrinted/committed or duplicate scrollback.
 	if len(a.pendingFlush) > 0 {
 		_, _ = a.Update(flushPendingMsg{gen: a.flushGen})
 	}
-	prevFlushed := a.flushed
-	prevPrinted := a.printedLines
+	prevCommitted := len(a.committed)
 	a.comp.Insert("keep my draft")
 	sameCmd := a.attachSession(other)
 	runCmd(a, sameCmd)
 	if !a.headerPrinted {
 		t.Fatal("re-selecting the same session must not reset headerPrinted")
 	}
-	if a.flushed != prevFlushed {
-		t.Fatalf("re-selecting the same session must preserve flushed count %d, got %d", prevFlushed, a.flushed)
-	}
-	if a.printedLines != prevPrinted {
-		t.Fatalf("re-selecting the same session must not re-print scrollback (before=%d, after=%d)", prevPrinted, a.printedLines)
+	if len(a.committed) != prevCommitted {
+		t.Fatalf("re-selecting the same session must preserve committed count %d, got %d", prevCommitted, len(a.committed))
 	}
 	if a.comp.Value() != "keep my draft" {
 		t.Fatalf("re-selecting the same session must preserve composer text, got %q", a.comp.Value())
@@ -889,7 +875,7 @@ func TestDeferredFlushAfterTallLiveView(t *testing.T) {
 	}
 }
 
-func TestActiveTurnNeverShrinksViewportMidTurn(t *testing.T) {
+func TestActiveTurnCollapsesParallelToolsAndCommitsOnce(t *testing.T) {
 	a, _ := setupApp(t, Options{SessionQuery: "checkout"})
 	now := time.Now()
 	a.conv.session.CurrentTurnID = "t_burst"
@@ -908,42 +894,32 @@ func TestActiveTurnNeverShrinksViewportMidTurn(t *testing.T) {
 		TranscriptNextCursor: 104,
 	})
 	v1 := ansi.Strip(a.View().Content)
-	h1 := len(strings.Split(v1, "\n"))
 	if !strings.Contains(v1, "+3 more running") {
 		t.Fatalf("expected 4 parallel tools to render in 1 compact line with '+3 more running':\n%s", v1)
 	}
-
-	// 2. All 4 tools finish while turn stays active (waiting for next model response):
-	// View() height must NOT shrink mid-turn so the status bar stays locked at the bottom!
-	a.conv.applySync(&api.Sync{
-		Session: a.conv.session,
-		Turns:   []wire.Turn{{TurnID: "t_burst", Status: wire.TurnStatusActive, CreatedAt: now}},
-		Items: []wire.TranscriptItem{
-			{Sequence: 105, TurnID: "t_burst", Kind: wire.ItemKindToolResult, ToolCallID: "b1", Payload: json.RawMessage(`{"status":"completed","result":"ok"}`), CreatedAt: now},
-			{Sequence: 106, TurnID: "t_burst", Kind: wire.ItemKindToolResult, ToolCallID: "b2", Payload: json.RawMessage(`{"status":"completed","result":"ok"}`), CreatedAt: now},
-			{Sequence: 107, TurnID: "t_burst", Kind: wire.ItemKindToolResult, ToolCallID: "b3", Payload: json.RawMessage(`{"status":"completed","result":"ok"}`), CreatedAt: now},
-			{Sequence: 108, TurnID: "t_burst", Kind: wire.ItemKindToolResult, ToolCallID: "b4", Payload: json.RawMessage(`{"status":"completed","result":"ok"}`), CreatedAt: now},
-		},
-		TranscriptNextCursor: 108,
-	})
-	h2 := len(strings.Split(a.View().Content, "\n"))
-	if h2 < h1 {
-		t.Fatalf("View() shrank mid-turn from %d to %d lines when tools finished", h1, h2)
+	// While turn is active, flushCommitted commits user:100 but keeps turn:t_burst live.
+	_ = a.flushCommitted()
+	if !a.committed["user:100"] || a.committed["turn:t_burst"] {
+		t.Fatalf("expected user:100 committed and turn:t_burst live, got committed=%v", a.committed)
 	}
 
-	// 3. Turn finishes -> flushCommitted resets turnPeakLines cleanly.
+	// 2. Turn finishes -> flushCommitted commits turn:t_burst cleanly once.
 	a.conv.session.CurrentTurnID = ""
 	a.conv.applySync(&api.Sync{
 		Session: a.conv.session,
 		Turns:   []wire.Turn{{TurnID: "t_burst", Status: wire.TurnStatusCompleted, CreatedAt: now, CompletedAt: now}},
 		Items: []wire.TranscriptItem{
+			{Sequence: 105, TurnID: "t_burst", Kind: wire.ItemKindToolResult, ToolCallID: "b1", Payload: json.RawMessage(`{"status":"completed","result":"ok"}`), CreatedAt: now},
+			{Sequence: 106, TurnID: "t_burst", Kind: wire.ItemKindToolResult, ToolCallID: "b2", Payload: json.RawMessage(`{"status":"completed","result":"ok"}`), CreatedAt: now},
+			{Sequence: 107, TurnID: "t_burst", Kind: wire.ItemKindToolResult, ToolCallID: "b3", Payload: json.RawMessage(`{"status":"completed","result":"ok"}`), CreatedAt: now},
+			{Sequence: 108, TurnID: "t_burst", Kind: wire.ItemKindToolResult, ToolCallID: "b4", Payload: json.RawMessage(`{"status":"completed","result":"ok"}`), CreatedAt: now},
 			{Sequence: 109, TurnID: "t_burst", Kind: wire.ItemKindAssistant, Payload: json.RawMessage(`{"text":"Done."}`), CreatedAt: now},
 		},
 		TranscriptNextCursor: 109,
 	})
 	_ = a.flushCommitted()
-	if a.turnPeakLines != 0 {
-		t.Fatalf("expected turnPeakLines to reset to 0 on turn settle, got %d", a.turnPeakLines)
+	if !a.committed["turn:t_burst"] {
+		t.Fatalf("expected turn:t_burst committed after completion, got %v", a.committed)
 	}
 }
 
@@ -1179,92 +1155,16 @@ func TestComposerDraftsAreSessionSpecificAndPersist(t *testing.T) {
 	}
 }
 
-func TestShortSessionPinsComposerAndFooterToBottom(t *testing.T) {
-	a, _ := setupApp(t, Options{SessionQuery: "ses_checkout"})
-	a.w, a.h = 160, 72
-
-	// Simulate switching into a session whose initial settled history is shorter
-	// than the terminal height (e.g. 64 rows on a 72-row terminal).
-	var target wire.Session
-	for _, s := range a.sessions {
-		if s.SessionID == "ses_sdk" {
-			target = s
-			break
-		}
-	}
-	if target.SessionID == "" {
-		t.Fatal("missing ses_sdk fixture session")
-	}
-
-	_ = a.attachSession(target)
-	if a.printedLines != 0 {
-		t.Fatalf("expected attachSession clear to reset printedLines to 0, got %d", a.printedLines)
-	}
-	// During initial loading, View() fills the full 72 rows so composer+status stay at row 72.
-	_ = a.View()
-	if a.lastViewLines != 72 {
-		t.Fatalf("expected loading View() to fill 72 rows, got %d", a.lastViewLines)
-	}
-
-	// Clear finishes and 64 rows of settled history are ready to flush.
-	a.clearingScrollback = false
-	a.conv.initialized = true
-	a.headerPrinted = true
-	lines64 := make([]string, 64)
-	for i := range lines64 {
-		lines64[i] = "history line"
-	}
-	cmd := a.queueScrollbackPrint(lines64)
-	if cmd == nil || len(a.pendingFlush) != 64 || a.pendingFlushRows != 64 {
-		t.Fatalf("expected 64 lines staged while View() shrinks from 72 -> 8 (staged=%d, rows=%d)", len(a.pendingFlush), a.pendingFlushRows)
-	}
-
-	// Next View() frame shrinks to exact remaining height (72 - 64 = 8 rows).
-	_ = a.View()
-	if a.lastViewLines != 8 {
-		t.Fatalf("expected View() to shrink to remaining 8 rows before Println, got %d", a.lastViewLines)
-	}
-
-	// After drainPendingFlush, printedLines (64) + View() (8) == terminal height (72).
-	_, drainCmd := a.Update(flushPendingMsg{gen: a.flushGen})
-	if drainCmd == nil || a.printedLines != 64 || a.pendingFlushRows != 0 {
-		t.Fatalf("expected drainPendingFlush to record 64 printed rows, got printed=%d pendingRows=%d", a.printedLines, a.pendingFlushRows)
-	}
-	_ = a.View()
-	if a.printedLines+a.lastViewLines != a.h {
-		t.Fatalf("expected printed (%d) + View (%d) == terminal height (%d)", a.printedLines, a.lastViewLines, a.h)
-	}
-
-	// Once additional history pushes printedLines past terminal height, View() settles to 5 idle lines.
-	lines20 := make([]string, 20)
-	for i := range lines20 {
-		lines20[i] = "more history"
-	}
-	_ = a.queueScrollbackPrint(lines20)
-	_ = a.View()
-	if a.lastViewLines != 5 {
-		t.Fatalf("expected idle View() of 5 lines once scrollback fills terminal, got %d", a.lastViewLines)
-	}
-	_, _ = a.Update(flushPendingMsg{gen: a.flushGen})
-	if a.printedLines != 84 {
-		t.Fatalf("expected printedLines=84 after second flush, got %d", a.printedLines)
-	}
-	_ = a.View()
-	if a.lastViewLines != 5 {
-		t.Fatalf("expected 5-line idle View() after scrollback exceeds terminal height, got %d", a.lastViewLines)
-	}
-}
-
 func TestUserPromptBeforeTurnStartsNeverSwallowsActiveTurn(t *testing.T) {
 	a, _ := setupApp(t, Options{SessionQuery: "ses_checkout"})
 	if len(a.pendingFlush) > 0 {
 		_, _ = a.Update(flushPendingMsg{gen: a.flushGen})
 	}
-	baseFlushed := a.flushed
 	now := time.Now()
 
-	// 1. User prompt arrives in /sync BEFORE session.CurrentTurnID is set (common
-	//    when sending from web app or right before relay promotes inbox -> turn).
+	// 1. User prompt arrives in /sync BEFORE session.CurrentTurnID is set.
+	//    It commits cleanly on its own immutable key ("user:500") without
+	//    coupling to or swallowing the turn that starts right afterward.
 	a.conv.session.CurrentTurnID = ""
 	a.conv.applySync(&api.Sync{
 		Session: a.conv.session,
@@ -1274,11 +1174,12 @@ func TestUserPromptBeforeTurnStartsNeverSwallowsActiveTurn(t *testing.T) {
 		TranscriptNextCursor: 500,
 	})
 	_ = a.flushCommitted()
-	if a.flushed != baseFlushed {
-		t.Fatalf("unanswered user prompt was prematurely flushed before turn started (flushed=%d, want %d)", a.flushed, baseFlushed)
+	if !a.committed["user:500"] {
+		t.Fatalf("expected immutable user prompt user:500 to commit cleanly, got %v", a.committed)
 	}
 
-	// 2. Turn starts and streams reasoning + tool calls: View() MUST render them live!
+	// 2. Turn starts and streams reasoning + tool calls: because turns have their
+	//    own key ("turn:turn_web_links"), View() MUST render them live!
 	a.conv.session.CurrentTurnID = "turn_web_links"
 	a.conv.applySync(&api.Sync{
 		Session: a.conv.session,
@@ -1289,27 +1190,45 @@ func TestUserPromptBeforeTurnStartsNeverSwallowsActiveTurn(t *testing.T) {
 		},
 		TranscriptNextCursor: 502,
 	})
+	_ = a.flushCommitted()
+	if a.committed["turn:turn_web_links"] {
+		t.Fatal("active turn must not commit while still running")
+	}
 	view := ansi.Strip(a.View().Content)
-	for _, want := range []string{"for the file:// thing", "grep openReviewWorkspaceFile", "working"} {
+	for _, want := range []string{"grep openReviewWorkspaceFile", "working"} {
 		if !strings.Contains(view, want) {
 			t.Fatalf("expected live View() to display active turn details (%q), got:\n%s", want, view)
 		}
 	}
 
-	// 3. Turn completes -> the entire exchange flushes cleanly once.
+	// 3. A steered/follow-up user item arriving while turn_web_links is still active
+	//    must NOT jump ahead of the active turn in scrollback.
+	a.conv.applySync(&api.Sync{
+		Session: a.conv.session,
+		Items: []wire.TranscriptItem{
+			{Sequence: 503, Kind: wire.ItemKindUser, Payload: json.RawMessage(`{"text":"also check mobile"}`), CreatedAt: now},
+		},
+		TranscriptNextCursor: 503,
+	})
+	_ = a.flushCommitted()
+	if a.committed["user:503"] {
+		t.Fatal("subsequent user item must wait in View() until prior moving turn commits so order stays chronological")
+	}
+
+	// 4. Turn completes -> turn_web_links and then user:503 commit in exact order.
 	a.conv.session.CurrentTurnID = ""
 	a.conv.applySync(&api.Sync{
 		Session: a.conv.session,
 		Turns:   []wire.Turn{{TurnID: "turn_web_links", Status: wire.TurnStatusCompleted, CreatedAt: now, CompletedAt: now.Add(time.Second)}},
 		Items: []wire.TranscriptItem{
-			{Sequence: 503, TurnID: "turn_web_links", Kind: wire.ItemKindToolResult, ToolCallID: "tc_1", Payload: json.RawMessage(`{"status":"completed","result":{"output":"ok"}}`), CreatedAt: now},
-			{Sequence: 504, TurnID: "turn_web_links", Kind: wire.ItemKindAssistant, Payload: json.RawMessage(`{"text":"Done — file:// links open in Files sidebar."}`), CreatedAt: now},
+			{Sequence: 504, TurnID: "turn_web_links", Kind: wire.ItemKindToolResult, ToolCallID: "tc_1", Payload: json.RawMessage(`{"status":"completed","result":{"output":"ok"}}`), CreatedAt: now},
+			{Sequence: 505, TurnID: "turn_web_links", Kind: wire.ItemKindAssistant, Payload: json.RawMessage(`{"text":"Done — file:// links open in Files sidebar."}`), CreatedAt: now},
 		},
-		TranscriptNextCursor: 504,
+		TranscriptNextCursor: 505,
 	})
 	_ = a.flushCommitted()
-	if a.flushed != baseFlushed+1 {
-		t.Fatalf("expected completed exchange to flush once (flushed=%d, want %d)", a.flushed, baseFlushed+1)
+	if !a.committed["turn:turn_web_links"] || !a.committed["user:503"] {
+		t.Fatalf("expected turn:turn_web_links and user:503 committed in order, got %v", a.committed)
 	}
 }
 
@@ -1318,7 +1237,6 @@ func TestAutonomousTurnRendersLiveAfterCompletedExchange(t *testing.T) {
 	if len(a.pendingFlush) > 0 {
 		_, _ = a.Update(flushPendingMsg{gen: a.flushGen})
 	}
-	baseFlushed := a.flushed
 	now := time.Now()
 
 	// Autonomous turn starts with no new ItemKindUser after prior turn completed.
@@ -1331,8 +1249,9 @@ func TestAutonomousTurnRendersLiveAfterCompletedExchange(t *testing.T) {
 		},
 		TranscriptNextCursor: 600,
 	})
-	if got := len(a.conv.exchanges()); got != baseFlushed+1 {
-		t.Fatalf("expected autonomous turn to start a new exchange (len=%d, want %d)", got, baseFlushed+1)
+	_ = a.flushCommitted()
+	if a.committed["turn:turn_auto"] {
+		t.Fatal("active autonomous turn must remain live in View()")
 	}
 	view := ansi.Strip(a.View().Content)
 	if !strings.Contains(view, "go test ./...") {

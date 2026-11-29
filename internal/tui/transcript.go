@@ -45,6 +45,7 @@ type conversation struct {
 	retryTurnID       string
 
 	exs     []exchange
+	blks    []scrollBlock
 	derived bool
 	ver     uint64
 }
@@ -308,9 +309,29 @@ type step struct {
 
 func (c *conversation) exchanges() []exchange {
 	if !c.derived {
-		c.exs, c.derived = c.derive(), true
+		c.exs = c.derive()
+		c.blks = c.deriveBlocks()
+		c.derived = true
 	}
 	return c.exs
+}
+
+// scrollBlock is one independently committable primary-scrollback unit keyed by
+// immutable identity ("user:<seq>", "compact:<seq>", "turn:<turnID>", or "anon:<seq>").
+type scrollBlock struct {
+	key    string
+	turnID string
+	ex     exchange
+	moving bool
+}
+
+func (c *conversation) blocks() []scrollBlock {
+	if !c.derived {
+		c.exs = c.derive()
+		c.blks = c.deriveBlocks()
+		c.derived = true
+	}
+	return c.blks
 }
 
 func (c *conversation) derive() []exchange {
@@ -445,20 +466,170 @@ func (c *conversation) derive() []exchange {
 			ex.parts = append(ex.parts, part{kind: partText, turnID: cur, text: c.liveText, live: true})
 		}
 		ex.moving = true
-	} else if len(out) > 0 {
-		// Never flush a brand-new unanswered user prompt before its turn starts:
-		// /sync can deliver ItemKindUser slightly before session.CurrentTurnID is set.
-		// If we flushed it early, all subsequent turn steps would attach to an
-		// already-flushed exchange and vanish from View().
-		last := &out[len(out)-1]
-		archived := !c.session.ArchivedAt.IsZero() || c.session.MachineStatus == wire.MachineStatusArchived
-		if !archived && last.user != nil && len(last.parts) == 0 {
-			last.moving = true
-		}
 	}
 
 	for i := range out {
 		c.settle(&out[i])
+	}
+	return out
+}
+
+func (c *conversation) deriveBlocks() []scrollBlock {
+	var out []scrollBlock
+	byKey := map[string]int{}
+	calls := map[string]*step{}
+	anonKey := ""
+
+	blockForTurn := func(turnID string, seq int64) *scrollBlock {
+		if turnID != "" {
+			anonKey = ""
+			key := "turn:" + turnID
+			if idx, ok := byKey[key]; ok {
+				return &out[idx]
+			}
+			byKey[key] = len(out)
+			out = append(out, scrollBlock{key: key, turnID: turnID})
+			return &out[len(out)-1]
+		}
+		if anonKey == "" {
+			anonKey = fmt.Sprintf("anon:%d", seq)
+			byKey[anonKey] = len(out)
+			out = append(out, scrollBlock{key: anonKey})
+		}
+		return &out[byKey[anonKey]]
+	}
+	runFor := func(turnID string, seq int64) *part {
+		b := blockForTurn(turnID, seq)
+		if n := len(b.ex.parts); n > 0 && b.ex.parts[n-1].kind == partRun && b.ex.parts[n-1].turnID == turnID {
+			return &b.ex.parts[n-1]
+		}
+		b.ex.parts = append(b.ex.parts, part{kind: partRun, turnID: turnID})
+		return &b.ex.parts[len(b.ex.parts)-1]
+	}
+
+	for i := range c.items {
+		it := &c.items[i]
+		r := c.read[it.Sequence]
+		switch it.Kind {
+		case wire.ItemKindUser:
+			anonKey = ""
+			key := fmt.Sprintf("user:%d", it.Sequence)
+			byKey[key] = len(out)
+			out = append(out, scrollBlock{
+				key: key,
+				ex:  exchange{user: &userMessage{text: r.text, media: r.media, at: it.CreatedAt}},
+			})
+		case wire.ItemKindContextCompaction:
+			anonKey = ""
+			key := fmt.Sprintf("compact:%d", it.Sequence)
+			byKey[key] = len(out)
+			out = append(out, scrollBlock{
+				key: key,
+				ex:  exchange{parts: []part{{kind: partCompaction, text: r.text}}},
+			})
+		case wire.ItemKindReasoning:
+			if r.text != "" {
+				run := runFor(it.TurnID, it.Sequence)
+				live := it.Streaming && (it.TurnID == "" || it.TurnID == c.session.CurrentTurnID)
+				run.steps = append(run.steps, &step{kind: "reasoning", call: it, think: r.text, live: live})
+			}
+		case wire.ItemKindToolCall:
+			s := &step{kind: r.kind, call: it, args: r.args, arrayArgs: r.arrayArgs}
+			if it.ToolCallID != "" {
+				calls[it.ToolCallID] = s
+			}
+			if s.kind == string(wire.CommandKindNewSession) {
+				b := blockForTurn(it.TurnID, it.Sequence)
+				b.ex.parts = append(b.ex.parts, part{kind: partProposal, turnID: it.TurnID, call: it, steps: []*step{s}})
+			} else {
+				run := runFor(it.TurnID, it.Sequence)
+				run.steps = append(run.steps, s)
+			}
+		case wire.ItemKindToolResult:
+			if s, ok := calls[it.ToolCallID]; ok && it.ToolCallID != "" {
+				s.result = it
+				break
+			}
+			run := runFor(it.TurnID, it.Sequence)
+			run.steps = append(run.steps, &step{kind: "tool", result: it})
+		case wire.ItemKindAssistant, wire.ItemKindProviderOutput:
+			if r.text != "" {
+				b := blockForTurn(it.TurnID, it.Sequence)
+				live := it.Streaming && (it.TurnID == "" || it.TurnID == c.session.CurrentTurnID)
+				b.ex.parts = append(b.ex.parts, part{kind: partText, turnID: it.TurnID, text: r.text, live: live})
+			}
+		}
+	}
+
+	for i := range out {
+		for j := range out[i].ex.parts {
+			if p := &out[i].ex.parts[j]; p.kind == partProposal && len(p.steps) > 0 {
+				p.result = p.steps[0].result
+			}
+		}
+	}
+
+	ended := make([]string, 0, len(c.turns))
+	for id := range c.turns {
+		ended = append(ended, id)
+	}
+	sort.Slice(ended, func(i, j int) bool { return c.turns[ended[i]].CreatedAt.Before(c.turns[ended[j]].CreatedAt) })
+	for _, id := range ended {
+		t := c.turns[id]
+		if t.Status != wire.TurnStatusFailed && t.Status != wire.TurnStatusCompleted && t.Status != wire.TurnStatusCancelled {
+			continue
+		}
+		key := "turn:" + id
+		idx, ok := byKey[key]
+		if !ok {
+			if id != c.session.LatestTerminalTurnID {
+				continue
+			}
+			byKey[key] = len(out)
+			out = append(out, scrollBlock{key: key, turnID: id})
+			idx = len(out) - 1
+		}
+		switch t.Status {
+		case wire.TurnStatusFailed:
+			out[idx].ex.parts = append(out[idx].ex.parts, part{kind: partFailure, turnID: id, turn: &t}, part{kind: partEnd, turnID: id, turn: &t})
+		case wire.TurnStatusCompleted, wire.TurnStatusCancelled:
+			out[idx].ex.parts = append(out[idx].ex.parts, part{kind: partEnd, turnID: id, turn: &t})
+		}
+	}
+
+	// Active turn state.
+	if cur := c.session.CurrentTurnID; cur != "" {
+		b := blockForTurn(cur, 0)
+		hasStreamingText := false
+		for _, p := range b.ex.parts {
+			if p.kind == partText && p.turnID == cur && p.live {
+				hasStreamingText = true
+			}
+		}
+		n := len(b.ex.parts)
+		if n > 0 && b.ex.parts[n-1].kind == partRun && b.ex.parts[n-1].turnID == cur {
+			b.ex.parts[n-1].working = true
+		} else if c.liveText == "" && !hasStreamingText {
+			b.ex.parts = append(b.ex.parts, part{kind: partRun, turnID: cur, working: true})
+		}
+		if c.liveText != "" && c.liveTurn == cur && !hasStreamingText {
+			b.ex.parts = append(b.ex.parts, part{kind: partText, turnID: cur, text: c.liveText, live: true})
+		}
+		b.ex.moving = true
+	}
+
+	for i := range out {
+		c.settle(&out[i].ex)
+		if tid := out[i].turnID; tid != "" {
+			if tid == c.session.CurrentTurnID {
+				out[i].ex.moving = true
+			} else if t, ok := c.turns[tid]; ok {
+				if t.Status != wire.TurnStatusCompleted && t.Status != wire.TurnStatusFailed && t.Status != wire.TurnStatusCancelled {
+					out[i].ex.moving = true
+				}
+			}
+		}
+		out[i].moving = out[i].ex.moving
 	}
 	return out
 }

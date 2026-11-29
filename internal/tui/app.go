@@ -16,7 +16,6 @@ import (
 	"time"
 
 	tea "charm.land/bubbletea/v2"
-	"github.com/charmbracelet/x/ansi"
 
 	"github.com/barad-io/barad/internal/api"
 	"github.com/barad-io/barad/internal/prefs"
@@ -77,19 +76,15 @@ type app struct {
 
 	// Active session + primary-buffer scrollback state.
 	conv                 *conversation
-	wasAltScreen         bool     // AltScreen state at the start of the current Update call
-	awaitingAltExit      bool     // wait for AltScreen exit before primary tea.Println
-	pendingClearAfterAlt bool     // defer clearTerminalScrollback until back on primary screen
-	clearingScrollback   bool     // wait for ClearScreen's FPS flush before next tea.Println
-	lastViewLines        int      // line count of the last rendered primary-buffer View()
-	turnPeakLines        int      // monotonic View() height floor during an active turn so status bar never jumps up
-	printedLines         int      // physical terminal rows emitted to primary scrollback since last clear
-	pendingFlush         []string // settled scrollback lines waiting 1 FPS frame for View() to shrink
-	pendingFlushRows     int      // physical terminal rows staged in pendingFlush
-	flushGen             uint64   // invalidates stale flushPendingMsg across session switches
-	flushed              int      // settled exchanges already printed via tea.Println
-	lastFlushedSum       uint64   // checksum of exs[flushed-1] to detect unexpected post-flush growth
-	headerPrinted        bool     // whether the attached session header divider was printed
+	wasAltScreen         bool            // AltScreen state at the start of the current Update call
+	awaitingAltExit      bool            // wait for AltScreen exit before primary tea.Println
+	pendingClearAfterAlt bool            // defer clearTerminalScrollback until back on primary screen
+	clearingScrollback   bool            // wait for ClearScreen's FPS flush before next tea.Println
+	lastViewLines        int             // line count of the last rendered primary-buffer View()
+	pendingFlush         []string        // settled scrollback lines waiting 1 FPS frame for View() to shrink
+	flushGen             uint64          // invalidates stale flushPendingMsg across session switches
+	committed            map[string]bool // immutable scrollBlock keys already printed to primary scrollback
+	headerPrinted        bool            // whether the attached session header divider was printed
 	lastActiveTurnID     string
 	cancelRequestedOn    string
 
@@ -142,6 +137,7 @@ func newApp(client *api.Client, opts Options) *app {
 		envs:                map[string]*wire.EnvironmentView{},
 		envLoading:          map[string]bool{},
 		wsFiles:             map[string][]string{},
+		committed:           map[string]bool{},
 		drafts:              map[string]sessionDraft{},
 		usageDays:           30,
 	}
@@ -382,9 +378,6 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			a.w = msg.Width
 		}
 		if msg.Height > 0 {
-			if msg.Height != a.h {
-				a.turnPeakLines = 0
-			}
 			a.h = msg.Height
 		}
 		return a, nil
@@ -614,12 +607,20 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if a.transcript != nil {
 			oldLines = len(a.transcript.lines(a, max(a.w, 32)))
 		}
-		beforeLen := len(a.conv.exchanges())
+		beforeKeys := make(map[string]bool, len(a.conv.blocks()))
+		for _, b := range a.conv.blocks() {
+			beforeKeys[b.key] = true
+		}
 		a.conv.applyOlder(msg.data)
-		added := len(a.conv.exchanges()) - beforeLen
-		if added > 0 {
-			a.flushed += added
-			a.flash(fmt.Sprintf("Loaded %d older exchanges", added), false)
+		var newlyLoaded []scrollBlock
+		for _, b := range a.conv.blocks() {
+			if !beforeKeys[b.key] {
+				newlyLoaded = append(newlyLoaded, b)
+				a.committed[b.key] = true
+			}
+		}
+		if len(newlyLoaded) > 0 {
+			a.flash("Loaded earlier history", false)
 			if a.transcript != nil {
 				newLines := len(a.transcript.lines(a, max(a.w, 32)))
 				delta := max(0, newLines-oldLines)
@@ -627,11 +628,11 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				a.transcript.scroll = max(0, a.transcript.scroll+delta-max(1, bodyH/2))
 				return a, nil
 			}
-			// Print the newly loaded older exchanges to scrollback cleanly.
+			// Print the newly loaded older blocks to scrollback cleanly.
 			var lines []string
 			lines = append(lines, Line{S("── Earlier history ──", SFaint)}.Paint(nil, 0))
-			for _, ex := range a.conv.exchanges()[:added] {
-				lines = append(lines, renderExchange(a.conv, ex, a.w, a.prefs.Work, a.frame, a.now, a.cancelRequestedOn)...)
+			for _, b := range newlyLoaded {
+				lines = append(lines, renderExchange(a.conv, b.ex, a.w, a.prefs.Work, a.frame, a.now, a.cancelRequestedOn)...)
 				lines = append(lines, "")
 			}
 			return a, a.queueScrollbackPrint(lines)
@@ -933,13 +934,9 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			a.attach = nil
 			a.compSel = 0
 			a.transcript = nil
-			a.turnPeakLines = 0
-			a.printedLines = 0
 			a.pendingFlush = nil
-			a.pendingFlushRows = 0
 			a.flushGen++
-			a.flushed = 0
-			a.lastFlushedSum = 0
+			a.committed = map[string]bool{}
 			a.headerPrinted = false
 			a.ov = &pickerOverlay{}
 			cmds = append(cmds, clearTerminalScrollback(), a.status.clear())
@@ -1179,21 +1176,17 @@ func (a *app) View() tea.View {
 			if a.conv.loadingOlder {
 				sections = append(sections, "", Line{S("  "+Spinner[a.frame%len(Spinner)]+" Loading earlier history…", SMuted)}.Paint(nil, 0))
 			}
-			exs := a.conv.exchanges()
-			start := min(a.flushed, len(exs))
-			if start > 0 && start == len(exs) && exs[start-1].moving {
-				liveOnly := exs[start-1]
-				liveOnly.user = nil
-				if len(liveOnly.parts) > 0 {
-					sections = append(sections, "")
-					sections = append(sections, renderExchange(a.conv, liveOnly, w, a.prefs.Work, a.frame, a.now, a.cancelRequestedOn)...)
+			// Render every block not yet committed to primary scrollback.
+			blocks := a.conv.blocks()
+			hasPrinted := a.headerPrinted || len(a.committed) > 0
+			for _, b := range blocks {
+				if a.committed[b.key] {
+					continue
 				}
-			}
-			for i := start; i < len(exs); i++ {
-				if i > 0 || a.flushed > 0 || a.headerPrinted {
+				if hasPrinted || len(sections) > 0 {
 					sections = append(sections, "")
 				}
-				rendered := renderExchange(a.conv, exs[i], w, a.prefs.Work, a.frame, a.now, a.cancelRequestedOn)
+				rendered := renderExchange(a.conv, b.ex, w, a.prefs.Work, a.frame, a.now, a.cancelRequestedOn)
 				sections = append(sections, rendered...)
 			}
 			// Auth Gate / legacy notices.
@@ -1231,36 +1224,13 @@ func (a *app) View() tea.View {
 		bottom = append(bottom, "")
 	}
 
-	// 4. Pinned bottom composer.
+	// 4. Inline composer.
 	for _, cl := range a.renderComposer(w) {
 		bottom = append(bottom, cl.Paint(nil, 0))
 	}
 
 	// 5. Single empty line, then thin status footer.
 	bottom = append(bottom, "", a.renderFooter(w).Paint(nil, 0))
-
-	// Keep the composer and status bar anchored to the exact bottom row:
-	// 1. When printed scrollback hasn't filled the viewport yet (brand-new
-	//    session, short history, or tall terminal), pad View() to fill the
-	//    remaining rows (a.h - printed) so nothing floats partway up the screen.
-	// 2. During an active turn, also keep View() height monotonically
-	//    non-decreasing (capped to terminal height) so transient drops in live
-	//    tool/thought lines never lift the status bar off the bottom row.
-	target := 0
-	effectivePrinted := a.printedLines + a.pendingFlushRows
-	if a.h > 0 && effectivePrinted < a.h {
-		target = a.h - effectivePrinted
-	}
-	if a.hasMovingExchange() {
-		rawLen := len(sections) + len(bottom)
-		if rawLen > a.turnPeakLines {
-			a.turnPeakLines = rawLen
-		}
-		target = max(target, min(a.turnPeakLines, max(a.h, 8)))
-	}
-	for len(sections)+len(bottom) < target {
-		sections = append(sections, "")
-	}
 
 	sections = append(sections, bottom...)
 	a.lastViewLines = len(sections)
@@ -1272,22 +1242,6 @@ func (a *app) View() tea.View {
 	return v
 }
 
-func (a *app) hasMovingExchange() bool {
-	if a.conv == nil || !a.conv.initialized || a.clearingScrollback {
-		return false
-	}
-	if a.conv.session.CurrentTurnID != "" {
-		return true
-	}
-	exs := a.conv.exchanges()
-	for i := min(a.flushed, len(exs)); i < len(exs); i++ {
-		if exs[i].moving {
-			return true
-		}
-	}
-	return false
-}
-
 func (a *app) windowTitle() string {
 	if a.conv == nil {
 		return "barad"
@@ -1297,9 +1251,10 @@ func (a *app) windowTitle() string {
 
 // ---------------------------------------------------------------- primary-buffer flushing
 
-// flushCommitted prints newly settled exchanges ONCE into the terminal's native
-// primary scrollback via tea.Println so native scroll, selection, and copy work
-// seamlessly without ever fighting the terminal emulator or multiplexer.
+// flushCommitted prints newly settled immutable blocks ONCE into the terminal's
+// native primary scrollback via tea.Println so native scroll, selection, and
+// copy work seamlessly. Walking in chronological order and stopping at the first
+// moving block preserves exact transcript ordering.
 func (a *app) flushCommitted() tea.Cmd {
 	if a.conv == nil || !a.conv.initialized || a.inAltScreen() || a.clearingScrollback || a.awaitingAltExit {
 		return nil
@@ -1322,82 +1277,48 @@ func (a *app) flushCommitted() tea.Cmd {
 		}
 	}
 
-	exs := a.conv.exchanges()
 	w := max(a.w, 32)
-	if a.flushed > 0 && a.flushed == len(exs) && !exs[a.flushed-1].moving && a.lastFlushedSum != 0 && exs[a.flushed-1].sum != a.lastFlushedSum {
-		liveOnly := exs[a.flushed-1]
-		liveOnly.user = nil
-		if len(liveOnly.parts) > 0 {
-			lines = append(lines, "")
-			lines = append(lines, renderExchange(a.conv, liveOnly, w, a.prefs.Work, a.frame, a.now, a.cancelRequestedOn)...)
+	for _, b := range a.conv.blocks() {
+		if a.committed[b.key] {
+			continue
 		}
-		a.lastFlushedSum = exs[a.flushed-1].sum
-	}
-	for a.flushed < len(exs) && !exs[a.flushed].moving {
+		if b.moving {
+			break
+		}
 		lines = append(lines, "")
-		rendered := renderExchange(a.conv, exs[a.flushed], w, a.prefs.Work, a.frame, a.now, a.cancelRequestedOn)
-		lines = append(lines, rendered...)
-		a.lastFlushedSum = exs[a.flushed].sum
-		a.flushed++
+		lines = append(lines, renderExchange(a.conv, b.ex, w, a.prefs.Work, a.frame, a.now, a.cancelRequestedOn)...)
+		a.committed[b.key] = true
 	}
 	if len(lines) == 0 {
 		return nil
-	}
-	if !a.hasMovingExchange() {
-		a.turnPeakLines = 0
 	}
 	return a.queueScrollbackPrint(lines)
 }
 
-// physicalRowCount matches Bubble Tea v2's cursedRenderer.insertAbove row math
-// so a.printedLines tracks the exact number of terminal rows emitted to primary
-// scrollback since the last clearTerminalScrollback.
-func physicalRowCount(lines []string, termW int) int {
-	rows := 0
-	for _, raw := range lines {
-		for _, line := range strings.Split(raw, "\n") {
-			rows++
-			if termW > 0 {
-				if w := ansi.StringWidth(line); w > termW {
-					rows += w / termW
-				}
-			}
-		}
-	}
-	return rows
-}
-
-// queueScrollbackPrint emits lines to Bubble Tea's primary scrollback, deferring
-// by one FPS tick (25ms) whenever View() needs to shrink first so insertAbove
-// never reserves the old taller height and leaves blank rows below the footer.
+// queueScrollbackPrint emits lines to Bubble Tea's primary scrollback. If the
+// previous View() was taller than the idle 5-line composer (e.g. a live turn
+// that just settled), defer by one FPS tick (25ms) so Bubble Tea shrinks
+// cellbuf.Height() BEFORE insertAbove runs and never leaves dead rows below.
 func (a *app) queueScrollbackPrint(lines []string) tea.Cmd {
 	if len(lines) == 0 {
 		return nil
 	}
-	incomingRows := physicalRowCount(lines, a.w)
-	futurePrinted := a.printedLines + a.pendingFlushRows + incomingRows
 	const idleComposerLines = 5
-	futureTarget := max(idleComposerLines, a.h-futurePrinted)
-	if len(a.pendingFlush) > 0 || a.lastViewLines > futureTarget {
+	if len(a.pendingFlush) > 0 || a.lastViewLines > idleComposerLines {
 		a.pendingFlush = append(a.pendingFlush, lines...)
-		a.pendingFlushRows += incomingRows
 		a.flushGen++
 		gen := a.flushGen
 		return tea.Tick(25*time.Millisecond, func(time.Time) tea.Msg { return flushPendingMsg{gen: gen} })
 	}
-	a.printedLines += incomingRows
 	return printlnChunked(lines, a.h)
 }
 
 func (a *app) drainPendingFlush() tea.Cmd {
 	lines := a.pendingFlush
-	rows := a.pendingFlushRows
 	a.pendingFlush = nil
-	a.pendingFlushRows = 0
 	if len(lines) == 0 {
 		return nil
 	}
-	a.printedLines += rows
 	return printlnChunked(lines, a.h)
 }
 
@@ -1499,13 +1420,9 @@ func (a *app) attachSession(s wire.Session) tea.Cmd {
 	a.loadDraft(s.SessionID)
 	a.transcript = nil
 	a.clearingScrollback = true
-	a.turnPeakLines = 0
-	a.printedLines = 0
 	a.pendingFlush = nil
-	a.pendingFlushRows = 0
 	a.flushGen++
-	a.flushed = 0
-	a.lastFlushedSum = 0
+	a.committed = map[string]bool{}
 	a.headerPrinted = false
 	a.lastActiveTurnID = s.CurrentTurnID
 	a.cancelRequestedOn = ""
