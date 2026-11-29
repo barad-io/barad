@@ -1105,18 +1105,20 @@ func formatTokens(n int64) string {
 	return fmt.Sprint(n)
 }
 
+// sessionActivity mirrors the web app's sessionActivityAt: only real user
+// prompts and completed turns advance a session's activity timestamp, falling
+// back to CreatedAt for new sessions. Internal server mutations (UpdatedAt
+// from heartbeats, wakes, sleeps, auth checks) never reorder the session list.
 func sessionActivity(s wire.Session) time.Time {
-	t := s.UpdatedAt
-	if s.LatestTerminalTurnAt.After(t) {
-		t = s.LatestTerminalTurnAt
+	prompted := s.LatestUserPromptAt
+	terminal := s.LatestTerminalTurnAt
+	if !prompted.IsZero() && (terminal.IsZero() || prompted.After(terminal)) {
+		return prompted
 	}
-	if s.LatestUserPromptAt.After(t) {
-		t = s.LatestUserPromptAt
+	if !terminal.IsZero() {
+		return terminal
 	}
-	if t.IsZero() {
-		t = s.CreatedAt
-	}
-	return t
+	return s.CreatedAt
 }
 
 func init() {

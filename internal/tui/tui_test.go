@@ -1544,3 +1544,83 @@ func TestPickerHighlightsFullRowIncludingRightMeta(t *testing.T) {
 		}
 	}
 }
+
+func TestPickerOrderingStabilityAndSelectionAnchor(t *testing.T) {
+	a, _ := setupApp(t, Options{})
+	base := time.Date(2026, 11, 29, 20, 0, 0, 0, time.UTC)
+	sNew := wire.Session{
+		SessionID:          "ses_newer",
+		Name:               "Newer chat",
+		Agent:              "claude",
+		RuntimeVersion:     2,
+		MachineStatus:      wire.MachineStatusDehydrated,
+		CreatedAt:          base.Add(-2 * time.Hour),
+		LatestUserPromptAt: base.Add(-10 * time.Minute),
+		UpdatedAt:          base.Add(-10 * time.Minute),
+	}
+	sOld := wire.Session{
+		SessionID:          "ses_older",
+		Name:               "Older chat",
+		Agent:              "codex",
+		RuntimeVersion:     2,
+		MachineStatus:      wire.MachineStatusDehydrated,
+		CreatedAt:          base.Add(-3 * time.Hour),
+		LatestUserPromptAt: base.Add(-1 * time.Hour),
+		// Simulate internal heartbeat/dehydrate write bumping UpdatedAt to now.
+		UpdatedAt: base.Add(5 * time.Minute),
+	}
+	sTieA := wire.Session{
+		SessionID:      "ses_tie_a",
+		Name:           "Tie A",
+		Agent:          "claude",
+		RuntimeVersion: 2,
+		MachineStatus:  wire.MachineStatusDehydrated,
+		CreatedAt:      base.Add(-4 * time.Hour),
+	}
+	sTieB := wire.Session{
+		SessionID:      "ses_tie_b",
+		Name:           "Tie B",
+		Agent:          "claude",
+		RuntimeVersion: 2,
+		MachineStatus:  wire.MachineStatusDehydrated,
+		CreatedAt:      base.Add(-4 * time.Hour),
+	}
+
+	// 1. UpdatedAt bumps never reorder sessions; equal timestamps break ties deterministically.
+	a.sessions = []wire.Session{sTieB, sOld, sTieA, sNew}
+	p := &pickerOverlay{}
+	a.ov = p
+	rows := p.filtered(a)
+	got := []string{rows[0].SessionID, rows[1].SessionID, rows[2].SessionID, rows[3].SessionID}
+	want := []string{"ses_newer", "ses_older", "ses_tie_a", "ses_tie_b"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("expected stable activity order ignoring UpdatedAt, got %v, want %v", got, want)
+	}
+	// Reversing server response order must produce the exact same picker order.
+	a.sessions = []wire.Session{sNew, sTieA, sOld, sTieB}
+	rows2 := p.filtered(a)
+	got2 := []string{rows2[0].SessionID, rows2[1].SessionID, rows2[2].SessionID, rows2[3].SessionID}
+	if strings.Join(got2, ",") != strings.Join(want, ",") {
+		t.Fatalf("expected deterministic tie-breaking independent of API order, got %v, want %v", got2, want)
+	}
+
+	// 2. Cursor stays anchored to the same session when another session jumps to a higher group above it.
+	_ = p.View(a, 120, 20)
+	_ = p.Key(a, tea.KeyPressMsg{Code: tea.KeyDown}) // move highlight from ses_newer -> ses_older
+	if p.selID != "ses_older" {
+		t.Fatalf("expected selID=ses_older after down key, got %q (sel=%d)", p.selID, p.sel)
+	}
+	// Now ses_tie_b starts a turn and jumps into RUNNING above ses_newer and ses_older!
+	for i := range a.sessions {
+		if a.sessions[i].SessionID == "ses_tie_b" {
+			a.sessions[i].CurrentTurnID = "turn_live"
+			a.sessions[i].MachineStatus = wire.MachineStatusHydrated
+		}
+	}
+	_ = p.View(a, 120, 20)
+	after := p.filtered(a)
+	if after[p.sel].SessionID != "ses_older" {
+		t.Fatalf("expected selection to remain anchored on ses_older after refresh, got %q (sel=%d, order=%v)",
+			after[p.sel].SessionID, p.sel, []string{after[0].SessionID, after[1].SessionID, after[2].SessionID, after[3].SessionID})
+	}
+}

@@ -41,11 +41,78 @@ func renderOverlayFrame(ov overlay, a *app, w, maxH int) []Line {
 
 // ---------------------------------------------------------------- /sessions fuzzy picker
 
+const (
+	pickerSelNew     = "__new__"
+	pickerSelMarkAll = "__mark_all__"
+)
+
 type pickerOverlay struct {
 	filter      Editor
 	projectIdx  int // 0 = All, 1..len(projects), last = Archived
 	sel         int
+	selID       string // anchored session ID (or pickerSelNew / pickerSelMarkAll) so live refreshes keep cursor on the same row
+	lastSel     int
 	preselected bool
+}
+
+func (p *pickerOverlay) selIDFor(idx int, rows []wire.Session, newIdx, markAllIdx int) string {
+	switch {
+	case idx >= 0 && idx < len(rows):
+		return rows[idx].SessionID
+	case idx == newIdx:
+		return pickerSelNew
+	case markAllIdx >= 0 && idx == markAllIdx:
+		return pickerSelMarkAll
+	default:
+		return ""
+	}
+}
+
+// syncSelection keeps p.sel anchored to the same session across live /sessions
+// refreshes even when another session changes group or order above the cursor.
+func (p *pickerOverlay) syncSelection(a *app, rows []wire.Session, newIdx, markAllIdx, total int) {
+	if !p.preselected && len(rows) > 0 {
+		p.preselected = true
+		target := a.prefs.LastSession
+		if a.conv != nil {
+			target = a.conv.id
+		}
+		for i, s := range rows {
+			if s.SessionID == target {
+				p.sel = i
+				break
+			}
+		}
+		p.selID = p.selIDFor(p.sel, rows, newIdx, markAllIdx)
+		p.lastSel = p.sel
+		return
+	}
+	// If p.sel was adjusted externally (e.g. direct test assignment), follow it.
+	if p.selID != "" && p.sel == p.lastSel {
+		switch p.selID {
+		case pickerSelNew:
+			p.sel = newIdx
+		case pickerSelMarkAll:
+			if markAllIdx >= 0 {
+				p.sel = markAllIdx
+			}
+		default:
+			for i, s := range rows {
+				if s.SessionID == p.selID {
+					p.sel = i
+					break
+				}
+			}
+		}
+	}
+	if p.sel >= total {
+		p.sel = max(0, total-1)
+	}
+	if p.sel < 0 {
+		p.sel = 0
+	}
+	p.selID = p.selIDFor(p.sel, rows, newIdx, markAllIdx)
+	p.lastSel = p.sel
 }
 
 func (a *app) openPicker(initialQuery string) tea.Cmd {
@@ -95,7 +162,15 @@ func (p *pickerOverlay) filtered(a *app) []wire.Session {
 		out = append(out, s)
 	}
 	if tab.id == "__archived__" {
-		sort.SliceStable(out, func(i, j int) bool { return out[i].ArchivedAt.After(out[j].ArchivedAt) })
+		sort.SliceStable(out, func(i, j int) bool {
+			if !out[i].ArchivedAt.Equal(out[j].ArchivedAt) {
+				return out[i].ArchivedAt.After(out[j].ArchivedAt)
+			}
+			if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+				return out[i].CreatedAt.After(out[j].CreatedAt)
+			}
+			return out[i].SessionID < out[j].SessionID
+		})
 		return out
 	}
 	sort.SliceStable(out, func(i, j int) bool {
@@ -104,7 +179,14 @@ func (p *pickerOverlay) filtered(a *app) []wire.Session {
 		if gi != gj {
 			return gi < gj
 		}
-		return sessionActivity(out[i]).After(sessionActivity(out[j]))
+		ai, aj := sessionActivity(out[i]), sessionActivity(out[j])
+		if !ai.Equal(aj) {
+			return ai.After(aj)
+		}
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.After(out[j].CreatedAt)
+		}
+		return out[i].SessionID < out[j].SessionID
 	})
 	return out
 }
@@ -125,22 +207,7 @@ func (p *pickerOverlay) Key(a *app, k tea.KeyPressMsg) tea.Cmd {
 		markAllIdx = total
 		total++
 	}
-	if !p.preselected && len(rows) > 0 {
-		p.preselected = true
-		target := a.prefs.LastSession
-		if a.conv != nil {
-			target = a.conv.id
-		}
-		for i, s := range rows {
-			if s.SessionID == target {
-				p.sel = i
-				break
-			}
-		}
-	}
-	if p.sel >= total {
-		p.sel = max(0, total-1)
-	}
+	p.syncSelection(a, rows, newIdx, markAllIdx, total)
 
 	toggleRead := func() tea.Cmd {
 		if p.sel < 0 || p.sel >= len(rows) {
@@ -179,11 +246,13 @@ func (p *pickerOverlay) Key(a *app, k tea.KeyPressMsg) tea.Cmd {
 		tabs := p.projectTabs(a)
 		p.projectIdx = (p.projectIdx + 1) % len(tabs)
 		p.sel = 0
+		p.selID = ""
 		return nil
 	case "shift+tab":
 		tabs := p.projectTabs(a)
 		p.projectIdx = (p.projectIdx + len(tabs) - 1) % len(tabs)
 		p.sel = 0
+		p.selID = ""
 		return nil
 	case "ctrl+n":
 		return a.openNewSession("")
@@ -194,11 +263,15 @@ func (p *pickerOverlay) Key(a *app, k tea.KeyPressMsg) tea.Cmd {
 	case "up", "ctrl+k":
 		if p.sel > 0 {
 			p.sel--
+			p.selID = p.selIDFor(p.sel, rows, newIdx, markAllIdx)
+			p.lastSel = p.sel
 		}
 		return nil
 	case "down", "ctrl+j":
 		if p.sel < total-1 {
 			p.sel++
+			p.selID = p.selIDFor(p.sel, rows, newIdx, markAllIdx)
+			p.lastSel = p.sel
 		}
 		return nil
 	case "enter":
@@ -216,6 +289,7 @@ func (p *pickerOverlay) Key(a *app, k tea.KeyPressMsg) tea.Cmd {
 	p.filter.Key(k, max(20, a.w-10))
 	if p.filter.Value() != before {
 		p.sel = 0
+		p.selID = ""
 	}
 	return nil
 }
@@ -240,22 +314,7 @@ func (p *pickerOverlay) View(a *app, w, maxH int) []Line {
 		markAllIdx = total
 		total++
 	}
-	if !p.preselected && len(rows) > 0 {
-		p.preselected = true
-		target := a.prefs.LastSession
-		if a.conv != nil {
-			target = a.conv.id
-		}
-		for i, s := range rows {
-			if s.SessionID == target {
-				p.sel = i
-				break
-			}
-		}
-	}
-	if p.sel >= total {
-		p.sel = max(0, total-1)
-	}
+	p.syncSelection(a, rows, newIdx, markAllIdx, total)
 
 	var out []Line
 	// Project filter tabs.
