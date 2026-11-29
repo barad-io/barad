@@ -99,6 +99,7 @@ type Session struct {
 	ReasoningEffort       ReasoningEffort `json:"reasoning_effort,omitempty"`
 	FastMode              bool            `json:"fast_mode"`
 	MachineStatus         MachineStatus   `json:"machine_status"`
+	HydrationEpoch        int64           `json:"hydration_epoch,omitempty"`
 	// When an idle awake computer sleeps: ten minutes after its last activity. A turn or a
 	// running command keeps it awake.
 	DehydrateAfter            time.Time         `json:"dehydrate_after,omitzero"`
@@ -127,6 +128,31 @@ func (s Session) IsV2() bool { return s.RuntimeVersion >= RuntimeVersionV2 }
 // AuthRequired reports whether this v2 session is blocked on harness sign-in.
 func (s Session) AuthRequired() bool {
 	return s.IsV2() && s.AgentAuthenticated != nil && !*s.AgentAuthenticated
+}
+
+// HasBackgroundTasks reports whether this session is hydrated and currently
+// running protocol-tracked background tasks/subagents.
+func (s Session) HasBackgroundTasks() bool {
+	return s.MachineStatus == MachineStatusHydrated && s.ActiveBackgroundTasks > 0
+}
+
+// NewerSession returns whichever snapshot of the same session is fresher by
+// hydration epoch and UpdatedAt timestamp, preventing out-of-order /sessions
+// and /sync responses from resurrecting stale status fields.
+func NewerSession(prev, next Session) Session {
+	if prev.SessionID == "" || prev.SessionID != next.SessionID {
+		return next
+	}
+	if prev.HydrationEpoch != next.HydrationEpoch && (prev.HydrationEpoch > 0 || next.HydrationEpoch > 0) {
+		if prev.HydrationEpoch > next.HydrationEpoch {
+			return prev
+		}
+		return next
+	}
+	if !prev.UpdatedAt.IsZero() && !next.UpdatedAt.IsZero() && prev.UpdatedAt.After(next.UpdatedAt) {
+		return prev
+	}
+	return next
 }
 
 // HarnessID returns the canonical v2 agent identifier (claude, codex, grok, agy).

@@ -87,13 +87,14 @@ func (c *conversation) merge(items []wire.TranscriptItem) {
 
 // applySync applies a /sync response. Returns true if another page follows.
 func (c *conversation) applySync(d *api.Sync) bool {
-	if c.liveTurn != "" && c.liveTurn != d.Session.CurrentTurnID {
+	nextSession := wire.NewerSession(c.session, d.Session)
+	if c.liveTurn != "" && c.liveTurn != nextSession.CurrentTurnID {
 		c.liveTurn, c.liveSID, c.liveText = "", "", ""
 	}
-	if c.retryTurnID != "" && c.retryTurnID != d.Session.CurrentTurnID {
+	if c.retryTurnID != "" && c.retryTurnID != nextSession.CurrentTurnID {
 		c.retryTurnID, c.retryNotice = "", ""
 	}
-	c.session = d.Session
+	c.session = nextSession
 	for _, t := range d.Turns {
 		c.turns[t.TurnID] = t
 	}
@@ -1586,15 +1587,6 @@ func renderWorkingLine(c *conversation, ex exchange, p part, frame int, now time
 		word = "Writing response"
 	}
 	l := Line{S(Spinner[frame%len(Spinner)]+" ", SAccent.Bold(true)), S(word, SText.Bold(true))}
-	if n := c.session.ActiveBackgroundTasks; n > 0 {
-		tag := bgTaskShort(n)
-		if n == 1 {
-			if detail := bgTasksDetail(c.session.BackgroundTasks, n); detail != "" {
-				tag = "bg: " + ansi.Truncate(detail, 36, "…")
-			}
-		}
-		l = append(l, S(" · "+tag, SAgent))
-	}
 	if hasTurn && !t.CreatedAt.IsZero() {
 		l = append(l, S(" · "+dur(max(0, now.Sub(t.CreatedAt)).Truncate(time.Second)), SMuted))
 	}

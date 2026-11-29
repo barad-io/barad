@@ -59,7 +59,7 @@ func (st *statusTracker) compute(c *conversation) ansi.ProgramStatus {
 			Title:   title,
 			Message: msg,
 		}
-	case s.ActiveBackgroundTasks > 0 && s.MachineStatus == wire.MachineStatusHydrated:
+	case s.HasBackgroundTasks():
 		msg := bgTaskLabel(s.ActiveBackgroundTasks)
 		if detail := bgTasksDetail(s.BackgroundTasks, s.ActiveBackgroundTasks); detail != "" {
 			msg += " · " + detail

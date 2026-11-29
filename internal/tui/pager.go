@@ -7,8 +7,6 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 
-	"github.com/barad-io/barad/wire"
-
 	"github.com/barad-io/barad/internal/prefs"
 )
 
@@ -39,7 +37,7 @@ func (p *transcriptPager) lines(a *app, w int) []string {
 	if a.conv == nil {
 		return nil
 	}
-	active := a.conv.session.CurrentTurnID != "" || a.conv.session.ActiveBackgroundTasks > 0 || a.conv.loadingOlder
+	active := a.conv.session.CurrentTurnID != "" || a.conv.session.HasBackgroundTasks() || a.conv.loadingOlder
 	if p.cacheLines != nil &&
 		p.cacheVer == a.conv.ver &&
 		p.cacheW == w &&
@@ -195,7 +193,7 @@ func (p *transcriptPager) View(a *app, w, h int) string {
 	}
 	if s.CurrentTurnID != "" {
 		headRight = append(headRight, S(" "+Spinner[a.frame%len(Spinner)]+" working ", SAccent))
-	} else if s.ActiveBackgroundTasks > 0 && s.MachineStatus == wire.MachineStatusHydrated {
+	} else if s.HasBackgroundTasks() {
 		headRight = append(headRight, S(" "+Spinner[a.frame%len(Spinner)]+" "+bgTaskShort(s.ActiveBackgroundTasks)+" ", SAgent))
 	} else {
 		headRight = append(headRight, S(" Transcript ", SFaint))

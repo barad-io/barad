@@ -1301,18 +1301,42 @@ func TestDuplexBackgroundTasksSteeringAutonomousAndRegate(t *testing.T) {
 		t.Fatalf("expected background-task session counted as running, got running=%d", running)
 	}
 
-	// 2. Autonomous turn running shows "Working in background" + bg task count.
+	// Dehydrated session with stale active_background_tasks must NOT appear working.
+	staleAsleep := a.conv.session
+	staleAsleep.MachineStatus = wire.MachineStatusDehydrated
+	if st := api.StandingOf(staleAsleep, staleAsleep.LatestTerminalTurnID, false); st.Word != "asleep" || st.Group != api.Resting {
+		t.Fatalf("expected dehydrated session with stale bg tasks to be asleep/Resting, got %+v", st)
+	}
+
+	// Stale /sessions snapshot (older UpdatedAt with active_background_tasks=1) must NOT overwrite fresher state.
+	fresh := a.conv.session
+	fresh.ActiveBackgroundTasks = 0
+	fresh.BackgroundTasks = nil
+	fresh.UpdatedAt = now.Add(10 * time.Second)
+	a.conv.session = fresh
+	stale := fresh
+	stale.ActiveBackgroundTasks = 1
+	stale.UpdatedAt = now
+	if got := wire.NewerSession(a.conv.session, stale); got.ActiveBackgroundTasks != 0 {
+		t.Fatalf("expected NewerSession to reject older snapshot with stale bg task, got %+v", got)
+	}
+
+	// 2. Autonomous turn running shows "Working in background" (matching Web, active turn
+	//    working line does not append spurious bg task count during a running turn).
+	a.conv.session.ActiveBackgroundTasks = 2
 	a.conv.session.CurrentTurnID = "turn_auto_1"
+	a.conv.session.UpdatedAt = now.Add(20 * time.Second)
 	a.conv.applySync(&api.Sync{
 		Session: a.conv.session,
 		Turns:   []wire.Turn{{TurnID: "turn_auto_1", Origin: wire.TurnOriginAutonomous, Status: wire.TurnStatusActive, CreatedAt: now}},
 		Items:   nil,
 	})
 	autoView := ansi.Strip(a.View().Content)
-	for _, want := range []string{"Working in background", "2 bg tasks"} {
-		if !strings.Contains(autoView, want) {
-			t.Fatalf("expected autonomous turn view to contain %q:\n%s", want, autoView)
-		}
+	if !strings.Contains(autoView, "Working in background") {
+		t.Fatalf("expected autonomous turn view to contain %q:\n%s", "Working in background", autoView)
+	}
+	if strings.Contains(autoView, "2 bg tasks") {
+		t.Fatalf("active turn working line should not show bg task count (matches web):\n%s", autoView)
 	}
 	if osc := a.status.compute(a.conv); osc.Message != "Working in background" {
 		t.Fatalf("expected OSC 7501 message 'Working in background', got %+v", osc)

@@ -28,7 +28,7 @@ func StandingOf(s wire.Session, read string, held bool) Standing {
 		return Standing{"archived", Resting}
 	case s.MachineStatus == wire.MachineStatusBroken:
 		return Standing{"failed", NeedsYou}
-	case s.CurrentTurnID != "" || s.ActiveBackgroundTasks > 0:
+	case s.CurrentTurnID != "" || s.HasBackgroundTasks():
 		return Standing{"working", Running}
 	case s.AuthRequired():
 		return Standing{"sign-in required", NeedsYou}

@@ -233,7 +233,7 @@ func (a *app) renderBackgroundBanner(w int) []Line {
 		return nil
 	}
 	s := a.conv.session
-	if s.CurrentTurnID != "" || s.ActiveBackgroundTasks <= 0 || s.MachineStatus != wire.MachineStatusHydrated {
+	if s.CurrentTurnID != "" || !s.HasBackgroundTasks() {
 		return nil
 	}
 	head := bgTaskLabel(s.ActiveBackgroundTasks)
@@ -397,7 +397,7 @@ func (a *app) otherSessionsSummary() (needs, alerts, running int) {
 			alerts++
 			continue
 		}
-		if s.CurrentTurnID != "" || s.ActiveBackgroundTasks > 0 || s.MachineStatus == wire.MachineStatusHydrating {
+		if s.CurrentTurnID != "" || s.HasBackgroundTasks() || s.MachineStatus == wire.MachineStatusHydrating {
 			running++
 			continue
 		}
@@ -567,7 +567,7 @@ func footerState(s wire.Session, c *conversation) (string, lipgloss.Style) {
 		return "broken", SDanger.Bold(true)
 	case s.CurrentTurnID != "":
 		return "working", SAgent.Bold(true)
-	case s.ActiveBackgroundTasks > 0 && s.MachineStatus == wire.MachineStatusHydrated:
+	case s.HasBackgroundTasks():
 		return bgTaskShort(s.ActiveBackgroundTasks), SAgent.Bold(true)
 	case s.AuthRequired():
 		return "sign-in required", SWarn.Bold(true)

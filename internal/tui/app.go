@@ -395,13 +395,13 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// Fallback sync/list poll while turn active, background tasks running, or waking (in case WS reconnects).
 		if a.conv != nil && !a.conv.syncing && a.frame%25 == 0 {
 			s := a.conv.session
-			if s.CurrentTurnID != "" || s.ActiveBackgroundTasks > 0 || s.MachineStatus == wire.MachineStatusHydrating || s.PendingTurn || len(a.conv.pending) > 0 {
+			if s.CurrentTurnID != "" || s.HasBackgroundTasks() || s.MachineStatus == wire.MachineStatusHydrating || s.PendingTurn || len(a.conv.pending) > 0 {
 				cmds = append(cmds, a.syncConv(a.conv))
 			}
 		}
 		if a.listed && !a.listing && a.frame%125 == 0 {
 			for _, s := range a.sessions {
-				if (a.conv == nil || s.SessionID != a.conv.id) && (s.CurrentTurnID != "" || s.ActiveBackgroundTasks > 0 || s.MachineStatus == wire.MachineStatusHydrating) {
+				if (a.conv == nil || s.SessionID != a.conv.id) && (s.CurrentTurnID != "" || s.HasBackgroundTasks() || s.MachineStatus == wire.MachineStatusHydrating) {
 					cmds = append(cmds, a.list())
 					break
 				}
@@ -491,6 +491,9 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.listed = true
 		a.sessions, a.archived = nil, nil
 		for _, s := range msg.sessions {
+			if a.conv != nil && s.SessionID == a.conv.id {
+				s = wire.NewerSession(a.conv.session, s)
+			}
 			switch {
 			case s.MachineStatus == wire.MachineStatusDeleting:
 			case !s.ArchivedAt.IsZero() || s.MachineStatus == wire.MachineStatusArchived:
@@ -514,6 +517,7 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if a.conv != nil {
 			for _, s := range msg.sessions {
 				if s.SessionID == a.conv.id {
+					s = wire.NewerSession(a.conv.session, s)
 					prevTurnID := a.conv.session.CurrentTurnID
 					prevTermID := a.conv.session.LatestTerminalTurnID
 					prevPending := a.conv.session.PendingTurn
