@@ -353,7 +353,11 @@ func (p *pickerOverlay) View(a *app, w, maxH int) []Line {
 			if selected {
 				st = SAccent.Bold(true)
 			}
-			out = append(out, Line{S(prefix, st), S("+ New session", st)})
+			row := Line{S(prefix, st), S("+ New session", st)}
+			if selected {
+				row = highlightLine(row, SelBg, w)
+			}
+			out = append(out, row)
 			continue
 		}
 		if markAllIdx >= 0 && d.selIdx == markAllIdx {
@@ -365,7 +369,11 @@ func (p *pickerOverlay) View(a *app, w, maxH int) []Line {
 			if unreadCount > 1 {
 				label = "✓ Mark all read (" + strconv.Itoa(unreadCount) + ")"
 			}
-			out = append(out, Line{S(prefix, SAccent), S(label, st)})
+			row := Line{S(prefix, SAccent), S(label, st)}
+			if selected {
+				row = highlightLine(row, SelBg, w)
+			}
+			out = append(out, row)
 			continue
 		}
 		s := rows[d.selIdx]
@@ -390,16 +398,35 @@ func (p *pickerOverlay) View(a *app, w, maxH int) []Line {
 		case "ready":
 			statusSt = SAccent
 		}
+		if selected {
+			if statusSt.GetForeground() == TextFaint {
+				statusSt = SText.Bold(true)
+			} else {
+				statusSt = statusSt.Bold(true)
+			}
+		}
 
+		spec := harnessLabel(s.HarnessID())
+		if w >= 92 {
+			if m := strings.TrimSpace(s.Model); m != "" && !strings.EqualFold(m, "default") {
+				spec += "/" + m
+			}
+		}
 		metaStr := standing.Word
 		if w >= 66 {
-			metaStr = harnessLabel(s.HarnessID()) + " · " + standing.Word + " · " + ago(sessionActivity(s), a.now)
+			metaStr = spec + " · " + standing.Word + " · " + ago(sessionActivity(s), a.now)
 		} else if w >= 48 {
 			metaStr = standing.Word + " · " + ago(sessionActivity(s), a.now)
 		}
 		var right Line
 		if a.hasDraft(s.SessionID) {
-			right = append(right, S("draft", SWarn), S(" · ", SFaint))
+			draftSt := SWarn
+			sepSt := SFaint
+			if selected {
+				draftSt = SWarn.Bold(true)
+				sepSt = SSec
+			}
+			right = append(right, S("draft", draftSt), S(" · ", sepSt))
 		}
 		right = append(right, S(metaStr, statusSt))
 		nameSt := SSec
@@ -408,7 +435,11 @@ func (p *pickerOverlay) View(a *app, w, maxH int) []Line {
 		}
 		leftW := max(10, w-right.Width()-6)
 		left := Line{S(prefix, SAccent), dot, S(ansi.Truncate(sessionTitle(s), leftW, "…"), nameSt)}
-		out = append(out, spread(left, right, w))
+		row := spread(left, right, w)
+		if selected {
+			row = highlightLine(row, SelBg, w)
+		}
+		out = append(out, row)
 	}
 
 	hint := "  Enter attach · Ctrl+R toggle read · Tab project · Ctrl+N new · Esc close"

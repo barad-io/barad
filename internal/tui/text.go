@@ -176,6 +176,30 @@ func spread(left, right Line, w int) Line {
 	return append(append(left, gap(g)), right...)
 }
 
+// highlightLine returns a full-width copy of l with bg painted across every
+// segment (including gaps and trailing padding up to w) so a selected row
+// connects left and right columns visually across wide terminals.
+func highlightLine(l Line, bg color.Color, w int) Line {
+	out := make(Line, 0, len(l)+1)
+	used := 0
+	for _, seg := range l {
+		st := seg.Style
+		if _, none := st.GetBackground().(lipgloss.NoColor); none && bg != nil {
+			st = st.Background(bg)
+		}
+		out = append(out, Seg{Text: seg.Text, Style: st})
+		used += ansi.StringWidth(seg.Text)
+	}
+	if w > used {
+		st := lipgloss.NewStyle()
+		if bg != nil {
+			st = st.Background(bg)
+		}
+		out = append(out, Seg{Text: strings.Repeat(" ", w-used), Style: st})
+	}
+	return out
+}
+
 // linked attaches an OSC 8 hyperlink when address is a safe web or mailto URL.
 func linked(st lipgloss.Style, address string) lipgloss.Style {
 	if !openable(address) {

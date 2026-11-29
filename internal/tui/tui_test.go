@@ -1502,3 +1502,45 @@ func TestSteeredTurnPreservesChronologicalUserAndAssistantOrder(t *testing.T) {
 		t.Fatalf("unexpected late-steer block order: got %v, want %v", lateKeys, wantLate)
 	}
 }
+
+func TestPickerHighlightsFullRowIncludingRightMeta(t *testing.T) {
+	a, _ := setupApp(t, Options{})
+	p, ok := a.ov.(*pickerOverlay)
+	if !ok {
+		t.Fatalf("expected pickerOverlay, got %T", a.ov)
+	}
+	lines := p.View(a, 140, 20)
+	var selectedRow, unselectedRow Line
+	for _, l := range lines {
+		plain := ansi.Strip(l.Paint(nil, 0))
+		if strings.HasPrefix(plain, "▸ ") && !strings.Contains(plain, "+ New session") {
+			selectedRow = l
+		} else if strings.HasPrefix(plain, "  ") && strings.Contains(plain, " · ") && !strings.Contains(plain, "NEEDS YOU") && !strings.Contains(plain, "RUNNING") && !strings.Contains(plain, "RESTING") && !strings.Contains(plain, "Enter attach") {
+			if len(unselectedRow) == 0 {
+				unselectedRow = l
+			}
+		}
+	}
+	if len(selectedRow) == 0 {
+		t.Fatal("expected to find a selected session row")
+	}
+	if selectedRow.Width() < 140 {
+		t.Fatalf("expected selected row to span full width 140, got %d", selectedRow.Width())
+	}
+	for i, seg := range selectedRow {
+		if seg.Style.GetBackground() != SelBg {
+			t.Fatalf("expected selected row segment %d (%q) to have SelBg background", i, seg.Text)
+		}
+	}
+	lastSeg := selectedRow[len(selectedRow)-1]
+	if !lastSeg.Style.GetBold() {
+		t.Fatalf("expected selected row right-hand metadata (%q) to be bold", lastSeg.Text)
+	}
+	if len(unselectedRow) > 0 {
+		for i, seg := range unselectedRow {
+			if seg.Style.GetBackground() == SelBg {
+				t.Fatalf("expected unselected row segment %d (%q) not to have SelBg", i, seg.Text)
+			}
+		}
+	}
+}
