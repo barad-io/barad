@@ -36,6 +36,9 @@ var slashCommands = []slashCmd{
 	{name: "/account", hint: "Account, GitHub, git identity, theme & keybindings", run: func(a *app, _ string) tea.Cmd { return a.openAccountOverlay() }},
 	{name: "/continue", hint: "Continue a legacy read-only session into v2", run: func(a *app, _ string) tea.Cmd { return a.continueCurrentSession() }},
 	{name: "/open", hint: "Open latest screenshot or attached image URL", run: func(a *app, _ string) tea.Cmd { return a.openLatestMedia() }},
+	{name: "/edit", aliases: []string{"/e"}, hint: "Open prompt in $EDITOR (Ctrl+G)", run: func(a *app, _ string) tea.Cmd { return a.execExternalEditor() }},
+	{name: "/pop", aliases: []string{"/unqueue"}, hint: "Pop latest queued prompt to composer (Alt+↑)", run: func(a *app, _ string) tea.Cmd { return a.popQueuedPrompt("") }},
+	{name: "/queue", hint: "Inspect or pop queued prompts", run: func(a *app, _ string) tea.Cmd { return a.openQueueOverlay() }},
 	{name: "/stop", hint: "Stop the active turn gracefully", run: func(a *app, _ string) tea.Cmd { return a.cancelTurn() }},
 	{name: "/quit", aliases: []string{"/exit", "/q"}, hint: "Exit barad", run: func(a *app, _ string) tea.Cmd { return a.quit() }},
 }
@@ -114,27 +117,6 @@ func atToken(e *Editor) (start int, prefix string, ok bool) {
 	return 0, "", false
 }
 
-// atMatches returns cached workspace paths matching "@prefix".
-func (a *app) atMatches(prefix string) []string {
-	if a.conv == nil {
-		return nil
-	}
-	files := a.wsFiles[a.conv.id]
-	if len(files) == 0 {
-		return nil
-	}
-	var out []string
-	for _, f := range files {
-		if prefix == "" || Fuzzy(prefix, f) {
-			out = append(out, f)
-			if len(out) >= 8 {
-				break
-			}
-		}
-	}
-	return out
-}
-
 // completionItems returns the current inline completion popup rows (either /cmd or @file).
 type completionItem struct {
 	label string
@@ -153,6 +135,7 @@ func (a *app) completions() []completionItem {
 				hint:  c.hint,
 				apply: func(a *app) tea.Cmd {
 					a.comp.Reset()
+					a.resetHistory()
 					a.compSel = 0
 					return c.run(a, "")
 				},
@@ -167,18 +150,31 @@ func (a *app) completions() []completionItem {
 		files := a.atMatches(prefix)
 		out := make([]completionItem, 0, len(files))
 		for _, f := range files {
-			path := f
+			p := f
+			isDir := strings.HasSuffix(p, "/")
+			hint := "workspace"
+			if isDir {
+				hint = "dir"
+			}
 			out = append(out, completionItem{
-				label: "@" + path,
-				hint:  "workspace",
+				label: "@" + p,
+				hint:  hint,
 				apply: func(a *app) tea.Cmd {
-					// Replace "@prefix" with "@path "
 					before := append([]rune{}, a.comp.Text[:start]...)
-					ins := []rune("@" + path + " ")
+					suffix := " "
+					if isDir {
+						// Keep cursor right after "/" so Tab drills into subdirectories.
+						suffix = ""
+					}
+					ins := []rune("@" + p + suffix)
 					after := a.comp.Text[a.comp.Pos:]
 					a.comp.Text = append(before, append(ins, after...)...)
 					a.comp.Pos = start + len(ins)
+					a.resetHistory()
 					a.compSel = 0
+					if isDir {
+						return a.maybeFetchAtDir()
+					}
 					return nil
 				},
 			})
@@ -255,7 +251,7 @@ func (a *app) renderQueuedBanner(w int) []Line {
 	}
 	s := a.conv.session
 	var rows []Line
-	for _, p := range a.conv.pending {
+	for i, p := range a.conv.pending {
 		first, _, more := strings.Cut(strings.TrimSpace(p.Text), "\n")
 		if more {
 			first += " …"
@@ -278,8 +274,16 @@ func (a *app) renderQueuedBanner(w int) []Line {
 		} else if s.CurrentTurnID == "" {
 			badge = "Queued · starting: "
 		}
-		avail := max(10, w-ansi.StringWidth(badge)-4)
-		rows = append(rows, Line{S("↳ ", badgeSt.Bold(true)), S(badge, badgeSt), S(ansi.Truncate(first, avail, "…"), SSec)})
+		suffix := ""
+		if i == len(a.conv.pending)-1 && w >= 72 {
+			suffix = " · Alt+↑ edit/cancel"
+		}
+		avail := max(10, w-ansi.StringWidth(badge)-ansi.StringWidth(suffix)-4)
+		row := Line{S("↳ ", badgeSt.Bold(true)), S(badge, badgeSt), S(ansi.Truncate(first, avail, "…"), SSec)}
+		if suffix != "" {
+			row = append(row, S(suffix, SFaint))
+		}
+		rows = append(rows, row)
 	}
 	for _, p := range a.conv.sending {
 		first, _, _ := strings.Cut(strings.TrimSpace(p.Text), "\n")

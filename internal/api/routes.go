@@ -96,6 +96,20 @@ func (c *Client) SendMessage(ctx context.Context, sessionID, requestID, text str
 	return &out, err
 }
 
+// CancelledPendingMessage is returned when a queued/steering prompt is removed
+// from the session inbox before the agent claims it.
+type CancelledPendingMessage struct {
+	Status    string `json:"status"`
+	RequestID string `json:"request_id"`
+	Text      string `json:"text"`
+}
+
+func (c *Client) CancelPendingMessage(ctx context.Context, sessionID, requestID string) (*CancelledPendingMessage, error) {
+	var out CancelledPendingMessage
+	err := c.Do(ctx, http.MethodDelete, "/sessions/"+escape(sessionID)+"/messages/"+escape(requestID), nil, &out)
+	return &out, err
+}
+
 func (c *Client) Cancel(ctx context.Context, sessionID string) error {
 	return c.Do(ctx, http.MethodPost, "/sessions/"+escape(sessionID)+"/cancel", map[string]any{}, nil)
 }

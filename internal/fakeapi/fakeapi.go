@@ -674,6 +674,24 @@ func (f *API) serve(w http.ResponseWriter, r *http.Request) {
 				out = append(out, wire.SessionGitRepository{GitSourceResourceID: "src_1", Host: "github.com", CanonicalPath: name})
 			}
 			reply(200, map[string]any{"repositories": out})
+		case parts[2] == "messages" && len(parts) == 4 && r.Method == http.MethodDelete:
+			reqID := parts[3]
+			var removed *api.PendingMessage
+			for i, pm := range fs.Pending {
+				if pm.RequestID == reqID {
+					c := pm
+					removed = &c
+					fs.Pending = append(fs.Pending[:i], fs.Pending[i+1:]...)
+					break
+				}
+			}
+			if removed == nil {
+				reply(404, map[string]any{"error": map[string]string{"code": "not_found", "message": "pending message not found"}})
+				return
+			}
+			fs.S.PendingTurn = len(fs.Pending) > 0
+			fs.S.UpdatedAt = time.Now()
+			reply(200, api.CancelledPendingMessage{Status: "cancelled", RequestID: removed.RequestID, Text: removed.Text})
 		case parts[2] == "messages":
 			msg := api.PendingMessage{RequestID: fmt.Sprint(body["request_id"]), Text: fmt.Sprint(body["text"]), Kind: "inbox", CreatedAt: time.Now()}
 			ids, _ := body["media_ids"].([]any)

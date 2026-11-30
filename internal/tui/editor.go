@@ -135,6 +135,32 @@ func (e *Editor) Insert(s string) {
 func (e *Editor) Value() string { return string(e.Text) }
 func (e *Editor) Reset()        { e.Text, e.Pos = nil, 0 }
 
+// Set replaces the editor's entire text and places the cursor at the end.
+func (e *Editor) Set(s string) {
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\r", "\n")
+	e.Text = []rune(s)
+	e.Pos = len(e.Text)
+}
+
+// AtFirstRow reports whether the cursor sits on the top visual row for width.
+func (e *Editor) AtFirstRow(width int) bool {
+	if len(e.Text) == 0 {
+		return true
+	}
+	_, cur := e.rows(width)
+	return cur == 0
+}
+
+// AtLastRow reports whether the cursor sits on the bottom visual row for width.
+func (e *Editor) AtLastRow(width int) bool {
+	if len(e.Text) == 0 {
+		return true
+	}
+	rows, cur := e.rows(width)
+	return cur >= len(rows)-1
+}
+
 // cellWidth is how many cells a rune of the field takes; a tab shows as two.
 func cellWidth(r rune) int {
 	if r == '\t' {

@@ -71,6 +71,7 @@ type app struct {
 	usageDays           int
 	usageTab            int
 	wsFiles             map[string][]string
+	wsFetchedDirs       map[string]map[string]bool
 	online              bool
 	status              statusTracker
 
@@ -89,12 +90,15 @@ type app struct {
 	cancelRequestedOn    string
 
 	// Composer & overlays.
-	comp       Editor
-	attach     []attachment
-	drafts     map[string]sessionDraft
-	compSel    int
-	ov         overlay
-	transcript *transcriptPager
+	comp        Editor
+	attach      []attachment
+	drafts      map[string]sessionDraft
+	sentHistory map[string][]string
+	histIdx     int
+	histDraft   string
+	compSel     int
+	ov          overlay
+	transcript  *transcriptPager
 
 	toast    string
 	toastBad bool
@@ -137,8 +141,11 @@ func newApp(client *api.Client, opts Options) *app {
 		envs:                map[string]*wire.EnvironmentView{},
 		envLoading:          map[string]bool{},
 		wsFiles:             map[string][]string{},
+		wsFetchedDirs:       map[string]map[string]bool{},
 		committed:           map[string]bool{},
 		drafts:              map[string]sessionDraft{},
+		sentHistory:         map[string][]string{},
+		histIdx:             -1,
 		usageDays:           30,
 	}
 	for sid, text := range a.prefs.Drafts {
@@ -288,6 +295,16 @@ type (
 	execDoneMsg struct {
 		kind string
 		err  error
+	}
+	editorDoneMsg struct {
+		path string
+		err  error
+	}
+	pendingCancelledMsg struct {
+		sessionID string
+		requestID string
+		text      string
+		err       error
 	}
 	shareMsg struct {
 		url string
@@ -593,8 +610,11 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		// Prefetch workspace root file list once when hydrated for `@` completion.
 		if a.conv.session.MachineStatus == wire.MachineStatusHydrated {
-			if _, ok := a.wsFiles[a.conv.id]; !ok {
-				a.wsFiles[a.conv.id] = []string{} // mark in-flight
+			if !a.wsFetchedDirs[a.conv.id]["."] {
+				if a.wsFetchedDirs[a.conv.id] == nil {
+					a.wsFetchedDirs[a.conv.id] = map[string]bool{}
+				}
+				a.wsFetchedDirs[a.conv.id]["."] = true
 				cmds = append(cmds, a.fetchFiles(a.conv.id, ".", false))
 			}
 		}
@@ -813,19 +833,21 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return a, nil
 		}
-		if msg.dir == "." {
-			var names []string
-			for _, e := range msg.entries {
-				n := e.Name
-				if e.Type == "directory" {
-					n += "/"
+		subdirs := a.mergeWorkspaceEntries(msg.sessionID, msg.dir, msg.entries)
+		var cmds []tea.Cmd
+		if msg.dir == "." && !msg.openOverlay && len(subdirs) > 0 {
+			for _, sd := range subdirs {
+				if !a.wsFetchedDirs[msg.sessionID][sd] {
+					a.wsFetchedDirs[msg.sessionID][sd] = true
+					cmds = append(cmds, a.fetchFiles(msg.sessionID, sd, false))
 				}
-				names = append(names, n)
 			}
-			a.wsFiles[msg.sessionID] = names
 		}
 		if msg.openOverlay {
 			a.ov = a.buildFilesOverlay(msg.sessionID, msg.dir, msg.entries)
+		}
+		if len(cmds) > 0 {
+			return a, tea.Batch(cmds...)
 		}
 		return a, nil
 
@@ -900,6 +922,13 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			cmds = append(cmds, a.syncConv(a.conv))
 		}
 		return a, tea.Batch(cmds...)
+
+	case editorDoneMsg:
+		a.applyEditorResult(msg)
+		return a, a.maybeFetchAtDir()
+
+	case pendingCancelledMsg:
+		return a, a.applyPendingCancelled(msg)
 
 	case shareMsg:
 		a.ov = nil
@@ -992,7 +1021,8 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 		a.comp.Insert(msg.Content)
-		return a, nil
+		a.resetHistory()
+		return a, a.maybeFetchAtDir()
 
 	case tea.KeyPressMsg:
 		a.status.ackUserInput()
@@ -1043,6 +1073,7 @@ func (a *app) handleKey(k tea.KeyPressMsg) tea.Cmd {
 		}
 		if a.comp.Value() != "" {
 			a.comp.Reset()
+			a.resetHistory()
 			a.flash("Cleared input", false)
 			return nil
 		}
@@ -1102,6 +1133,23 @@ func (a *app) handleKey(k tea.KeyPressMsg) tea.Cmd {
 	case "ctrl+t":
 		a.cycleWork()
 		return nil
+	case "ctrl+g":
+		return a.execExternalEditor()
+	case "alt+up":
+		if a.conv != nil && len(a.conv.pending) > 0 {
+			return a.popQueuedPrompt("")
+		}
+		return nil
+	case "up":
+		if a.historyPrev(max(12, a.w-2)) {
+			a.compSel = 0
+			return nil
+		}
+	case "down":
+		if a.historyNext(max(12, a.w-2)) {
+			a.compSel = 0
+			return nil
+		}
 	case "ctrl+v":
 		return func() tea.Msg {
 			data, err := clipboardImage()
@@ -1116,6 +1164,7 @@ func (a *app) handleKey(k tea.KeyPressMsg) tea.Cmd {
 		sends := (ks == "enter") != a.prefs.Newline
 		if !sends {
 			a.comp.Insert("\n")
+			a.resetHistory()
 			return nil
 		}
 		val := strings.TrimSpace(a.comp.Value())
@@ -1139,8 +1188,13 @@ func (a *app) handleKey(k tea.KeyPressMsg) tea.Cmd {
 		}
 		return nil
 	}
+	before := a.comp.Value()
 	a.comp.Key(k, max(12, a.w-2))
 	a.compSel = 0
+	if a.comp.Value() != before {
+		a.resetHistory()
+		return a.maybeFetchAtDir()
+	}
 	return nil
 }
 
@@ -1384,6 +1438,7 @@ func (a *app) saveCurrentDraft() {
 
 func (a *app) loadDraft(sid string) {
 	a.comp.Reset()
+	a.resetHistory()
 	a.attach = nil
 	a.compSel = 0
 	d, ok := a.drafts[sid]
@@ -1430,6 +1485,7 @@ func (a *app) attachSession(s wire.Session) tea.Cmd {
 	}
 	a.conv = newConversation(s)
 	a.loadDraft(s.SessionID)
+	a.resetHistory()
 	a.transcript = nil
 	a.clearingScrollback = true
 	a.pendingFlush = nil
@@ -1518,6 +1574,8 @@ func (a *app) sendMessage() tea.Cmd {
 	c.sending = append(c.sending, pending)
 	c.changed()
 	a.comp.Reset()
+	a.resetHistory()
+	a.recordSentPrompt(c.id, text)
 	a.attach = nil
 	a.compSel = 0
 	id := c.id

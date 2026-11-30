@@ -3,6 +3,7 @@ package tui
 import (
 	"encoding/json"
 	"errors"
+	"os"
 	"reflect"
 	"strings"
 	"testing"
@@ -1622,5 +1623,137 @@ func TestPickerOrderingStabilityAndSelectionAnchor(t *testing.T) {
 	if after[p.sel].SessionID != "ses_older" {
 		t.Fatalf("expected selection to remain anchored on ses_older after refresh, got %q (sel=%d, order=%v)",
 			after[p.sel].SessionID, p.sel, []string{after[0].SessionID, after[1].SessionID, after[2].SessionID, after[3].SessionID})
+	}
+}
+
+func TestComposerErgonomicsHistoryEditorDeepAtAndPopQueue(t *testing.T) {
+	a, fake := setupApp(t, Options{SessionQuery: "ses_checkout"})
+	if len(a.pendingFlush) > 0 {
+		_, _ = a.Update(flushPendingMsg{gen: a.flushGen})
+	}
+	now := time.Now()
+
+	// 1. Prompt history (Up/Down) recalls previous session prompts and restores unsent draft.
+	a.conv.applySync(&api.Sync{
+		Session: a.conv.session,
+		Items: []wire.TranscriptItem{
+			{Sequence: 950, TurnID: "t_h1", Kind: wire.ItemKindUser, Payload: json.RawMessage(`{"text":"first historical prompt"}`), CreatedAt: now},
+			{Sequence: 951, TurnID: "t_h2", Kind: wire.ItemKindUser, Payload: json.RawMessage(`{"text":"second historical prompt"}`), CreatedAt: now.Add(time.Second)},
+		},
+		TranscriptNextCursor: 951,
+	})
+	a.comp.Set("draft in progress")
+	// Up on single-line draft enters history at newest entry, saving draft.
+	_, _ = a.Update(tea.KeyPressMsg{Code: tea.KeyUp})
+	if a.comp.Value() != "second historical prompt" {
+		t.Fatalf("expected newest history entry, got %q", a.comp.Value())
+	}
+	_, _ = a.Update(tea.KeyPressMsg{Code: tea.KeyUp})
+	if a.comp.Value() != "first historical prompt" {
+		t.Fatalf("expected older history entry, got %q", a.comp.Value())
+	}
+	_, _ = a.Update(tea.KeyPressMsg{Code: tea.KeyDown})
+	if a.comp.Value() != "second historical prompt" {
+		t.Fatalf("expected step forward to second entry, got %q", a.comp.Value())
+	}
+	_, _ = a.Update(tea.KeyPressMsg{Code: tea.KeyDown})
+	if a.comp.Value() != "draft in progress" {
+		t.Fatalf("expected unsent draft restored when stepping past newest history, got %q", a.comp.Value())
+	}
+
+	// 2. External $EDITOR result loads edited text cleanly (trimming single trailing newline) and cleans up temp file.
+	tmpFile, err := os.CreateTemp(t.TempDir(), "prompt-*.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = tmpFile.WriteString("line one\nline two\n")
+	_ = tmpFile.Close()
+	_, _ = a.Update(editorDoneMsg{path: tmpFile.Name()})
+	if a.comp.Value() != "line one\nline two" {
+		t.Fatalf("expected edited prompt loaded without trailing newline, got %q", a.comp.Value())
+	}
+	if _, err := os.Stat(tmpFile.Name()); !os.IsNotExist(err) {
+		t.Fatalf("expected temp editor file to be removed, err=%v", err)
+	}
+
+	// 3. Deep @file completion: transcript-touched nested files + directory drilling without trailing space.
+	a.conv.applySync(&api.Sync{
+		Session: a.conv.session,
+		Items: []wire.TranscriptItem{
+			{Sequence: 952, TurnID: "t_h2", Kind: wire.ItemKindToolCall, ToolCallID: "tc_1", Payload: json.RawMessage(`{"kind":"edit","arguments":{"path":"/workspace/internal/tui/composer_ext.go"}}`), CreatedAt: now.Add(2 * time.Second)},
+		},
+		TranscriptNextCursor: 952,
+	})
+	// Root + subdir fs_list merge.
+	subdirs := a.mergeWorkspaceEntries(a.conv.id, ".", []wire.FileEntry{
+		{Name: "internal", Type: "directory"},
+		{Name: ".git", Type: "directory"},
+		{Name: "README.md", Type: "file"},
+	})
+	if len(subdirs) != 1 || subdirs[0] != "internal" {
+		t.Fatalf("expected non-ignored top-level subdir 'internal', got %v", subdirs)
+	}
+	_ = a.mergeWorkspaceEntries(a.conv.id, "internal", []wire.FileEntry{
+		{Name: "tui", Type: "directory"},
+	})
+	// Typing "@comp" matches nested transcript file internal/tui/composer_ext.go immediately.
+	a.comp.Set("check @comp")
+	matches := a.atMatches("comp")
+	if len(matches) == 0 || matches[0] != "internal/tui/composer_ext.go" {
+		t.Fatalf("expected nested transcript file match first, got %v", matches)
+	}
+	// Tab-completing a directory inserts "@internal/" with NO trailing space so drilling continues.
+	a.comp.Set("check @int")
+	comps := a.completions()
+	var dirComp *completionItem
+	for i := range comps {
+		if comps[i].label == "@internal/" {
+			dirComp = &comps[i]
+			break
+		}
+	}
+	if dirComp == nil {
+		t.Fatalf("expected @internal/ directory completion, got %+v", comps)
+	}
+	_ = dirComp.apply(a)
+	if a.comp.Value() != "check @internal/" {
+		t.Fatalf("expected directory completion without trailing space, got %q", a.comp.Value())
+	}
+
+	// 4. Queued prompt pop/cancel (Alt+Up / /pop) calls DELETE /sessions/{id}/messages/{req} and pulls text back to composer.
+	a.comp.Reset()
+	fake.Mu.Lock()
+	var fs *fakeapi.Session
+	for _, cand := range fake.List {
+		if cand.S.SessionID == a.conv.id {
+			fs = cand
+			break
+		}
+	}
+	fs.Pending = append(fs.Pending, api.PendingMessage{
+		RequestID: "req_pop_1",
+		Text:      "queued follow-up to revise",
+		Kind:      "inbox",
+		CreatedAt: now,
+	})
+	fs.S.PendingTurn = true
+	fake.Mu.Unlock()
+	a.conv.pending = []api.PendingMessage{{
+		RequestID: "req_pop_1",
+		Text:      "queued follow-up to revise",
+		Kind:      "inbox",
+		CreatedAt: now,
+	}}
+	popCmd := a.handleKey(tea.KeyPressMsg{Code: tea.KeyUp, Mod: tea.ModAlt})
+	if popCmd == nil {
+		t.Fatal("expected Alt+Up with pending message to return cancel command")
+	}
+	msg := popCmd()
+	_, _ = a.Update(msg)
+	if a.comp.Value() != "queued follow-up to revise" {
+		t.Fatalf("expected popped queued prompt loaded into composer, got %q", a.comp.Value())
+	}
+	if len(a.conv.pending) != 0 {
+		t.Fatalf("expected pending queue cleared after pop, got %+v", a.conv.pending)
 	}
 }
