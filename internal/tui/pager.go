@@ -55,12 +55,12 @@ func (p *transcriptPager) lines(a *app, w int) []string {
 		out = append(out, Line{S("  ↑ Earlier history available — press PgUp or o to load", SFaint)}.Paint(nil, 0), "")
 	}
 
-	exs := a.conv.exchanges()
-	for i, ex := range exs {
+	blks := a.conv.blocks()
+	for i, b := range blks {
 		if i > 0 {
 			out = append(out, "")
 		}
-		out = append(out, renderExchange(a.conv, ex, w, a.prefs.Work, a.frame, a.now, a.cancelRequestedOn)...)
+		out = append(out, renderExchange(a.conv, b.ex, w, a.prefs.Work, a.frame, a.now, a.cancelRequestedOn)...)
 	}
 	if len(out) == 0 {
 		out = []string{Line{S("  (no messages yet)", SFaint)}.Paint(nil, 0)}
@@ -158,10 +158,11 @@ func (p *transcriptPager) Key(a *app, k tea.KeyPressMsg) tea.Cmd {
 	case "ctrl+t":
 		oldTotal := max(1, len(lines))
 		ratio := float64(p.scroll) / float64(oldTotal)
-		a.cycleWork()
+		cmd := a.cycleWork()
 		newLines := p.lines(a, w)
 		newMax := max(0, len(newLines)-bodyH)
 		p.scroll = min(newMax, max(0, int(ratio*float64(len(newLines)))))
+		return cmd
 	}
 	return nil
 }

@@ -1036,20 +1036,20 @@ func (a *app) buildAccountOverlay() *listOverlay {
 			{label: "Theme", value: a.prefs.Theme + " (" + activeTheme + ")", run: func(a *app) tea.Cmd {
 				i := slices.Index(Themes, a.prefs.Theme)
 				next := Themes[(i+1)%len(Themes)]
-				a.prefs, _ = prefs.Update(func(p *prefs.Prefs) { p.Theme = next })
+				a.updatePrefs(func(p *prefs.Prefs) { p.Theme = next })
 				applyTheme(resolveTheme(a.prefs.Theme, a.terminalLight))
 				a.ov = a.buildAccountOverlay()
 				return nil
 			}},
 			{label: "Composer Enter key", value: enterMode, run: func(a *app) tea.Cmd {
-				a.prefs, _ = prefs.Update(func(p *prefs.Prefs) { p.Newline = !p.Newline })
+				a.updatePrefs(func(p *prefs.Prefs) { p.Newline = !p.Newline })
 				a.ov = a.buildAccountOverlay()
 				return nil
 			}},
 			{label: "Tool output verbosity (Ctrl+T)", value: a.prefs.Work.String(), run: func(a *app) tea.Cmd {
-				a.cycleWork()
+				cmd := a.cycleWork()
 				a.ov = a.buildAccountOverlay()
-				return nil
+				return cmd
 			}},
 			{label: "GitHub", valueFn: func(a *app) string {
 				if a.github == nil {

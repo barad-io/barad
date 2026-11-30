@@ -30,8 +30,8 @@ func setupApp(t *testing.T, opts Options) (*app, *fakeapi.API) {
 	a.w, a.h = 100, 32
 	// Drive initial commands synchronously.
 	runCmd(a, a.list())
-	if a.conv != nil && a.clearingScrollback {
-		_, next := a.Update(scrollbackClearedMsg{id: a.conv.id})
+	if a.conv != nil && a.sb.isClearing() {
+		_, next := a.Update(scrollbackClearedMsg{id: a.conv.id, gen: a.sb.gen})
 		runCmd(a, next)
 	}
 	runCmd(a, a.loadAgents())
@@ -137,7 +137,7 @@ func TestPrimaryBufferInlineAndNoMouseCapture(t *testing.T) {
 		t.Fatalf("footer missing expected metadata:\n%s", plain)
 	}
 	// Settled blocks should have been committed cleanly to primary scrollback.
-	if len(a.committed) == 0 {
+	if len(a.sb.committed) == 0 {
 		t.Fatal("expected settled blocks to be committed via tea.Println")
 	}
 }
@@ -157,9 +157,9 @@ func TestV2InPlaceStreamingMergeAndFileChange(t *testing.T) {
 		},
 		TranscriptNextCursor: 1,
 	})
-	exs := c.exchanges()
-	if len(exs) != 1 || !exs[0].moving {
-		t.Fatalf("expected 1 live moving exchange, got %+v", exs)
+	blks := c.blocks()
+	if len(blks) != 2 || blks[0].moving || !blks[1].moving {
+		t.Fatalf("expected 1 settled user block + 1 live moving turn block, got %+v", blks)
 	}
 	// Second sync: SAME sequence 2 updated in place with more streamed text, then settled.
 	c.session.CurrentTurnID = ""
@@ -171,11 +171,11 @@ func TestV2InPlaceStreamingMergeAndFileChange(t *testing.T) {
 		},
 		TranscriptNextCursor: 4,
 	})
-	exs = c.exchanges()
-	if exs[0].moving {
-		t.Fatal("expected settled exchange to stop moving")
+	blks = c.blocks()
+	if blks[1].moving {
+		t.Fatal("expected settled turn block to stop moving")
 	}
-	rendered := ansi.Strip(strings.Join(renderExchange(c, exs[0], 90, prefs.WorkFull, 0, time.Now(), ""), "\n"))
+	rendered := ansi.Strip(strings.Join(renderExchange(c, blks[1].ex, 90, prefs.WorkFull, 0, time.Now(), ""), "\n"))
 	if !strings.Contains(rendered, "Hello world, all fixed!") {
 		t.Fatalf("in-place streaming update at seq 2 was dropped:\n%s", rendered)
 	}
@@ -540,7 +540,7 @@ func TestSessionSwitchClearsScrollback(t *testing.T) {
 	if a.conv == nil || a.conv.id != "ses_checkout" {
 		t.Fatalf("expected initial attach to ses_checkout, got %+v", a.conv)
 	}
-	if a.clearingScrollback {
+	if a.sb.isClearing() {
 		t.Fatal("expected initial scrollback clear to have finished in setupApp")
 	}
 	// Switching to a different session must gate flushCommitted until ClearScreen
@@ -556,37 +556,37 @@ func TestSessionSwitchClearsScrollback(t *testing.T) {
 		t.Fatal("expected a second session in fakeapi")
 	}
 	cmd := a.attachSession(other)
-	if !a.clearingScrollback {
-		t.Fatal("expected clearingScrollback=true while switching sessions")
+	if !a.sb.isClearing() {
+		t.Fatal("expected scrollback phase to be clearing while switching sessions")
 	}
-	// Drive sync while clearingScrollback is still true -> header must wait.
+	// Drive sync while clearing is still active -> header must wait.
 	runCmd(a, cmd)
-	if a.headerPrinted {
+	if a.sb.headerPrinted {
 		t.Fatal("flushCommitted must wait until scrollbackClearedMsg arrives")
 	}
-	// Once scrollbackClearedMsg arrives, clearingScrollback clears and header prints.
-	_, next := a.Update(scrollbackClearedMsg{id: other.SessionID})
-	if a.clearingScrollback {
-		t.Fatal("expected scrollbackClearedMsg to clear clearingScrollback")
+	// Once scrollbackClearedMsg arrives, clearing finishes and header prints.
+	_, next := a.Update(scrollbackClearedMsg{id: other.SessionID, gen: a.sb.gen})
+	if a.sb.isClearing() {
+		t.Fatal("expected scrollbackClearedMsg to finish clearing")
 	}
-	if !a.headerPrinted || next == nil {
-		t.Fatalf("expected flushCommitted to print new session header after clear (headerPrinted=%v, next=%v)", a.headerPrinted, next != nil)
+	if !a.sb.headerPrinted || next == nil {
+		t.Fatalf("expected flushCommitted to print new session header after clear (headerPrinted=%v, next=%v)", a.sb.headerPrinted, next != nil)
 	}
 
 	// Re-selecting the ALREADY-attached session in the picker must NOT reset
 	// headerPrinted/committed or duplicate scrollback.
-	if len(a.pendingFlush) > 0 {
-		_, _ = a.Update(flushPendingMsg{gen: a.flushGen})
+	if len(a.sb.pending) > 0 {
+		_, _ = a.Update(flushPendingMsg{gen: a.sb.gen})
 	}
-	prevCommitted := len(a.committed)
+	prevCommitted := len(a.sb.committed)
 	a.comp.Insert("keep my draft")
 	sameCmd := a.attachSession(other)
 	runCmd(a, sameCmd)
-	if !a.headerPrinted {
+	if !a.sb.headerPrinted {
 		t.Fatal("re-selecting the same session must not reset headerPrinted")
 	}
-	if len(a.committed) != prevCommitted {
-		t.Fatalf("re-selecting the same session must preserve committed count %d, got %d", prevCommitted, len(a.committed))
+	if len(a.sb.committed) != prevCommitted {
+		t.Fatalf("re-selecting the same session must preserve committed count %d, got %d", prevCommitted, len(a.sb.committed))
 	}
 	if a.comp.Value() != "keep my draft" {
 		t.Fatalf("re-selecting the same session must preserve composer text, got %q", a.comp.Value())
@@ -735,14 +735,14 @@ func TestToolSummariesAndLiveTurnProgress(t *testing.T) {
 		TranscriptNextCursor: 6,
 	})
 
-	exs := c.exchanges()
-	if len(exs) != 1 || !exs[0].moving {
-		t.Fatalf("expected 1 moving exchange, got %+v", exs)
+	blks := c.blocks()
+	if len(blks) != 2 || blks[0].moving || !blks[1].moving {
+		t.Fatalf("expected 1 settled user block + 1 moving turn block, got %+v", blks)
 	}
 
 	// 1. Live compact view collapses completed steps into an informative summary,
 	// shows the active tool with its summary, and shows "Running bash" in working line.
-	liveCompact := ansi.Strip(strings.Join(renderExchange(c, exs[0], 100, prefs.WorkFolded, 0, now, ""), "\n"))
+	liveCompact := ansi.Strip(strings.Join(renderExchange(c, blks[1].ex, 100, prefs.WorkFolded, 0, now, ""), "\n"))
 	if !strings.Contains(liveCompact, "2 steps: read app.go, edited app.go") {
 		t.Fatalf("expected informative completed-step summary during active turn:\n%s", liveCompact)
 	}
@@ -754,7 +754,7 @@ func TestToolSummariesAndLiveTurnProgress(t *testing.T) {
 	}
 
 	// 2. Expanded view renders agy PascalCase read range, edit +2/-1 diff, and bash summary.
-	liveFull := ansi.Strip(strings.Join(renderExchange(c, exs[0], 100, prefs.WorkFull, 0, now, ""), "\n"))
+	liveFull := ansi.Strip(strings.Join(renderExchange(c, blks[1].ex, 100, prefs.WorkFull, 0, now, ""), "\n"))
 	if !strings.Contains(liveFull, "barad-cli/internal/tui/app.go:10–50") {
 		t.Fatalf("expected agy read Path + line range in expanded view:\n%s", liveFull)
 	}
@@ -773,7 +773,7 @@ func TestToolSummariesAndLiveTurnProgress(t *testing.T) {
 		},
 		TranscriptNextCursor: 8,
 	})
-	doneCompact := ansi.Strip(strings.Join(renderExchange(c, c.exchanges()[0], 100, prefs.WorkFolded, 0, now, ""), "\n"))
+	doneCompact := ansi.Strip(strings.Join(renderExchange(c, c.blocks()[1].ex, 100, prefs.WorkFolded, 0, now, ""), "\n"))
 	if !strings.Contains(doneCompact, "▸ 3 steps: read app.go, edited app.go, ran 1 command") {
 		t.Fatalf("expected finished 3-step turn to collapse cleanly into informative summary:\n%s", doneCompact)
 	}
@@ -845,12 +845,12 @@ func TestDeferredFlushAfterTallLiveView(t *testing.T) {
 		TranscriptNextCursor: 91,
 	})
 	_ = a.View()
-	if a.lastViewLines <= 5 {
-		t.Fatalf("expected tall live view (>5 lines), got %d", a.lastViewLines)
+	if a.sb.lastViewLines <= a.sb.lastChromeLines {
+		t.Fatalf("expected tall live view (>chrome %d lines), got %d", a.sb.lastChromeLines, a.sb.lastViewLines)
 	}
 
-	// Turn finishes: flushCommitted must defer Println into pendingFlush so
-	// View() shrinks to 5 lines before insertAbove runs (preventing blank rows below status bar).
+	// Turn finishes: flushCommitted must defer Println into sb.pending so
+	// View() shrinks to idle chrome before insertAbove runs (preventing blank rows below status bar).
 	a.conv.session.CurrentTurnID = ""
 	a.conv.applySync(&api.Sync{
 		Session: a.conv.session,
@@ -861,18 +861,18 @@ func TestDeferredFlushAfterTallLiveView(t *testing.T) {
 		TranscriptNextCursor: 91,
 	})
 	_ = a.flushCommitted()
-	if len(a.pendingFlush) == 0 {
-		t.Fatal("expected settled turn after tall live View() to stage lines in pendingFlush")
+	if len(a.sb.pending) == 0 {
+		t.Fatal("expected settled turn after tall live View() to stage lines in sb.pending")
 	}
-	// Next View() has already shrunk back to idle 5 lines.
+	// Next View() has already shrunk back to idle chrome.
 	_ = a.View()
-	if a.lastViewLines != 5 {
-		t.Fatalf("expected shrunk idle View() of 5 lines before Println, got %d", a.lastViewLines)
+	if a.sb.lastViewLines != a.sb.lastChromeLines {
+		t.Fatalf("expected shrunk idle View() == chrome (%d lines) before Println, got %d", a.sb.lastChromeLines, a.sb.lastViewLines)
 	}
-	// flushPendingMsg drains pendingFlush cleanly.
-	_, drainCmd := a.Update(flushPendingMsg{gen: a.flushGen})
-	if len(a.pendingFlush) != 0 || drainCmd == nil {
-		t.Fatalf("expected flushPendingMsg to drain pendingFlush (rem=%d, cmd=%v)", len(a.pendingFlush), drainCmd != nil)
+	// flushPendingMsg drains sb.pending cleanly.
+	_, drainCmd := a.Update(flushPendingMsg{gen: a.sb.gen})
+	if len(a.sb.pending) != 0 || drainCmd == nil {
+		t.Fatalf("expected flushPendingMsg to drain sb.pending (rem=%d, cmd=%v)", len(a.sb.pending), drainCmd != nil)
 	}
 }
 
@@ -900,8 +900,8 @@ func TestActiveTurnCollapsesParallelToolsAndCommitsOnce(t *testing.T) {
 	}
 	// While turn is active, flushCommitted commits user:100 but keeps turn:t_burst live.
 	_ = a.flushCommitted()
-	if !a.committed["user:100"] || a.committed["turn:t_burst"] {
-		t.Fatalf("expected user:100 committed and turn:t_burst live, got committed=%v", a.committed)
+	if !a.sb.committed["user:100"] || a.sb.committed["turn:t_burst"] {
+		t.Fatalf("expected user:100 committed and turn:t_burst live, got committed=%v", a.sb.committed)
 	}
 
 	// 2. Turn finishes -> flushCommitted commits turn:t_burst cleanly once.
@@ -919,8 +919,8 @@ func TestActiveTurnCollapsesParallelToolsAndCommitsOnce(t *testing.T) {
 		TranscriptNextCursor: 109,
 	})
 	_ = a.flushCommitted()
-	if !a.committed["turn:t_burst"] {
-		t.Fatalf("expected turn:t_burst committed after completion, got %v", a.committed)
+	if !a.sb.committed["turn:t_burst"] {
+		t.Fatalf("expected turn:t_burst committed after completion, got %v", a.sb.committed)
 	}
 }
 
@@ -1158,8 +1158,8 @@ func TestComposerDraftsAreSessionSpecificAndPersist(t *testing.T) {
 
 func TestUserPromptBeforeTurnStartsNeverSwallowsActiveTurn(t *testing.T) {
 	a, _ := setupApp(t, Options{SessionQuery: "ses_checkout"})
-	if len(a.pendingFlush) > 0 {
-		_, _ = a.Update(flushPendingMsg{gen: a.flushGen})
+	if len(a.sb.pending) > 0 {
+		_, _ = a.Update(flushPendingMsg{gen: a.sb.gen})
 	}
 	now := time.Now()
 
@@ -1175,8 +1175,8 @@ func TestUserPromptBeforeTurnStartsNeverSwallowsActiveTurn(t *testing.T) {
 		TranscriptNextCursor: 500,
 	})
 	_ = a.flushCommitted()
-	if !a.committed["user:500"] {
-		t.Fatalf("expected immutable user prompt user:500 to commit cleanly, got %v", a.committed)
+	if !a.sb.committed["user:500"] {
+		t.Fatalf("expected immutable user prompt user:500 to commit cleanly, got %v", a.sb.committed)
 	}
 
 	// 2. Turn starts and streams reasoning + tool calls: because turns have their
@@ -1192,7 +1192,7 @@ func TestUserPromptBeforeTurnStartsNeverSwallowsActiveTurn(t *testing.T) {
 		TranscriptNextCursor: 502,
 	})
 	_ = a.flushCommitted()
-	if a.committed["turn:turn_web_links"] {
+	if a.sb.committed["turn:turn_web_links"] {
 		t.Fatal("active turn must not commit while still running")
 	}
 	view := ansi.Strip(a.View().Content)
@@ -1212,7 +1212,7 @@ func TestUserPromptBeforeTurnStartsNeverSwallowsActiveTurn(t *testing.T) {
 		TranscriptNextCursor: 503,
 	})
 	_ = a.flushCommitted()
-	if a.committed["user:503"] {
+	if a.sb.committed["user:503"] {
 		t.Fatal("subsequent user item must wait in View() until prior moving turn commits so order stays chronological")
 	}
 
@@ -1228,15 +1228,15 @@ func TestUserPromptBeforeTurnStartsNeverSwallowsActiveTurn(t *testing.T) {
 		TranscriptNextCursor: 505,
 	})
 	_ = a.flushCommitted()
-	if !a.committed["turn:turn_web_links"] || !a.committed["user:503"] {
-		t.Fatalf("expected turn:turn_web_links and user:503 committed in order, got %v", a.committed)
+	if !a.sb.committed["turn:turn_web_links"] || !a.sb.committed["user:503"] {
+		t.Fatalf("expected turn:turn_web_links and user:503 committed in order, got %v", a.sb.committed)
 	}
 }
 
 func TestAutonomousTurnRendersLiveAfterCompletedExchange(t *testing.T) {
 	a, _ := setupApp(t, Options{SessionQuery: "ses_checkout"})
-	if len(a.pendingFlush) > 0 {
-		_, _ = a.Update(flushPendingMsg{gen: a.flushGen})
+	if len(a.sb.pending) > 0 {
+		_, _ = a.Update(flushPendingMsg{gen: a.sb.gen})
 	}
 	now := time.Now()
 
@@ -1251,7 +1251,7 @@ func TestAutonomousTurnRendersLiveAfterCompletedExchange(t *testing.T) {
 		TranscriptNextCursor: 600,
 	})
 	_ = a.flushCommitted()
-	if a.committed["turn:turn_auto"] {
+	if a.sb.committed["turn:turn_auto"] {
 		t.Fatal("active autonomous turn must remain live in View()")
 	}
 	view := ansi.Strip(a.View().Content)
@@ -1262,8 +1262,8 @@ func TestAutonomousTurnRendersLiveAfterCompletedExchange(t *testing.T) {
 
 func TestDuplexBackgroundTasksSteeringAutonomousAndRegate(t *testing.T) {
 	a, _ := setupApp(t, Options{SessionQuery: "ses_checkout"})
-	if len(a.pendingFlush) > 0 {
-		_, _ = a.Update(flushPendingMsg{gen: a.flushGen})
+	if len(a.sb.pending) > 0 {
+		_, _ = a.Update(flushPendingMsg{gen: a.sb.gen})
 	}
 	now := time.Now()
 
@@ -1404,8 +1404,8 @@ func TestDuplexBackgroundTasksSteeringAutonomousAndRegate(t *testing.T) {
 
 func TestSteeredTurnPreservesChronologicalUserAndAssistantOrder(t *testing.T) {
 	a, _ := setupApp(t, Options{SessionQuery: "ses_checkout"})
-	if len(a.pendingFlush) > 0 {
-		_, _ = a.Update(flushPendingMsg{gen: a.flushGen})
+	if len(a.sb.pending) > 0 {
+		_, _ = a.Update(flushPendingMsg{gen: a.sb.gen})
 	}
 	now := time.Now()
 	sess := a.conv.session
@@ -1428,11 +1428,11 @@ func TestSteeredTurnPreservesChronologicalUserAndAssistantOrder(t *testing.T) {
 	})
 	_ = a.flushCommitted()
 	// Initial prompt commits immediately, while pre-steer segment, steers, and post-steer segment stay live in order.
-	if !a.committed["user:900"] {
+	if !a.sb.committed["user:900"] {
 		t.Fatal("expected initial user prompt user:900 to commit")
 	}
-	if a.committed["turn:t_steer"] || a.committed["user:902"] || a.committed["user:903"] || a.committed["turn:t_steer:904"] {
-		t.Fatalf("expected active steered turn segments to wait until settled, committed=%v", a.committed)
+	if a.sb.committed["turn:t_steer"] || a.sb.committed["user:902"] || a.sb.committed["user:903"] || a.sb.committed["turn:t_steer:904"] {
+		t.Fatalf("expected active steered turn segments to wait until settled, committed=%v", a.sb.committed)
 	}
 	liveView := ansi.Strip(a.View().Content)
 	iPre := strings.Index(liveView, "pre-steer investigation")
@@ -1628,8 +1628,8 @@ func TestPickerOrderingStabilityAndSelectionAnchor(t *testing.T) {
 
 func TestComposerErgonomicsHistoryEditorDeepAtAndPopQueue(t *testing.T) {
 	a, fake := setupApp(t, Options{SessionQuery: "ses_checkout"})
-	if len(a.pendingFlush) > 0 {
-		_, _ = a.Update(flushPendingMsg{gen: a.flushGen})
+	if len(a.sb.pending) > 0 {
+		_, _ = a.Update(flushPendingMsg{gen: a.sb.gen})
 	}
 	now := time.Now()
 
@@ -1755,5 +1755,113 @@ func TestComposerErgonomicsHistoryEditorDeepAtAndPopQueue(t *testing.T) {
 	}
 	if len(a.conv.pending) != 0 {
 		t.Fatalf("expected pending queue cleared after pop, got %+v", a.conv.pending)
+	}
+}
+
+func TestCycleWorkRedrawsAlreadyCommittedSession(t *testing.T) {
+	a, _ := setupApp(t, Options{SessionQuery: "ses_checkout"})
+	if len(a.sb.pending) > 0 {
+		_, _ = a.Update(flushPendingMsg{gen: a.sb.gen})
+	}
+	if !a.sb.headerPrinted || len(a.sb.committed) == 0 {
+		t.Fatalf("expected session already drawn before Ctrl+T (header=%v, committed=%d)", a.sb.headerPrinted, len(a.sb.committed))
+	}
+	prevWork := a.prefs.Work
+
+	// 1. Ctrl+T on primary buffer clears committed state and schedules immediate redraw.
+	_, cmd := a.Update(press("ctrl+t"))
+	if a.prefs.Work == prevWork {
+		t.Fatal("expected Ctrl+T to advance tool output verbosity")
+	}
+	if cmd == nil || !a.sb.isClearing() {
+		t.Fatalf("expected Ctrl+T to schedule scrollback redraw (cmd=%v, phase=%v)", cmd != nil, a.sb.phase)
+	}
+	if a.sb.headerPrinted || len(a.sb.committed) != 0 {
+		t.Fatalf("expected Ctrl+T to reset committed state before redraw (header=%v, committed=%d)", a.sb.headerPrinted, len(a.sb.committed))
+	}
+	// Once scrollbackClearedMsg lands, flushCommitted re-draws all settled blocks immediately.
+	_, flushCmd := a.Update(scrollbackClearedMsg{id: a.conv.id, gen: a.sb.gen})
+	if !a.sb.headerPrinted || len(a.sb.committed) == 0 || flushCmd == nil {
+		t.Fatalf("expected session to re-draw after scrollbackClearedMsg (header=%v, committed=%d, cmd=%v)", a.sb.headerPrinted, len(a.sb.committed), flushCmd != nil)
+	}
+
+	// 2. Toggling tool verbosity inside /account (alt screen) defers redraw until exiting alt screen.
+	a.ov = a.buildAccountOverlay()
+	_ = a.cycleWork()
+	if !a.sb.clearAfterAlt {
+		t.Fatal("expected cycleWork inside alt-screen overlay to set clearAfterAlt=true")
+	}
+	// Closing overlay exits alt screen -> altExitedMsg triggers clear -> scrollbackClearedMsg re-draws.
+	_, exitCmd := a.Update(press("esc"))
+	if exitCmd == nil || a.sb.phase != sbExitingAlt {
+		t.Fatalf("expected closing overlay to enter sbExitingAlt (phase=%v, cmd=%v)", a.sb.phase, exitCmd != nil)
+	}
+	_, clearCmd := a.Update(altExitedMsg{gen: a.sb.gen, sessionID: a.conv.id, clearScrollback: true})
+	if clearCmd == nil || !a.sb.isClearing() {
+		t.Fatalf("expected altExitedMsg to trigger scrollback clear (phase=%v, cmd=%v)", a.sb.phase, clearCmd != nil)
+	}
+	_, redrawCmd := a.Update(scrollbackClearedMsg{id: a.conv.id, gen: a.sb.gen})
+	if !a.sb.headerPrinted || len(a.sb.committed) == 0 || redrawCmd == nil {
+		t.Fatalf("expected primary scrollback redraw after closing /account (header=%v, committed=%d, cmd=%v)", a.sb.headerPrinted, len(a.sb.committed), redrawCmd != nil)
+	}
+}
+
+func TestAdaptiveTickZeroStaleContent(t *testing.T) {
+	a, _ := setupApp(t, Options{SessionQuery: "ses_checkout"})
+	a.online = true
+	a.toast = ""
+	for i := range a.sessions {
+		a.sessions[i].CurrentTurnID = ""
+		a.sessions[i].ActiveBackgroundTasks = 0
+		a.sessions[i].MachineStatus = wire.MachineStatusDehydrated
+	}
+	a.conv.session.CurrentTurnID = ""
+	a.conv.session.ActiveBackgroundTasks = 0
+	a.conv.session.MachineStatus = wire.MachineStatusHydrated
+	a.conv.session.PendingTurn = false
+	a.conv.pending = nil
+	a.conv.sending = nil
+
+	// 1. Completely idle online session drops to 60s idle heartbeat (zero idle CPU churn).
+	if got := a.desiredTickInterval(); got != idleTickEvery {
+		t.Fatalf("expected idleTickEvery (%v) when completely idle, got %v", idleTickEvery, got)
+	}
+	a.tickInterval = idleTickEvery
+
+	// 2. Open picker -> slow 5s tick so relative ago() timestamps stay fresh.
+	a.ov = &pickerOverlay{}
+	if got := a.desiredTickInterval(); got != slowTickEvery {
+		t.Fatalf("expected slowTickEvery (%v) with open picker, got %v", slowTickEvery, got)
+	}
+	a.ov = nil
+
+	// 3. Another active session -> slow 5s tick for fallback list refresh.
+	a.sessions = append(a.sessions, wire.Session{SessionID: "ses_other", CurrentTurnID: "turn_other", MachineStatus: wire.MachineStatusHydrated})
+	if got := a.desiredTickInterval(); got != slowTickEvery {
+		t.Fatalf("expected slowTickEvery (%v) when another session is running, got %v", slowTickEvery, got)
+	}
+	a.sessions = a.sessions[:len(a.sessions)-1]
+
+	// 4. Starting a turn immediately upgrades tickInterval from 60s -> 100ms via ensureTick().
+	a.conv.session.CurrentTurnID = "turn_active"
+	if got := a.desiredTickInterval(); got != fastTickEvery {
+		t.Fatalf("expected fastTickEvery (%v) during active turn, got %v", fastTickEvery, got)
+	}
+	if cmd := a.ensureTick(); cmd == nil || a.tickInterval != fastTickEvery {
+		t.Fatalf("expected ensureTick to immediately upgrade to fastTickEvery, got interval=%v cmd=%v", a.tickInterval, cmd != nil)
+	}
+	a.conv.session.CurrentTurnID = ""
+
+	// 5. Toast keeps fast tick alive until 5s expiry, then auto-clears and drops to idle.
+	a.flash("Saved", false)
+	if got := a.desiredTickInterval(); got != fastTickEvery {
+		t.Fatalf("expected fastTickEvery while toast active, got %v", got)
+	}
+	_, _ = a.Update(tickMsg{at: a.toastAt.Add(6 * time.Second), gen: a.tickGen})
+	if a.toast != "" {
+		t.Fatalf("expected expired toast to auto-clear, got %q", a.toast)
+	}
+	if got := a.desiredTickInterval(); got != idleTickEvery {
+		t.Fatalf("expected idleTickEvery after toast auto-clears, got %v", got)
 	}
 }

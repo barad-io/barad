@@ -76,18 +76,16 @@ type app struct {
 	status              statusTracker
 
 	// Active session + primary-buffer scrollback state.
-	conv                 *conversation
-	wasAltScreen         bool            // AltScreen state at the start of the current Update call
-	awaitingAltExit      bool            // wait for AltScreen exit before primary tea.Println
-	pendingClearAfterAlt bool            // defer clearTerminalScrollback until back on primary screen
-	clearingScrollback   bool            // wait for ClearScreen's FPS flush before next tea.Println
-	lastViewLines        int             // line count of the last rendered primary-buffer View()
-	pendingFlush         []string        // settled scrollback lines waiting 1 FPS frame for View() to shrink
-	flushGen             uint64          // invalidates stale flushPendingMsg across session switches
-	committed            map[string]bool // immutable scrollBlock keys already printed to primary scrollback
-	headerPrinted        bool            // whether the attached session header divider was printed
-	lastActiveTurnID     string
-	cancelRequestedOn    string
+	conv              *conversation
+	sb                scrollbackState
+	lastActiveTurnID  string
+	cancelRequestedOn string
+
+	// Adaptive tick & fallback poll tracking (zero idle churn, zero stale UI).
+	tickGen      uint64
+	tickInterval time.Duration
+	lastSyncPoll time.Time
+	lastListPoll time.Time
 
 	// Composer & overlays.
 	comp        Editor
@@ -142,7 +140,7 @@ func newApp(client *api.Client, opts Options) *app {
 		envLoading:          map[string]bool{},
 		wsFiles:             map[string][]string{},
 		wsFetchedDirs:       map[string]map[string]bool{},
-		committed:           map[string]bool{},
+		sb:                  newScrollbackState(),
 		drafts:              map[string]sessionDraft{},
 		sentHistory:         map[string][]string{},
 		histIdx:             -1,
@@ -198,10 +196,17 @@ func (a *app) follow(ctx context.Context, p *tea.Program) {
 // ---------------------------------------------------------------- messages
 
 type (
-	tickMsg              time.Time
-	scrollbackClearedMsg struct{ id string }
-	flushPendingMsg      struct{ gen uint64 }
-	altExitedMsg         struct {
+	tickMsg struct {
+		at  time.Time
+		gen uint64
+	}
+	scrollbackClearedMsg struct {
+		id  string
+		gen uint64
+	}
+	flushPendingMsg struct{ gen uint64 }
+	altExitedMsg    struct {
+		gen             uint64
 		sessionID       string
 		clearScrollback bool
 	}
@@ -323,10 +328,98 @@ type (
 	}
 )
 
-var frameEvery = 100 * time.Millisecond
+const (
+	fastTickEvery    = 100 * time.Millisecond // active spinners, live turns, background tasks, toasts
+	slowTickEvery    = 5 * time.Second        // other active sessions, pending queue, open picker ago(), offline
+	idleTickEvery    = 60 * time.Second       // low-power safety heartbeat when completely idle on live WS
+	syncPollInterval = 2500 * time.Millisecond
+	listPollInterval = 12500 * time.Millisecond
+)
 
-func tick() tea.Cmd {
-	return tea.Tick(frameEvery, func(t time.Time) tea.Msg { return tickMsg(t) })
+func (a *app) needsFastTick() bool {
+	if a.toast != "" || !a.listed {
+		return true
+	}
+	if a.conv != nil {
+		s := a.conv.session
+		if !a.conv.initialized || a.conv.loadingOlder || a.sb.isClearing() ||
+			s.CurrentTurnID != "" || s.HasBackgroundTasks() ||
+			s.MachineStatus == wire.MachineStatusHydrating || len(a.conv.sending) > 0 {
+			return true
+		}
+	}
+	switch ov := a.ov.(type) {
+	case *listOverlay:
+		if ov.loading != "" ||
+			(ov.title == "Account & Preferences" && (a.github == nil || a.identity == nil)) ||
+			(strings.HasPrefix(ov.title, "Usage") && a.usage == nil) ||
+			(ov.title == "Billing & Credits" && a.balance == nil) {
+			return true
+		}
+	case *newSessionOverlay:
+		if ov.busy || a.agentsLoading || a.projectsLoading || a.reposLoading {
+			return true
+		}
+	case *modelOverlay:
+		if a.agentsLoading {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *app) needsSlowTick() bool {
+	if !a.online {
+		return true
+	}
+	if a.conv != nil && (a.conv.session.PendingTurn || len(a.conv.pending) > 0) {
+		return true
+	}
+	if _, isPicker := a.ov.(*pickerOverlay); isPicker {
+		return true
+	}
+	for _, s := range a.sessions {
+		if (a.conv == nil || s.SessionID != a.conv.id) &&
+			(s.CurrentTurnID != "" || s.HasBackgroundTasks() || s.MachineStatus == wire.MachineStatusHydrating) {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *app) desiredTickInterval() time.Duration {
+	switch {
+	case a.needsFastTick():
+		return fastTickEvery
+	case a.needsSlowTick():
+		return slowTickEvery
+	default:
+		return idleTickEvery
+	}
+}
+
+func (a *app) scheduleTick(d time.Duration) tea.Cmd {
+	a.tickGen++
+	a.tickInterval = d
+	gen := a.tickGen
+	return tea.Tick(d, func(t time.Time) tea.Msg { return tickMsg{at: t, gen: gen} })
+}
+
+// ensureTick immediately upgrades a slow/idle timer whenever state transitions
+// into an active phase so spinners, toasts, and live turns never lag.
+func (a *app) ensureTick() tea.Cmd {
+	if a.tickInterval == 0 {
+		return nil
+	}
+	want := a.desiredTickInterval()
+	if want < a.tickInterval {
+		return a.scheduleTick(want)
+	}
+	return nil
+}
+
+func (a *app) updatePrefs(fn func(*prefs.Prefs)) {
+	a.prefs, _ = prefs.Update(fn)
 }
 
 func call[T any](f func(ctx context.Context) (T, error), done func(T, error) tea.Msg) tea.Cmd {
@@ -340,7 +433,7 @@ func call[T any](f func(ctx context.Context) (T, error), done func(T, error) tea
 
 func (a *app) Init() tea.Cmd {
 	return tea.Batch(
-		tick(),
+		a.scheduleTick(a.desiredTickInterval()),
 		a.list(),
 		a.loadAgents(),
 		a.loadProjects(),
@@ -354,7 +447,7 @@ func (a *app) quit() tea.Cmd {
 		a.saveCurrentDraft()
 		text := a.comp.Value()
 		if strings.TrimSpace(text) != strings.TrimSpace(a.prefs.Drafts[sid]) || text != a.prefs.Drafts[sid] {
-			a.prefs, _ = prefs.Update(func(p *prefs.Prefs) {
+			a.updatePrefs(func(p *prefs.Prefs) {
 				p.SetDraft(sid, text)
 			})
 		}
@@ -370,22 +463,31 @@ func (a *app) inAltScreen() bool {
 
 func (a *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	wasAlt := a.inAltScreen()
-	a.wasAltScreen = wasAlt
+	a.sb.wasAlt = wasAlt
 	m, cmd := a.update(msg)
+	var extra []tea.Cmd
+	if cmd != nil {
+		extra = append(extra, cmd)
+	}
 	if wasAlt && !a.inAltScreen() {
-		a.awaitingAltExit = true
 		sid := ""
 		if a.conv != nil {
 			sid = a.conv.id
 		}
-		clearAfter := a.pendingClearAfterAlt
-		a.pendingClearAfterAlt = false
-		exitCmd := tea.Tick(25*time.Millisecond, func(time.Time) tea.Msg {
-			return altExitedMsg{sessionID: sid, clearScrollback: clearAfter}
-		})
-		return m, tea.Batch(cmd, exitCmd)
+		if exitCmd := a.sb.onAltExit(sid); exitCmd != nil {
+			extra = append(extra, exitCmd)
+		}
 	}
-	return m, cmd
+	if tickCmd := a.ensureTick(); tickCmd != nil {
+		extra = append(extra, tickCmd)
+	}
+	if len(extra) == 0 {
+		return m, nil
+	}
+	if len(extra) == 1 {
+		return m, extra[0]
+	}
+	return m, tea.Batch(extra...)
 }
 
 func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -406,19 +508,29 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, nil
 
 	case tickMsg:
-		a.frame++
-		a.now = time.Time(msg)
-		cmds := []tea.Cmd{tick()}
-		// Fallback sync/list poll while turn active, background tasks running, or waking (in case WS reconnects).
-		if a.conv != nil && !a.conv.syncing && a.frame%25 == 0 {
+		if msg.gen != 0 && msg.gen != a.tickGen {
+			return a, nil
+		}
+		a.now = msg.at
+		if a.toast != "" && a.now.Sub(a.toastAt) >= 5*time.Second {
+			a.toast = ""
+		}
+		if a.needsFastTick() {
+			a.frame++
+		}
+		cmds := []tea.Cmd{a.scheduleTick(a.desiredTickInterval())}
+		// Wall-clock fallback sync/list poll while turn active, background tasks running, or waking.
+		if a.conv != nil && !a.conv.syncing && (a.lastSyncPoll.IsZero() || a.now.Sub(a.lastSyncPoll) >= syncPollInterval) {
 			s := a.conv.session
 			if s.CurrentTurnID != "" || s.HasBackgroundTasks() || s.MachineStatus == wire.MachineStatusHydrating || s.PendingTurn || len(a.conv.pending) > 0 {
+				a.lastSyncPoll = a.now
 				cmds = append(cmds, a.syncConv(a.conv))
 			}
 		}
-		if a.listed && !a.listing && a.frame%125 == 0 {
+		if a.listed && !a.listing && (a.lastListPoll.IsZero() || a.now.Sub(a.lastListPoll) >= listPollInterval) {
 			for _, s := range a.sessions {
 				if (a.conv == nil || s.SessionID != a.conv.id) && (s.CurrentTurnID != "" || s.HasBackgroundTasks() || s.MachineStatus == wire.MachineStatusHydrating) {
+					a.lastListPoll = a.now
 					cmds = append(cmds, a.list())
 					break
 				}
@@ -430,35 +542,28 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, tea.Batch(cmds...)
 
 	case altExitedMsg:
-		a.awaitingAltExit = false
-		if msg.clearScrollback {
-			if a.conv != nil && a.conv.id == msg.sessionID {
-				sid := msg.sessionID
-				return a, tea.Sequence(
-					clearTerminalScrollback(),
-					tea.Tick(35*time.Millisecond, func(time.Time) tea.Msg { return scrollbackClearedMsg{id: sid} }),
-				)
-			}
-			a.clearingScrollback = false
-			return a, nil
+		sid := ""
+		if a.conv != nil {
+			sid = a.conv.id
 		}
-		if len(a.pendingFlush) > 0 {
-			return a, a.drainPendingFlush()
+		shouldFlush, cmd := a.sb.onAltExited(msg, sid, a.h)
+		if shouldFlush {
+			return a, a.flushCommitted()
 		}
-		return a, a.flushCommitted()
+		return a, cmd
 
 	case scrollbackClearedMsg:
-		if a.conv != nil && a.conv.id == msg.id {
-			a.clearingScrollback = false
+		sid := ""
+		if a.conv != nil {
+			sid = a.conv.id
+		}
+		if a.sb.onCleared(msg, sid) {
 			return a, a.flushCommitted()
 		}
 		return a, nil
 
 	case flushPendingMsg:
-		if msg.gen == a.flushGen && len(a.pendingFlush) > 0 && !a.inAltScreen() && !a.clearingScrollback && !a.awaitingAltExit {
-			return a, a.drainPendingFlush()
-		}
-		return a, nil
+		return a, a.sb.onFlushPending(msg, a.inAltScreen(), a.h)
 
 	case onlineMsg:
 		wasOffline := !a.online
@@ -520,7 +625,7 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 		if a.prefs.Reviewed == nil {
-			a.prefs, _ = prefs.Update(func(p *prefs.Prefs) {
+			a.updatePrefs(func(p *prefs.Prefs) {
 				if p.Reviewed == nil {
 					p.Read(msg.sessions)
 				}
@@ -598,7 +703,7 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// Mark session read while attached.
 		if a.conv.session.LatestTerminalTurnID != "" && a.prefs.Reviewed[a.conv.id] != a.conv.session.LatestTerminalTurnID {
 			s := a.conv.session
-			a.prefs, _ = prefs.Update(func(p *prefs.Prefs) { p.Read([]wire.Session{s}) })
+			a.updatePrefs(func(p *prefs.Prefs) { p.Read([]wire.Session{s}) })
 		}
 		var cmds []tea.Cmd
 		if flushCmd := a.flushCommitted(); flushCmd != nil {
@@ -645,7 +750,7 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		for _, b := range a.conv.blocks() {
 			if !beforeKeys[b.key] {
 				newlyLoaded = append(newlyLoaded, b)
-				a.committed[b.key] = true
+				a.sb.committed[b.key] = true
 			}
 		}
 		if len(newlyLoaded) > 0 {
@@ -664,7 +769,7 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				lines = append(lines, renderExchange(a.conv, b.ex, a.w, a.prefs.Work, a.frame, a.now, a.cancelRequestedOn)...)
 				lines = append(lines, "")
 			}
-			return a, a.queueScrollbackPrint(lines)
+			return a, a.sb.queuePrint(lines, a.h)
 		}
 		a.flash("No older messages", false)
 		return a, nil
@@ -691,7 +796,7 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 				if strings.TrimSpace(d.text) != "" || len(d.attach) > 0 {
 					a.drafts[msg.id] = d
-					a.prefs, _ = prefs.Update(func(p *prefs.Prefs) {
+					a.updatePrefs(func(p *prefs.Prefs) {
 						p.SetDraft(msg.id, d.text)
 					})
 				}
@@ -962,7 +1067,7 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				sid := a.conv.id
 				delete(a.drafts, sid)
 				if a.prefs.Drafts[sid] != "" {
-					a.prefs, _ = prefs.Update(func(p *prefs.Prefs) {
+					a.updatePrefs(func(p *prefs.Prefs) {
 						p.SetDraft(sid, "")
 					})
 				}
@@ -972,10 +1077,7 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			a.attach = nil
 			a.compSel = 0
 			a.transcript = nil
-			a.pendingFlush = nil
-			a.flushGen++
-			a.committed = map[string]bool{}
-			a.headerPrinted = false
+			a.sb = newScrollbackState()
 			a.ov = &pickerOverlay{}
 			cmds = append(cmds, clearTerminalScrollback(), a.status.clear())
 		}
@@ -1131,8 +1233,7 @@ func (a *app) handleKey(k tea.KeyPressMsg) tea.Cmd {
 		}
 		return nil
 	case "ctrl+t":
-		a.cycleWork()
-		return nil
+		return a.cycleWork()
 	case "ctrl+g":
 		return a.execExternalEditor()
 	case "alt+up":
@@ -1233,7 +1334,7 @@ func (a *app) View() tea.View {
 
 	// 1. Live active/unflushed exchange (streaming text, active tools, spinner).
 	if a.conv != nil {
-		if !a.conv.initialized || a.clearingScrollback {
+		if !a.conv.initialized || a.sb.isClearing() {
 			sections = append(sections, "", Line{S("  "+Spinner[a.frame%len(Spinner)]+" Loading conversation…", SMuted)}.Paint(nil, 0))
 		} else {
 			if a.conv.loadingOlder {
@@ -1241,9 +1342,9 @@ func (a *app) View() tea.View {
 			}
 			// Render every block not yet committed to primary scrollback.
 			blocks := a.conv.blocks()
-			hasPrinted := a.headerPrinted || len(a.committed) > 0
+			hasPrinted := a.sb.headerPrinted || len(a.sb.committed) > 0
 			for _, b := range blocks {
-				if a.committed[b.key] {
+				if a.sb.committed[b.key] {
 					continue
 				}
 				if hasPrinted || len(sections) > 0 {
@@ -1270,6 +1371,7 @@ func (a *app) View() tea.View {
 			}
 		}
 	}
+	liveLines := len(sections)
 
 	// 2. Background task activity + pending steering/queued prompts.
 	for _, bl := range a.renderBackgroundBanner(w) {
@@ -1299,7 +1401,7 @@ func (a *app) View() tea.View {
 	bottom = append(bottom, "", a.renderFooter(w).Paint(nil, 0))
 
 	sections = append(sections, bottom...)
-	a.lastViewLines = len(sections)
+	a.sb.recordView(len(sections), len(sections)-liveLines)
 
 	v := tea.NewView(strings.Join(sections, "\n"))
 	v.AltScreen = false
@@ -1322,12 +1424,12 @@ func (a *app) windowTitle() string {
 // copy work seamlessly. Walking in chronological order and stopping at the first
 // moving block preserves exact transcript ordering.
 func (a *app) flushCommitted() tea.Cmd {
-	if a.conv == nil || !a.conv.initialized || a.inAltScreen() || a.clearingScrollback || a.awaitingAltExit {
+	if a.conv == nil || !a.conv.initialized || !a.sb.canFlush(a.inAltScreen()) {
 		return nil
 	}
 	var lines []string
-	if !a.headerPrinted {
-		a.headerPrinted = true
+	if !a.sb.headerPrinted {
+		a.sb.headerPrinted = true
 		s := a.conv.session
 		mark, mc := harnessMark(s.HarnessID())
 		head := Line{
@@ -1345,7 +1447,7 @@ func (a *app) flushCommitted() tea.Cmd {
 
 	w := max(a.w, 32)
 	for _, b := range a.conv.blocks() {
-		if a.committed[b.key] {
+		if a.sb.committed[b.key] {
 			continue
 		}
 		if b.moving {
@@ -1353,71 +1455,15 @@ func (a *app) flushCommitted() tea.Cmd {
 		}
 		lines = append(lines, "")
 		lines = append(lines, renderExchange(a.conv, b.ex, w, a.prefs.Work, a.frame, a.now, a.cancelRequestedOn)...)
-		a.committed[b.key] = true
+		a.sb.committed[b.key] = true
 	}
 	if len(lines) == 0 {
 		return nil
 	}
-	return a.queueScrollbackPrint(lines)
-}
-
-// queueScrollbackPrint emits lines to Bubble Tea's primary scrollback. If the
-// previous View() was taller than the idle 5-line composer (e.g. a live turn
-// that just settled), defer by one FPS tick (25ms) so Bubble Tea shrinks
-// cellbuf.Height() BEFORE insertAbove runs and never leaves dead rows below.
-func (a *app) queueScrollbackPrint(lines []string) tea.Cmd {
-	if len(lines) == 0 {
-		return nil
-	}
-	const idleComposerLines = 5
-	if len(a.pendingFlush) > 0 || a.lastViewLines > idleComposerLines {
-		a.pendingFlush = append(a.pendingFlush, lines...)
-		a.flushGen++
-		gen := a.flushGen
-		return tea.Tick(25*time.Millisecond, func(time.Time) tea.Msg { return flushPendingMsg{gen: gen} })
-	}
-	return printlnChunked(lines, a.h)
-}
-
-func (a *app) drainPendingFlush() tea.Cmd {
-	lines := a.pendingFlush
-	a.pendingFlush = nil
-	if len(lines) == 0 {
-		return nil
-	}
-	return printlnChunked(lines, a.h)
-}
-
-// printlnChunked emits lines to Bubble Tea v2's primary scrollback in small
-// chunks so cursedRenderer.insertAbove never exceeds the viewport height and
-// always keeps the bottom composer + footer anchored cleanly in view.
-func printlnChunked(lines []string, termH int) tea.Cmd {
-	if len(lines) == 0 {
-		return nil
-	}
-	chunk := max(1, min(6, (termH-6)/2))
-	if len(lines) <= chunk {
-		return tea.Println(strings.Join(lines, "\n"))
-	}
-	cmds := make([]tea.Cmd, 0, (len(lines)+chunk-1)/chunk)
-	for i := 0; i < len(lines); i += chunk {
-		end := min(len(lines), i+chunk)
-		cmds = append(cmds, tea.Println(strings.Join(lines[i:end], "\n")))
-	}
-	return tea.Sequence(cmds...)
+	return a.sb.queuePrint(lines, a.h)
 }
 
 // ---------------------------------------------------------------- actions & API calls
-
-// clearTerminalScrollback erases both the visible screen (CSI 2 J) and the
-// terminal scrollback buffer (CSI 3 J), homes the cursor (CSI H), and resets
-// Bubble Tea's renderer state so switching sessions starts from a clean slate.
-func clearTerminalScrollback() tea.Cmd {
-	return tea.Sequence(
-		tea.Raw("\x1b[2J\x1b[3J\x1b[H"),
-		tea.ClearScreen,
-	)
-}
 
 func (a *app) saveCurrentDraft() {
 	if a.conv == nil {
@@ -1470,7 +1516,7 @@ func (a *app) attachSession(s wire.Session) tea.Cmd {
 	if a.conv != nil && a.conv.id == s.SessionID {
 		a.conv.session = s
 		a.status.ackUserInput()
-		a.prefs, _ = prefs.Update(func(p *prefs.Prefs) {
+		a.updatePrefs(func(p *prefs.Prefs) {
 			p.LastSession = s.SessionID
 			p.Read([]wire.Session{s})
 		})
@@ -1487,15 +1533,10 @@ func (a *app) attachSession(s wire.Session) tea.Cmd {
 	a.loadDraft(s.SessionID)
 	a.resetHistory()
 	a.transcript = nil
-	a.clearingScrollback = true
-	a.pendingFlush = nil
-	a.flushGen++
-	a.committed = map[string]bool{}
-	a.headerPrinted = false
 	a.lastActiveTurnID = s.CurrentTurnID
 	a.cancelRequestedOn = ""
 	a.status.ackUserInput()
-	a.prefs, _ = prefs.Update(func(p *prefs.Prefs) {
+	a.updatePrefs(func(p *prefs.Prefs) {
 		p.LastSession = s.SessionID
 		p.Read([]wire.Session{s})
 		if prevID != "" {
@@ -1503,18 +1544,8 @@ func (a *app) attachSession(s wire.Session) tea.Cmd {
 		}
 	})
 	cmds := []tea.Cmd{a.syncConv(a.conv), a.status.emit(a.conv)}
-	if a.wasAltScreen && !a.inAltScreen() {
-		// Wait for Bubble Tea to exit AltScreen back to primary buffer before
-		// emitting CSI 2J + CSI 3J so we clear the primary scrollback.
-		a.pendingClearAfterAlt = true
-	} else {
-		sid := s.SessionID
-		// Let Bubble Tea's 60Hz FPS renderer flush ClearScreen before the new
-		// session's tea.Println chunks write into the fresh scrollback.
-		cmds = append(cmds, tea.Sequence(
-			clearTerminalScrollback(),
-			tea.Tick(35*time.Millisecond, func(time.Time) tea.Msg { return scrollbackClearedMsg{id: sid} }),
-		))
+	if resetCmd := a.sb.scheduleReset(s.SessionID, a.inAltScreen()); resetCmd != nil {
+		cmds = append(cmds, resetCmd)
 	}
 	return tea.Batch(cmds...)
 }
@@ -1581,7 +1612,7 @@ func (a *app) sendMessage() tea.Cmd {
 	id := c.id
 	delete(a.drafts, id)
 	if a.prefs.Drafts[id] != "" {
-		a.prefs, _ = prefs.Update(func(p *prefs.Prefs) {
+		a.updatePrefs(func(p *prefs.Prefs) {
 			p.SetDraft(id, "")
 		})
 	}
@@ -1700,10 +1731,14 @@ func (a *app) openLatestMedia() tea.Cmd {
 	})
 }
 
-func (a *app) cycleWork() {
+func (a *app) cycleWork() tea.Cmd {
 	next := (a.prefs.Work + 1) % 3
-	a.prefs, _ = prefs.Update(func(p *prefs.Prefs) { p.Work = next })
+	a.updatePrefs(func(p *prefs.Prefs) { p.Work = next })
 	a.flash("Tool output: "+next.String(), false)
+	if a.conv != nil && a.conv.initialized {
+		return a.sb.scheduleReset(a.conv.id, a.inAltScreen())
+	}
+	return nil
 }
 
 func (a *app) list() tea.Cmd {

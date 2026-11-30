@@ -24,7 +24,7 @@ func Plain(s *api.Sync) []Message {
 	c.applySync(s)
 	var out []Message
 	for _, ex := range c.exchanges() {
-		if u := ex.user; u != nil && u.status == "" {
+		if u := ex.user; u != nil {
 			text := u.text
 			if n := len(u.media); n > 0 {
 				text += fmt.Sprintf("\n[%d attached]", n)

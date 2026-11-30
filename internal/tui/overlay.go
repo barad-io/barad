@@ -215,10 +215,10 @@ func (p *pickerOverlay) Key(a *app, k tea.KeyPressMsg) tea.Cmd {
 		}
 		s := rows[p.sel]
 		if api.Unread(s, a.prefs.Reviewed[s.SessionID]) {
-			a.prefs, _ = prefs.Update(func(pr *prefs.Prefs) { pr.Read([]wire.Session{s}) })
+			a.updatePrefs(func(pr *prefs.Prefs) { pr.Read([]wire.Session{s}) })
 			a.flash("Marked "+sessionTitle(s)+" read", false)
 		} else if s.LatestTerminalTurnID != "" {
-			a.prefs, _ = prefs.Update(func(pr *prefs.Prefs) { pr.Unread(s.SessionID) })
+			a.updatePrefs(func(pr *prefs.Prefs) { pr.Unread(s.SessionID) })
 			a.flash("Marked "+sessionTitle(s)+" unread", false)
 		} else {
 			a.flash("No finished reply to mark read/unread yet", false)
@@ -230,7 +230,7 @@ func (p *pickerOverlay) Key(a *app, k tea.KeyPressMsg) tea.Cmd {
 			a.flash("Everything here is already read", false)
 			return nil
 		}
-		a.prefs, _ = prefs.Update(func(pr *prefs.Prefs) { pr.Read(unreadRows) })
+		a.updatePrefs(func(pr *prefs.Prefs) { pr.Read(unreadRows) })
 		a.flash("Marked all sessions read", false)
 		return nil
 	}
