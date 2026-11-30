@@ -140,10 +140,6 @@ var sessionsShow = command{
 		} else if s.AgentAuthMethod != "" {
 			auth = "authenticated (" + s.AgentAuthMethod + ")"
 		}
-		size := s.Size
-		if size == "" {
-			size = "l"
-		}
 		fmt.Fprintf(c.out, "%s  (%s)\n\n", sessionName(s), s.SessionID)
 		state := api.StandingOf(s, c.reviewed([]wire.Session{s})[s.SessionID], false).Word
 		if !s.ArchivedAt.IsZero() {
@@ -151,7 +147,7 @@ var sessionsShow = command{
 		}
 		for _, kv := range [][2]string{
 			{"state", state}, {"agent", s.HarnessID()}, {"model", modelLabel}, {"effort", effort},
-			{"size", size}, {"auth", auth}, {"project", project.Name},
+			{"auth", auth}, {"project", project.Name},
 			{"repositories", repo}, {"environment", describeEnv(env.Variables)},
 			{"created", s.CreatedAt.Local().Format("2 Jan 2006 15:04")}, {"active", ago(activity(s))},
 		} {
@@ -162,7 +158,7 @@ var sessionsShow = command{
 }
 
 var sessionsNew = command{
-	usage: "sessions new [TASK] [--name N] [--wait] [--project P] [--agent claude|codex|grok|agy] [--model M] [--effort E] [--fast] [--size s|m|l|xl] [--repo OWNER/NAME[@BRANCH]]… [--no-repos] [--env NAME=VALUE]… [--secret-env NAME=VALUE]…",
+	usage: "sessions new [TASK] [--name N] [--wait] [--project P] [--agent claude|codex|grok|agy] [--model M] [--effort E] [--fast] [--repo OWNER/NAME[@BRANCH]]… [--no-repos] [--env NAME=VALUE]… [--secret-env NAME=VALUE]…",
 	about: "start a session (using its project defaults unless overridden), and optionally send it TASK",
 	flags: func(fs *flag.FlagSet, c *call) {
 		strFlag(fs, c, "name", "its name (default: generated)")
@@ -184,7 +180,6 @@ var sessionsNew = command{
 		agentID := c.str("agent")
 		modelID := c.str("model")
 		effort := c.str("effort")
-		size := c.str("size")
 		if project.Agent != nil {
 			if agentID == "" {
 				agentID = project.Agent.Agent
@@ -195,15 +190,12 @@ var sessionsNew = command{
 			if effort == "" && c.str("model") == "" && c.str("agent") == "" {
 				effort = string(project.Agent.ReasoningEffort)
 			}
-			if size == "" {
-				size = project.Agent.Size
-			}
 		}
-		resolved, err := c.resolveAgent(agentID, modelID, effort, size)
+		resolved, err := c.resolveAgent(agentID, modelID, effort)
 		if err != nil {
 			return err
 		}
-		in.Agent, in.Model, in.ReasoningEffort, in.Size = resolved.Agent, resolved.Model, resolved.ReasoningEffort, resolved.Size
+		in.Agent, in.Model, in.ReasoningEffort = resolved.Agent, resolved.Model, resolved.ReasoningEffort
 		switch {
 		case c.flag("no-repos"):
 		case len(c.list("repo")) > 0:
@@ -250,7 +242,7 @@ var sessionsNew = command{
 }
 
 var sessionsContinue = command{
-	usage: "sessions continue SESSION [--agent claude|codex|grok|agy] [--model M] [--effort E] [--size s|m|l|xl] [--name N]",
+	usage: "sessions continue SESSION [--agent claude|codex|grok|agy] [--model M] [--effort E] [--name N]",
 	about: "continue a legacy read-only session in a new v2 session carrying over its transcript and disk",
 	flags: func(fs *flag.FlagSet, c *call) {
 		strFlag(fs, c, "name", "new session name")
@@ -266,7 +258,6 @@ var sessionsContinue = command{
 			Agent:           strings.TrimSpace(c.str("agent")),
 			Model:           strings.TrimSpace(c.str("model")),
 			ReasoningEffort: wire.ReasoningEffort(strings.TrimSpace(c.str("effort"))),
-			Size:            strings.TrimSpace(c.str("size")),
 		}
 		out, err := c.api.ContinueSession(c.ctx, s.SessionID, req)
 		if err != nil {
@@ -297,7 +288,7 @@ var sessionsEdit = command{
 			st.Name, changed = n, true
 		}
 		if c.str("model") != "" || c.str("effort") != "" {
-			resolved, err := c.resolveAgent(s.HarnessID(), firstNonEmpty(c.str("model"), s.Model), c.str("effort"), "")
+			resolved, err := c.resolveAgent(s.HarnessID(), firstNonEmpty(c.str("model"), s.Model), c.str("effort"))
 			if err != nil {
 				return err
 			}

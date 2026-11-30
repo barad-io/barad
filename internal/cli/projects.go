@@ -63,11 +63,10 @@ func agentFlags(fs *flag.FlagSet, c *call) {
 	strFlag(fs, c, "agent", "the harness: claude, codex, grok, or agy")
 	strFlag(fs, c, "model", "the model (default: harness default, or custom model ID)")
 	strFlag(fs, c, "effort", "the reasoning effort (low, medium, high, max…)")
-	strFlag(fs, c, "size", "the machine size: s, m, l, or xl")
 }
 
 var projectsNew = command{
-	usage: "projects new NAME [--agent claude|codex|grok|agy [--model M] [--effort E] [--size S]] [--repo OWNER/NAME]… [--colour C]",
+	usage: "projects new NAME [--agent claude|codex|grok|agy [--model M] [--effort E]] [--repo OWNER/NAME]… [--colour C]",
 	about: "make a project; its sessions start with this default harness and clone these repositories",
 	flags: func(fs *flag.FlagSet, c *call) {
 		agentFlags(fs, c)
@@ -81,11 +80,11 @@ var projectsNew = command{
 		}
 		in := api.ProjectSettings{Name: name, Colour: c.str("colour"), Repositories: []wire.ProjectRepository{}}
 		if c.str("agent") != "" {
-			if in.Agent, err = c.resolveAgent(c.str("agent"), c.str("model"), c.str("effort"), c.str("size")); err != nil {
+			if in.Agent, err = c.resolveAgent(c.str("agent"), c.str("model"), c.str("effort")); err != nil {
 				return err
 			}
-		} else if c.str("model") != "" || c.str("effort") != "" || c.str("size") != "" {
-			return errors.New("--model, --effort and --size need --agent")
+		} else if c.str("model") != "" || c.str("effort") != "" {
+			return errors.New("--model and --effort need --agent")
 		}
 		if in.Repositories, err = c.projectRepos(nil, c.list("repo"), nil); err != nil {
 			return err
@@ -99,7 +98,7 @@ var projectsNew = command{
 }
 
 var projectsEdit = command{
-	usage: "projects edit PROJECT [--name N] [--colour C] [--agent A [--model M] [--effort E] [--size S] | --no-agent] [--add-repo R]… [--remove-repo R]…",
+	usage: "projects edit PROJECT [--name N] [--colour C] [--agent A [--model M] [--effort E] | --no-agent] [--add-repo R]… [--remove-repo R]…",
 	about: "change a project's name, default agent, or repositories",
 	flags: func(fs *flag.FlagSet, c *call) {
 		strFlag(fs, c, "name", "its new name")
@@ -129,17 +128,16 @@ var projectsEdit = command{
 		case c.flag("no-agent"):
 			in.Agent = nil
 		case c.str("agent") != "":
-			if in.Agent, err = c.resolveAgent(c.str("agent"), c.str("model"), c.str("effort"), c.str("size")); err != nil {
+			if in.Agent, err = c.resolveAgent(c.str("agent"), c.str("model"), c.str("effort")); err != nil {
 				return err
 			}
-		case c.str("model") != "" || c.str("effort") != "" || c.str("size") != "":
+		case c.str("model") != "" || c.str("effort") != "":
 			if in.Agent == nil {
 				return errors.New("the project has no agent yet: name its --agent")
 			}
 			agentID := firstNonEmpty(in.Agent.Agent, "claude")
 			model := firstNonEmpty(c.str("model"), in.Agent.Model)
-			size := firstNonEmpty(c.str("size"), in.Agent.Size)
-			if in.Agent, err = c.resolveAgent(agentID, model, c.str("effort"), size); err != nil {
+			if in.Agent, err = c.resolveAgent(agentID, model, c.str("effort")); err != nil {
 				return err
 			}
 		}
@@ -235,9 +233,6 @@ func describeAgent(a *wire.ProjectAgent) string {
 	}
 	if a.ReasoningEffort != "" {
 		parts = append(parts, string(a.ReasoningEffort))
-	}
-	if a.Size != "" {
-		parts = append(parts, "size "+a.Size)
 	}
 	if len(parts) == 0 {
 		return "chosen per session"

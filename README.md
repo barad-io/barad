@@ -47,7 +47,7 @@ Signing in never asks for your password. `barad login` prints a short code such 
 | Command | Action |
 |---|---|
 | `/sessions` (`Ctrl+P`) | Fuzzy session picker across projects with unread dots, live status, and `+ New session` |
-| `/new` | Create a new session (project defaults, `claude`/`codex`/`grok`/`agy`, model + custom ID, effort, Codex fast mode, size, GitHub repos) |
+| `/new` | Create a new session (project defaults, `claude`/`codex`/`grok`/`agy`, model + custom ID, effort, Codex fast mode, GitHub repos) |
 | `/model` | Switch model (catalog or custom ID), reasoning effort, and Codex `fast_mode` (fenced while a turn is active) |
 | `/login` | Sign in to the session's native harness CLI (`claude`, `codex`, `grok`, `agy`) directly in your terminal and report auth |
 | `/shell` | Drop into an interactive login shell inside the session's workspace VM (`exit` returns to the TUI) |
@@ -73,7 +73,7 @@ barad sessions --json                                    # list sessions (NAME  
 barad sessions --unread
 barad sessions show stripe
 barad sessions log stripe --last
-barad sessions new "Upgrade stripe-go to v86" --agent codex --effort high --fast --size l --repo acme/web@release --wait
+barad sessions new "Upgrade stripe-go to v86" --agent codex --effort high --fast --repo acme/web@release --wait
 barad sessions edit stripe --model gpt-5.5 --effort medium --fast on
 barad sessions continue legacy-id --agent claude
 barad sessions share stripe                              # publish read-only transcript URL
@@ -90,7 +90,7 @@ barad files get stripe web/dist/report.html --to ~/Downloads
 barad files put stripe ./fixtures.json --to web/test
 
 # Projects, environment & account
-barad projects new Payments --agent claude --model default --effort high --size l --repo acme/api --colour teal
+barad projects new Payments --agent claude --model default --effort high --repo acme/api --colour teal
 barad env set STRIPE_KEY --secret --project payments
 barad git connect acme
 barad git identity --separate on --barad-author on

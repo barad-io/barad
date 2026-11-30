@@ -512,7 +512,7 @@ func (p *pickerOverlay) View(a *app, w, maxH int) []Line {
 // ---------------------------------------------------------------- /new modal
 
 type newSessionOverlay struct {
-	field       int // 0=project, 1=harness, 2=model, 3=effort, 4=fast(codex), 5=size, 6=name, 7=repos, 8=prompt, 9=create
+	field       int // 0=project, 1=harness, 2=model, 3=effort, 4=fast(codex), 5=name, 6=repos, 7=prompt, 8=create
 	projectIdx  int
 	agentIdx    int
 	modelIdx    int
@@ -520,7 +520,6 @@ type newSessionOverlay struct {
 	editCustom  bool
 	effortIdx   int
 	fastMode    bool
-	sizeIdx     int
 	name        Editor
 	prompt      Editor
 	selectedRep map[string]bool
@@ -534,17 +533,9 @@ type newSessionOverlay struct {
 func (a *app) openNewSession(initialPrompt string) tea.Cmd {
 	ov := &newSessionOverlay{
 		selectedRep: map[string]bool{},
-		sizeIdx:     2, // default "l"
 	}
 	if initialPrompt != "" {
 		ov.prompt.Insert(initialPrompt)
-	}
-	// Default size index from catalog.
-	for i, sz := range a.sizes {
-		if sz.Default || sz.ID == "l" {
-			ov.sizeIdx = i
-			break
-		}
 	}
 	// Apply current project defaults if available.
 	ov.applyProjectDefaults(a)
@@ -647,14 +638,6 @@ func (n *newSessionOverlay) applyProjectDefaults(a *app) {
 			}
 		}
 		n.syncEffortDefault(a, p.Agent.ReasoningEffort)
-		if p.Agent.Size != "" {
-			for i, sz := range a.sizes {
-				if sz.ID == p.Agent.Size {
-					n.sizeIdx = i
-					break
-				}
-			}
-		}
 	} else {
 		n.syncEffortDefault(a, "")
 	}
@@ -719,9 +702,9 @@ func (n *newSessionOverlay) Key(a *app, k tea.KeyPressMsg) tea.Cmd {
 		switch {
 		case n.editCustom:
 			n.customModel.Key(k, max(16, a.w-22))
-		case n.field == 6:
+		case n.field == 5:
 			n.name.Key(k, max(16, a.w-22))
-		case n.field == 8:
+		case n.field == 7:
 			n.prompt.Key(k, max(16, a.w-22))
 		}
 		return nil
@@ -747,7 +730,7 @@ func (n *newSessionOverlay) Key(a *app, k tea.KeyPressMsg) tea.Cmd {
 		}
 		return nil
 	case "down", "j", "tab":
-		if n.field < 9 {
+		if n.field < 8 {
 			n.field++
 			if n.field == 3 && (!ms.SupportsReasoningEffort || len(ms.Efforts) == 0) {
 				n.field++
@@ -772,15 +755,15 @@ func (n *newSessionOverlay) Key(a *app, k tea.KeyPressMsg) tea.Cmd {
 			} else {
 				n.cycle(a, 1, ps, ag, ms)
 			}
-		case 6, 8:
+		case 5, 7:
 			n.editingText = true
-		case 7:
+		case 6:
 			n.pickingRepo = true
 			n.repoSel = 0
 			if !a.reposLoaded && !a.reposLoading {
 				return a.loadRepos()
 			}
-		case 9:
+		case 8:
 			return n.submit(a)
 		default:
 			n.cycle(a, 1, ps, ag, ms)
@@ -816,10 +799,6 @@ func (n *newSessionOverlay) cycle(a *app, dir int, ps []wire.Project, ag wire.Ag
 		}
 	case 4:
 		n.fastMode = !n.fastMode
-	case 5:
-		if len(a.sizes) > 0 {
-			n.sizeIdx = (n.sizeIdx + dir + len(a.sizes)) % len(a.sizes)
-		}
 	}
 }
 
@@ -838,10 +817,6 @@ func (n *newSessionOverlay) submit(a *app) tea.Cmd {
 	if ms.SupportsReasoningEffort && len(ms.Efforts) > 0 && n.effortIdx < len(ms.Efforts) {
 		effort = ms.Efforts[n.effortIdx]
 	}
-	sizeID := "l"
-	if n.sizeIdx >= 0 && n.sizeIdx < len(a.sizes) {
-		sizeID = a.sizes[n.sizeIdx].ID
-	}
 	ps := n.projects(a)
 	projID := wire.DefaultProjectID
 	if n.projectIdx < len(ps) {
@@ -859,7 +834,6 @@ func (n *newSessionOverlay) submit(a *app) tea.Cmd {
 		Model:           modelID,
 		ReasoningEffort: effort,
 		FastMode:        ag.ID == "codex" && n.fastMode,
-		Size:            sizeID,
 		ProjectID:       projID,
 		Repositories:    repoReqs,
 	}
@@ -942,10 +916,6 @@ func (n *newSessionOverlay) View(a *app, w, maxH int) []Line {
 	if ms.SupportsReasoningEffort && len(ms.Efforts) > 0 && n.effortIdx < len(ms.Efforts) {
 		effortVal = string(ms.Efforts[n.effortIdx])
 	}
-	sizeVal := "l"
-	if n.sizeIdx < len(a.sizes) {
-		sizeVal = a.sizes[n.sizeIdx].Label
-	}
 	var repoNames []string
 	for k, v := range n.selectedRep {
 		if v {
@@ -1003,14 +973,13 @@ func (n *newSessionOverlay) View(a *app, w, maxH int) []Line {
 		}
 		out = append(out, row(4, "Fast mode", "◂ "+fm+" ▸", false, nil))
 	}
-	out = append(out, row(5, "Size", "◂ "+sizeVal+" ▸", false, nil))
-	out = append(out, row(6, "Name", nameVal, n.editingText && n.field == 6, &n.name))
-	out = append(out, row(7, "Repos", repoVal, false, nil))
-	out = append(out, row(8, "Prompt", promptVal, n.editingText && n.field == 8, &n.prompt))
+	out = append(out, row(5, "Name", nameVal, n.editingText && n.field == 5, &n.name))
+	out = append(out, row(6, "Repos", repoVal, false, nil))
+	out = append(out, row(7, "Prompt", promptVal, n.editingText && n.field == 7, &n.prompt))
 
 	btnSt := SAccent
 	pref := "  "
-	if n.field == 9 {
+	if n.field == 8 {
 		pref = "▸ "
 		btnSt = SAccent.Bold(true)
 	}

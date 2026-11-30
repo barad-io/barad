@@ -465,10 +465,7 @@ func (f *API) serve(w http.ResponseWriter, r *http.Request) {
 				},
 			},
 			Sizes: []wire.MachineSize{
-				{ID: "s", Label: "Small (1 vCPU, 1 GiB)"},
-				{ID: "m", Label: "Medium (2 vCPU, 2 GiB)"},
-				{ID: "l", Label: "Large (4 vCPU, 4 GiB)", Default: true},
-				{ID: "xl", Label: "Extra Large (8 vCPU, 8 GiB)"},
+				{ID: "l", Label: "Standard (4 vCPU, 8 GiB RAM, 96 GiB disk)", Default: true},
 			},
 		})
 	case path == "/account/initialize":

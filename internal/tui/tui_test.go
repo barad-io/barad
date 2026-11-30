@@ -248,13 +248,13 @@ func TestSlashCommandsAndOverlays(t *testing.T) {
 	}
 	_, _ = a.Update(press("esc"))
 
-	// Open /new modal and verify harnesses + sizes.
+	// Open /new modal and verify harnesses (and that machine size picker is removed).
 	typeStr(a, "/new")
 	_, cmd = a.Update(press("enter"))
 	runCmd(a, cmd)
 	newView := ansi.Strip(a.View().Content)
-	if !strings.Contains(newView, "New session") || !strings.Contains(newView, "Harness") || !strings.Contains(newView, "Size") {
-		t.Fatalf("/new overlay missing expected fields:\n%s", newView)
+	if !strings.Contains(newView, "New session") || !strings.Contains(newView, "Harness") || strings.Contains(newView, "Size") {
+		t.Fatalf("/new overlay unexpected fields:\n%s", newView)
 	}
 	_, _ = a.Update(press("esc"))
 

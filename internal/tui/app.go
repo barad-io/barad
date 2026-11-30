@@ -52,7 +52,6 @@ type app struct {
 	projectsLoading     bool
 	agents              []wire.AgentSpec
 	agentsLoading       bool
-	sizes               []wire.MachineSize
 	repos               []api.Repository
 	reposLoaded         bool
 	reposLoading        bool
@@ -845,7 +844,6 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.agentsLoading = false
 		if msg.err == nil && msg.res != nil {
 			a.agents = msg.res.Agents
-			a.sizes = msg.res.Sizes
 			if n, ok := a.ov.(*newSessionOverlay); ok {
 				n.applyProjectDefaults(a)
 			}

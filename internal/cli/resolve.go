@@ -128,10 +128,10 @@ func sessionName(s wire.Session) string {
 }
 
 // agentSpec finds a v2 harness driver in GET /agents by id or label.
-func (c *call) agentSpec(query string) (wire.AgentSpec, *wire.AgentsResponse, error) {
+func (c *call) agentSpec(query string) (wire.AgentSpec, error) {
 	cat, err := c.api.Agents(c.ctx)
 	if err != nil {
-		return wire.AgentSpec{}, nil, err
+		return wire.AgentSpec{}, err
 	}
 	q := strings.ToLower(strings.TrimSpace(query))
 	if q == "" {
@@ -148,20 +148,20 @@ func (c *call) agentSpec(query string) (wire.AgentSpec, *wire.AgentsResponse, er
 	}
 	for _, a := range cat.Agents {
 		if strings.EqualFold(a.ID, q) || strings.EqualFold(a.Label, q) {
-			return a, cat, nil
+			return a, nil
 		}
 	}
 	var ids []string
 	for _, a := range cat.Agents {
 		ids = append(ids, a.ID)
 	}
-	return wire.AgentSpec{}, cat, fmt.Errorf("unknown agent %q; choose one of %s", query, strings.Join(ids, ", "))
+	return wire.AgentSpec{}, fmt.Errorf("unknown agent %q; choose one of %s", query, strings.Join(ids, ", "))
 }
 
 // resolveAgent validates a v2 harness, model (including custom model IDs),
-// reasoning effort, and machine size against GET /agents.
-func (c *call) resolveAgent(agentQuery, model, effort, size string) (*wire.ProjectAgent, error) {
-	spec, cat, err := c.agentSpec(agentQuery)
+// and reasoning effort against GET /agents.
+func (c *call) resolveAgent(agentQuery, model, effort string) (*wire.ProjectAgent, error) {
+	spec, err := c.agentSpec(agentQuery)
 	if err != nil {
 		return nil, err
 	}
@@ -208,25 +208,10 @@ func (c *call) resolveAgent(agentQuery, model, effort, size string) (*wire.Proje
 	case len(ms.Efforts) > 0 && !slices.Contains(ms.Efforts, e):
 		return nil, fmt.Errorf("%s takes reasoning effort %s, not %q", model, joinEfforts(ms.Efforts), effort)
 	}
-	sz := strings.ToLower(strings.TrimSpace(size))
-	if sz != "" && len(cat.Sizes) > 0 {
-		ok := false
-		var valid []string
-		for _, s := range cat.Sizes {
-			valid = append(valid, s.ID)
-			if s.ID == sz {
-				ok = true
-			}
-		}
-		if !ok {
-			return nil, fmt.Errorf("size must be one of %s, not %q", strings.Join(valid, ", "), size)
-		}
-	}
 	return &wire.ProjectAgent{
 		Agent:           spec.ID,
 		Model:           model,
 		ReasoningEffort: e,
-		Size:            sz,
 	}, nil
 }
 
