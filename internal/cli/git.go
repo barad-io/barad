@@ -184,7 +184,7 @@ var gitRepos = command{
 			}
 			sources = []wire.AccountResource{s}
 		}
-		var all []wire.GitHubRepository
+		all := []wire.GitHubRepository{}
 		var rows [][]string
 		for _, s := range sources {
 			repos, err := c.api.SourceRepositories(c.ctx, s.ResourceID)

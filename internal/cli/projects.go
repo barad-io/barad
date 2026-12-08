@@ -19,7 +19,7 @@ var projectsList = command{
 			return err
 		}
 		var rows [][]string
-		var open []wire.Project
+		open := []wire.Project{}
 		for _, p := range projects {
 			if !p.ClosingAt.IsZero() {
 				continue

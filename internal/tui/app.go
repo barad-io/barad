@@ -73,6 +73,7 @@ type app struct {
 	wsFetchedDirs       map[string]map[string]bool
 	online              bool
 	status              statusTracker
+	resume              resumeTracker
 
 	// Active session + primary-buffer scrollback state.
 	conv              *conversation
@@ -451,7 +452,7 @@ func (a *app) quit() tea.Cmd {
 			})
 		}
 	}
-	return tea.Sequence(a.status.clear(), tea.Quit)
+	return tea.Sequence(a.status.clear(), a.resume.clear(), tea.Quit)
 }
 
 // ---------------------------------------------------------------- Update
@@ -1077,7 +1078,7 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			a.transcript = nil
 			a.sb = newScrollbackState()
 			a.ov = &pickerOverlay{}
-			cmds = append(cmds, clearTerminalScrollback(), a.status.clear())
+			cmds = append(cmds, clearTerminalScrollback(), a.status.clear(), a.resume.clear())
 		}
 		if msg.relist {
 			cmds = append(cmds, a.list())
@@ -1518,7 +1519,7 @@ func (a *app) attachSession(s wire.Session) tea.Cmd {
 			p.LastSession = s.SessionID
 			p.Read([]wire.Session{s})
 		})
-		return tea.Batch(a.syncConv(a.conv), a.status.emit(a.conv))
+		return tea.Batch(a.syncConv(a.conv), a.status.emit(a.conv), a.resume.emit(a.conv))
 	}
 	prevID := ""
 	prevText := ""
@@ -1541,7 +1542,7 @@ func (a *app) attachSession(s wire.Session) tea.Cmd {
 			p.SetDraft(prevID, prevText)
 		}
 	})
-	cmds := []tea.Cmd{a.syncConv(a.conv), a.status.emit(a.conv)}
+	cmds := []tea.Cmd{a.syncConv(a.conv), a.status.emit(a.conv), a.resume.emit(a.conv)}
 	if resetCmd := a.sb.scheduleReset(s.SessionID, a.inAltScreen()); resetCmd != nil {
 		cmds = append(cmds, resetCmd)
 	}

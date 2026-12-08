@@ -15,7 +15,38 @@ import (
 // exact per-pane status without colliding.
 type statusTracker struct {
 	lastSeq    string
+	lastID     string
 	doneTurnID string // turn whose completion triggered state=done; cleared on next keypress
+}
+
+// programStatusID formats a Barad session ID into a valid OSC 7501 record ID
+// ("/"-separated segments matching [A-Za-z0-9_.+-]{1,32}). Short IDs like
+// "ses_checkout" pass through unchanged; 40-char production IDs like
+// "session-<32hex>" split cleanly at the prefix boundary so consumers can
+// recover the exact session ID by stripping "/".
+func programStatusID(sessionID string) string {
+	var clean strings.Builder
+	for i := 0; i < len(sessionID); i++ {
+		b := sessionID[i]
+		if (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') ||
+			b == '_' || b == '.' || b == '+' || b == '-' {
+			clean.WriteByte(b)
+		}
+	}
+	s := clean.String()
+	if len(s) <= 32 {
+		return s
+	}
+	if strings.HasPrefix(s, "session-") && len(s)-len("session-") <= 32 {
+		return "session-/" + s[len("session-"):]
+	}
+	var parts []string
+	for len(s) > 0 {
+		n := min(32, len(s))
+		parts = append(parts, s[:n])
+		s = s[n:]
+	}
+	return strings.Join(parts, "/")
 }
 
 // compute derives the OSC 7501 ProgramStatus for the currently attached session.
@@ -28,6 +59,7 @@ func (st *statusTracker) compute(c *conversation) ansi.ProgramStatus {
 		}
 	}
 	s := c.session
+	id := programStatusID(s.SessionID)
 	title := sessionTitle(s)
 	if len(title) > 64 {
 		title = title[:64]
@@ -37,6 +69,7 @@ func (st *statusTracker) compute(c *conversation) ansi.ProgramStatus {
 	case s.MachineStatus == wire.MachineStatusBroken:
 		return ansi.ProgramStatus{
 			State:   ansi.ProgramStateError,
+			ID:      id,
 			App:     "barad",
 			Title:   title,
 			Message: "Machine error",
@@ -55,6 +88,7 @@ func (st *statusTracker) compute(c *conversation) ansi.ProgramStatus {
 		}
 		return ansi.ProgramStatus{
 			State:   ansi.ProgramStateWorking,
+			ID:      id,
 			App:     "barad",
 			Title:   title,
 			Message: msg,
@@ -66,6 +100,7 @@ func (st *statusTracker) compute(c *conversation) ansi.ProgramStatus {
 		}
 		return ansi.ProgramStatus{
 			State:   ansi.ProgramStateWorking,
+			ID:      id,
 			App:     "barad",
 			Title:   title,
 			Message: msg,
@@ -74,6 +109,7 @@ func (st *statusTracker) compute(c *conversation) ansi.ProgramStatus {
 		return ansi.ProgramStatus{
 			State:   ansi.ProgramStateBlocked,
 			Kind:    ansi.ProgramStatusKindAuth,
+			ID:      id,
 			App:     "barad",
 			Title:   title,
 			Message: "Sign-in required (" + harnessLabel(s.HarnessID()) + ")",
@@ -81,6 +117,7 @@ func (st *statusTracker) compute(c *conversation) ansi.ProgramStatus {
 	case s.MachineStatus == wire.MachineStatusHydrating:
 		return ansi.ProgramStatus{
 			State:   ansi.ProgramStateWorking,
+			ID:      id,
 			App:     "barad",
 			Title:   title,
 			Message: "Waking workspace",
@@ -88,6 +125,7 @@ func (st *statusTracker) compute(c *conversation) ansi.ProgramStatus {
 	case s.PendingTurn || len(c.pending) > 0 || len(c.sending) > 0:
 		return ansi.ProgramStatus{
 			State:   ansi.ProgramStateWorking,
+			ID:      id,
 			App:     "barad",
 			Title:   title,
 			Message: "Starting turn",
@@ -95,6 +133,7 @@ func (st *statusTracker) compute(c *conversation) ansi.ProgramStatus {
 	case s.LatestTerminalTurnID != "" && s.LatestTerminalTurnStatus == wire.TurnStatusFailed:
 		return ansi.ProgramStatus{
 			State:   ansi.ProgramStateError,
+			ID:      id,
 			App:     "barad",
 			Title:   title,
 			Message: "Turn failed",
@@ -105,6 +144,7 @@ func (st *statusTracker) compute(c *conversation) ansi.ProgramStatus {
 		return ansi.ProgramStatus{
 			State:   ansi.ProgramStateBlocked,
 			Kind:    ansi.ProgramStatusKindPermission,
+			ID:      id,
 			App:     "barad",
 			Title:   title,
 			Message: "Session proposal waiting",
@@ -114,6 +154,7 @@ func (st *statusTracker) compute(c *conversation) ansi.ProgramStatus {
 	if st.doneTurnID != "" && s.LatestTerminalTurnID == st.doneTurnID && s.LatestTerminalTurnStatus == wire.TurnStatusCompleted {
 		return ansi.ProgramStatus{
 			State:   ansi.ProgramStateDone,
+			ID:      id,
 			App:     "barad",
 			Title:   title,
 			Message: "Turn completed",
@@ -122,6 +163,7 @@ func (st *statusTracker) compute(c *conversation) ansi.ProgramStatus {
 
 	return ansi.ProgramStatus{
 		State: ansi.ProgramStateIdle,
+		ID:    id,
 		App:   "barad",
 		Title: title,
 	}
@@ -141,18 +183,28 @@ func (st *statusTracker) ackUserInput() {
 }
 
 // emit returns a tea.Raw command if the OSC 7501 sequence changed since the last emission.
+// When switching to a different session ID, the previous session's record is cleared first.
 func (st *statusTracker) emit(c *conversation) tea.Cmd {
-	seq := ansi.SetProgramStatus(st.compute(c))
+	ps := st.compute(c)
+	seq := ansi.SetProgramStatus(ps)
 	if seq == "" || seq == st.lastSeq {
 		return nil
 	}
+	out := seq
+	if st.lastID != "" && st.lastID != ps.ID {
+		if clearOld := ansi.SetProgramStatus(ansi.ProgramStatus{State: ansi.ProgramStateClear, ID: st.lastID}); clearOld != "" {
+			out = clearOld + seq
+		}
+	}
 	st.lastSeq = seq
-	return tea.Raw(seq)
+	st.lastID = ps.ID
+	return tea.Raw(out)
 }
 
 // clear emits OSC 7501 clear on exit or detach.
 func (st *statusTracker) clear() tea.Cmd {
 	st.lastSeq = ""
+	st.lastID = ""
 	st.doneTurnID = ""
 	return tea.Raw(ansi.ClearProgramStatus)
 }

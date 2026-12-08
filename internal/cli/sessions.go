@@ -45,7 +45,7 @@ var sessionsList = command{
 			only = p.ProjectID
 		}
 		archived := c.flag("archived")
-		var list []wire.Session
+		list := []wire.Session{}
 		for _, s := range all {
 			switch {
 			case s.MachineStatus == wire.MachineStatusDeleting, s.ArchivedAt.IsZero() == archived:
@@ -92,6 +92,9 @@ var sessionsShow = command{
 		repos, err := c.api.SessionRepositories(c.ctx, s.SessionID)
 		if err != nil {
 			return err
+		}
+		if repos == nil {
+			repos = []wire.SessionGitRepository{}
 		}
 		env, err := c.api.Environment(c.ctx, api.EnvironmentOwner{Kind: "sessions", ID: s.SessionID})
 		if err != nil {
@@ -377,6 +380,9 @@ var sessionsRepos = command{
 		if err != nil {
 			return err
 		}
+		if repos == nil {
+			repos = []wire.SessionGitRepository{}
+		}
 		var rows [][]string
 		for _, r := range repos {
 			rows = append(rows, []string{r.CanonicalPath, r.Host})
@@ -431,14 +437,21 @@ var sessionsStop = sessionAction("sessions stop SESSION", "stop the agent after 
 		return "Stopping " + sessionName(s) + " after this step.", c.api.Cancel(c.ctx, s.SessionID)
 	})
 
-var sessionsShare = sessionAction("sessions share SESSION", "publish a read-only link to the conversation", "", false,
-	func(c *call, s wire.Session) (string, error) {
+var sessionsShare = command{
+	usage: "sessions share SESSION",
+	about: "publish a read-only link to the conversation",
+	run: func(c *call) error {
+		s, err := c.sessionArg(false)
+		if err != nil {
+			return err
+		}
 		sh, err := c.api.Share(c.ctx, s.SessionID, "")
 		if err != nil {
-			return "", err
+			return err
 		}
-		return sh.URL, nil
-	})
+		return c.say(map[string]string{"session_id": s.SessionID, "url": sh.URL}, "%s", sh.URL)
+	},
+}
 
 // sessionArg is the session the first argument names; live refuses an
 // archived one.
