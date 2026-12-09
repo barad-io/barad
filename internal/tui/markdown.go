@@ -28,7 +28,7 @@ func Markdown(src string, width int) []Line {
 	return r.blocks(doc, width)
 }
 
-var mdParser = goldmark.New(goldmark.WithExtensions(extension.GFM))
+var mdParser = goldmark.New(goldmark.WithExtensions(extension.GFM, mathExtension{}))
 
 type mdRenderer struct{ src []byte }
 
@@ -85,6 +85,9 @@ func (r *mdRenderer) block(n ast.Node, width int) []Line {
 		return r.table(n, width)
 	case *ast.HTMLBlock:
 		return Wrap([]Seg{S(r.lines(n), SMuted)}, width)
+	case *mathBlockNode:
+		formatted := formatTeXUnicode(n.TeX)
+		return ruled(Wrap([]Seg{S(formatted, Fg(CodeType))}, max(8, width-2)), BorderDefault)
 	}
 	return nil
 }
@@ -316,6 +319,9 @@ func (r *mdRenderer) inline(n ast.Node, base lipgloss.Style) []Seg {
 					seg := c.Segments.At(i)
 					segs = append(segs, S(string(seg.Value(r.src)), SMuted))
 				}
+			case *mathInlineNode:
+				formatted := formatTeXUnicode(c.TeX)
+				segs = append(segs, S(formatted, Fg(CodeType)))
 			case *east.TaskCheckBox:
 				box := "☐ "
 				if c.IsChecked {
