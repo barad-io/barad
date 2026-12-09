@@ -16,6 +16,7 @@ import (
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/barad-io/barad/internal/api"
 	"github.com/barad-io/barad/internal/prefs"
@@ -25,9 +26,10 @@ import (
 
 // Options controls how the Barad TUI launches.
 type Options struct {
-	SessionQuery string // attach directly to a matching session ID or name
-	Resume       bool   // attach directly to the last active session
-	Version      string // build version string
+	SessionQuery  string // attach directly to a matching session ID or name
+	Resume        bool   // attach directly to the last active session
+	SingleSession bool   // lock TUI to one session (for embedded tabs like Rex)
+	Version       string // build version string
 }
 
 type app struct {
@@ -74,10 +76,12 @@ type app struct {
 	online              bool
 	status              statusTracker
 	resume              resumeTracker
+	chrome              rexChrome
 
 	// Active session + primary-buffer scrollback state.
 	conv              *conversation
 	sb                scrollbackState
+	resizeGen         uint64
 	lastActiveTurnID  string
 	cancelRequestedOn string
 
@@ -140,6 +144,8 @@ func newApp(client *api.Client, opts Options) *app {
 		envLoading:          map[string]bool{},
 		wsFiles:             map[string][]string{},
 		wsFetchedDirs:       map[string]map[string]bool{},
+		resume:              resumeTracker{singleSession: opts.SingleSession},
+		chrome:              newRexChrome(opts.SingleSession),
 		sb:                  newScrollbackState(),
 		drafts:              map[string]sessionDraft{},
 		sentHistory:         map[string][]string{},
@@ -152,7 +158,7 @@ func newApp(client *api.Client, opts Options) *app {
 		}
 	}
 	applyTheme(resolveTheme(a.prefs.Theme, nil))
-	if opts.SessionQuery == "" && !opts.Resume {
+	if opts.SessionQuery == "" && !opts.Resume && !opts.SingleSession {
 		a.ov = &pickerOverlay{}
 	}
 	return a
@@ -205,6 +211,7 @@ type (
 		gen uint64
 	}
 	flushPendingMsg struct{ gen uint64 }
+	resizeReflowMsg struct{ gen uint64 }
 	altExitedMsg    struct {
 		gen             uint64
 		sessionID       string
@@ -499,7 +506,23 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.Height > 0 {
 			a.h = msg.Height
 		}
+		if a.conv != nil && a.conv.initialized && a.sb.flushedWidth > 0 && a.transcriptWidth() != a.sb.flushedWidth {
+			a.resizeGen++
+			gen := a.resizeGen
+			return a, tea.Tick(80*time.Millisecond, func(time.Time) tea.Msg {
+				return resizeReflowMsg{gen: gen}
+			})
+		}
 		return a, nil
+
+	case resizeReflowMsg:
+		if msg.gen != a.resizeGen || a.conv == nil || !a.conv.initialized {
+			return a, nil
+		}
+		if a.sb.flushedWidth == 0 || a.transcriptWidth() == a.sb.flushedWidth {
+			return a, nil
+		}
+		return a, a.sb.scheduleReset(a.conv.id, a.inAltScreen())
 
 	case tea.BackgroundColorMsg:
 		light := !msg.IsDark()
@@ -527,7 +550,7 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				cmds = append(cmds, a.syncConv(a.conv))
 			}
 		}
-		if a.listed && !a.listing && (a.lastListPoll.IsZero() || a.now.Sub(a.lastListPoll) >= listPollInterval) {
+		if !a.opts.SingleSession && a.listed && !a.listing && (a.lastListPoll.IsZero() || a.now.Sub(a.lastListPoll) >= listPollInterval) {
 			for _, s := range a.sessions {
 				if (a.conv == nil || s.SessionID != a.conv.id) && (s.CurrentTurnID != "" || s.HasBackgroundTasks() || s.MachineStatus == wire.MachineStatusHydrating) {
 					a.lastListPoll = a.now
@@ -632,7 +655,7 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			})
 		}
 		// Notify when another (non-attached) session completes, fails, or hits Auth Gate.
-		if wasListed && a.conv != nil {
+		if wasListed && a.conv != nil && !a.opts.SingleSession {
 			a.notifyBackgroundTransitions(prevByID)
 		}
 		// Keep attached session metadata fresh.
@@ -668,6 +691,13 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if target, ok := a.resolveStartupSession(); ok {
 				a.opts.SessionQuery, a.opts.Resume = "", false
 				cmds = append(cmds, a.attachSession(target))
+			} else if a.opts.SingleSession {
+				if a.opts.SessionQuery != "" {
+					a.exit = fmt.Errorf("session %q not found", a.opts.SessionQuery)
+				} else {
+					a.exit = errors.New("no session available to resume")
+				}
+				return a, a.quit()
 			} else {
 				if a.opts.SessionQuery != "" {
 					a.flash(fmt.Sprintf("No session matching %q — pick one below", a.opts.SessionQuery), true)
@@ -677,6 +707,9 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 		if c := a.status.emit(a.conv); c != nil {
+			cmds = append(cmds, c)
+		}
+		if c := a.chrome.sync(a.conv); c != nil {
 			cmds = append(cmds, c)
 		}
 		return a, tea.Batch(cmds...)
@@ -726,6 +759,9 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if c := a.status.emit(a.conv); c != nil {
 			cmds = append(cmds, c)
 		}
+		if c := a.chrome.sync(a.conv); c != nil {
+			cmds = append(cmds, c)
+		}
 		return a, tea.Batch(cmds...)
 
 	case olderMsg:
@@ -765,8 +801,9 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// Print the newly loaded older blocks to scrollback cleanly.
 			var lines []string
 			lines = append(lines, Line{S("── Earlier history ──", SFaint)}.Paint(nil, 0))
+			olderW := a.transcriptWidth()
 			for _, b := range newlyLoaded {
-				lines = append(lines, renderExchange(a.conv, b.ex, a.w, a.prefs.Work, a.frame, a.now, a.cancelRequestedOn)...)
+				lines = append(lines, renderExchange(a.conv, b.ex, olderW, a.prefs.Work, a.frame, a.now, a.cancelRequestedOn)...)
 				lines = append(lines, "")
 			}
 			return a, a.sb.queuePrint(lines, a.h)
@@ -1054,6 +1091,9 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		var cmds []tea.Cmd
 		if msg.session != nil && a.conv != nil && a.conv.id == msg.session.SessionID {
 			a.conv.session = *msg.session
+			if c := a.chrome.sync(a.conv); c != nil {
+				cmds = append(cmds, c)
+			}
 			if lo, ok := a.ov.(*listOverlay); ok && strings.HasPrefix(lo.title, "Session settings") {
 				sel := lo.sel
 				next := a.buildSettingsOverlay(a.conv.session)
@@ -1077,6 +1117,9 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			a.compSel = 0
 			a.transcript = nil
 			a.sb = newScrollbackState()
+			if a.opts.SingleSession {
+				return a, a.quit()
+			}
 			a.ov = &pickerOverlay{}
 			cmds = append(cmds, clearTerminalScrollback(), a.status.clear(), a.resume.clear())
 		}
@@ -1138,8 +1181,11 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 func (a *app) handleKey(k tea.KeyPressMsg) tea.Cmd {
 	ks := k.String()
-	// Global Ctrl+P opens fuzzy session picker (except when already inside picker).
+	// Global Ctrl+P opens fuzzy session picker (disabled in single-session mode).
 	if ks == "ctrl+p" {
+		if a.opts.SingleSession {
+			return nil
+		}
 		if a.transcript != nil {
 			flush := a.exitTranscriptPager()
 			return tea.Batch(flush, a.openPicker(""))
@@ -1274,6 +1320,9 @@ func (a *app) handleKey(k tea.KeyPressMsg) tea.Cmd {
 			}
 		}
 		if a.conv == nil {
+			if a.opts.SingleSession {
+				return nil
+			}
 			return a.openPicker("")
 		}
 		if !a.conv.session.ArchivedAt.IsZero() || a.conv.session.MachineStatus == wire.MachineStatusArchived {
@@ -1342,6 +1391,7 @@ func (a *app) View() tea.View {
 			// Render every block not yet committed to primary scrollback.
 			blocks := a.conv.blocks()
 			hasPrinted := a.sb.headerPrinted || len(a.sb.committed) > 0
+			tw := a.transcriptWidth()
 			for _, b := range blocks {
 				if a.sb.committed[b.key] {
 					continue
@@ -1349,7 +1399,7 @@ func (a *app) View() tea.View {
 				if hasPrinted || len(sections) > 0 {
 					sections = append(sections, "")
 				}
-				rendered := renderExchange(a.conv, b.ex, w, a.prefs.Work, a.frame, a.now, a.cancelRequestedOn)
+				rendered := renderExchange(a.conv, b.ex, tw, a.prefs.Work, a.frame, a.now, a.cancelRequestedOn)
 				sections = append(sections, rendered...)
 			}
 			// Auth Gate / legacy notices.
@@ -1418,6 +1468,13 @@ func (a *app) windowTitle() string {
 
 // ---------------------------------------------------------------- primary-buffer flushing
 
+// transcriptWidth leaves a 2-column right margin so Bubble Tea's primary-buffer
+// insertAbove (which emits ESC[K after each line) never hits VT100 pending-wrap
+// at the final column and erases the rightmost character.
+func (a *app) transcriptWidth() int {
+	return max(a.w-2, 28)
+}
+
 // flushCommitted prints newly settled immutable blocks ONCE into the terminal's
 // native primary scrollback via tea.Println so native scroll, selection, and
 // copy work seamlessly. Walking in chronological order and stopping at the first
@@ -1426,25 +1483,28 @@ func (a *app) flushCommitted() tea.Cmd {
 	if a.conv == nil || !a.conv.initialized || !a.sb.canFlush(a.inAltScreen()) {
 		return nil
 	}
+	w := a.transcriptWidth()
 	var lines []string
 	if !a.sb.headerPrinted {
 		a.sb.headerPrinted = true
 		s := a.conv.session
 		mark, mc := harnessMark(s.HarnessID())
+		suffix := " · " + harnessLabel(s.HarnessID()) + "/" + a.displayModel(s)
+		chromeW := ansi.StringWidth("── " + mark + " " + suffix + " ──")
+		title := ansi.Truncate(sessionTitle(s), max(8, w-chromeW), "…")
 		head := Line{
 			S("── ", Fg(BorderDefault)),
 			S(mark+" ", Fg(mc)),
-			S(sessionTitle(s), SText.Bold(true)),
-			S(" · "+harnessLabel(s.HarnessID())+"/"+a.displayModel(s), SMuted),
+			S(title, SText.Bold(true)),
+			S(suffix, SMuted),
 			S(" ──", Fg(BorderDefault)),
 		}
 		lines = append(lines, "", head.Paint(nil, 0))
 		if a.conv.hasOlder {
-			lines = append(lines, Line{S("  (earlier history available — press PgUp to scroll back or /tools → o)", SFaint)}.Paint(nil, 0))
+			lines = append(lines, Line{S(ansi.Truncate("  (earlier history available — press PgUp to scroll back or /tools → o)", w, "…"), SFaint)}.Paint(nil, 0))
 		}
 	}
 
-	w := max(a.w, 32)
 	for _, b := range a.conv.blocks() {
 		if a.sb.committed[b.key] {
 			continue
@@ -1459,6 +1519,7 @@ func (a *app) flushCommitted() tea.Cmd {
 	if len(lines) == 0 {
 		return nil
 	}
+	a.sb.flushedWidth = w
 	return a.sb.queuePrint(lines, a.h)
 }
 
@@ -1519,7 +1580,7 @@ func (a *app) attachSession(s wire.Session) tea.Cmd {
 			p.LastSession = s.SessionID
 			p.Read([]wire.Session{s})
 		})
-		return tea.Batch(a.syncConv(a.conv), a.status.emit(a.conv), a.resume.emit(a.conv))
+		return tea.Batch(a.syncConv(a.conv), a.status.emit(a.conv), a.resume.emit(a.conv), a.chrome.sync(a.conv))
 	}
 	prevID := ""
 	prevText := ""
@@ -1542,7 +1603,7 @@ func (a *app) attachSession(s wire.Session) tea.Cmd {
 			p.SetDraft(prevID, prevText)
 		}
 	})
-	cmds := []tea.Cmd{a.syncConv(a.conv), a.status.emit(a.conv), a.resume.emit(a.conv)}
+	cmds := []tea.Cmd{a.syncConv(a.conv), a.status.emit(a.conv), a.resume.emit(a.conv), a.chrome.sync(a.conv)}
 	if resetCmd := a.sb.scheduleReset(s.SessionID, a.inAltScreen()); resetCmd != nil {
 		cmds = append(cmds, resetCmd)
 	}

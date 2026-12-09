@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 
 	"github.com/barad-io/barad/wire"
@@ -106,5 +107,249 @@ func TestOSC7577ResumeProtocolEncodingAndMAC(t *testing.T) {
 	// Second clear is a no-op.
 	if clr2 := rt.clearSeq(); clr2 != "" {
 		t.Fatalf("expected empty second clear, got %q", clr2)
+	}
+}
+
+func TestOSC7577ResumeProtocolSingleSession(t *testing.T) {
+	fixedTime := time.Unix(1795543200, 0)
+	rt := resumeTracker{
+		tokenLoaded:   true,
+		token:         "dummy-token-replace-me",
+		pid:           74877,
+		program:       "barad",
+		singleSession: true,
+		now:           func() time.Time { return fixedTime },
+	}
+	seq := rt.report("session-0123456789abcdef0123456789abcdef")
+	inner := strings.TrimSuffix(strings.TrimPrefix(seq, "\x1b]7577;"), "\x1b\\")
+	idx := strings.LastIndex(inner, ":mac=")
+	if idx < 0 {
+		t.Fatalf("missing :mac= suffix: %q", inner)
+	}
+	body, gotMAC := inner[:idx], inner[idx+5:]
+	wantSum := sha256.Sum256([]byte(body + ":dummy-token-replace-me"))
+	if gotMAC != hex.EncodeToString(wantSum[:]) {
+		t.Fatalf("mac = %s, want %s", gotMAC, hex.EncodeToString(wantSum[:]))
+	}
+	wantArgv := base64.StdEncoding.EncodeToString([]byte("barad")) + "," +
+		base64.StdEncoding.EncodeToString([]byte("--single")) + "," +
+		base64.StdEncoding.EncodeToString([]byte("session-0123456789abcdef0123456789abcdef"))
+	if body != "pid=74877:time=1795543200:argv="+wantArgv {
+		t.Fatalf("unexpected single-session body: %q", body)
+	}
+}
+
+func TestRexChromeSyncAndSanitize(t *testing.T) {
+	if got := sanitizeRexLabel("  hello\t\n\x1bworld  "); got != "hello world" {
+		t.Fatalf("sanitizeRexLabel = %q, want %q", got, "hello world")
+	}
+	if got := sanitizeRexLabel("   \n\t "); got != "barad" {
+		t.Fatalf("empty sanitizeRexLabel = %q, want barad", got)
+	}
+	longUTF8 := strings.Repeat("é", 100) // 200 bytes
+	gotLong := sanitizeRexLabel(longUTF8)
+	if len(gotLong) > maxRexLabelBytes {
+		t.Fatalf("sanitized len = %d > %d", len(gotLong), maxRexLabelBytes)
+	}
+	if gotLong != strings.Repeat("é", maxRexLabelBytes/2) {
+		t.Fatalf("unexpected UTF-8 truncation: len=%d", len(gotLong))
+	}
+
+	var calls []string
+	rc := rexChrome{
+		enabled: true,
+		run: func(title string) error {
+			calls = append(calls, title)
+			return nil
+		},
+	}
+	c := newConversation(wire.Session{SessionID: "ses_1", Name: "Initial Title"})
+	cmd := rc.sync(c)
+	if cmd == nil {
+		t.Fatal("expected initial chrome sync cmd")
+	}
+	cmd()
+	if len(calls) != 1 || calls[0] != "Initial Title" {
+		t.Fatalf("calls = %v, want [Initial Title]", calls)
+	}
+	if dup := rc.sync(c); dup != nil {
+		t.Fatal("expected duplicate title sync to be a no-op")
+	}
+	c.session.Name = "Renamed Title"
+	cmd2 := rc.sync(c)
+	if cmd2 == nil {
+		t.Fatal("expected chrome sync cmd after rename")
+	}
+	cmd2()
+	if len(calls) != 2 || calls[1] != "Renamed Title" {
+		t.Fatalf("calls = %v, want [Initial Title Renamed Title]", calls)
+	}
+}
+
+func TestSingleSessionModeBehavior(t *testing.T) {
+	a, _ := setupApp(t, Options{SessionQuery: "ses_checkout", SingleSession: true})
+	var renamed []string
+	a.chrome = rexChrome{
+		enabled: true,
+		run: func(title string) error {
+			renamed = append(renamed, title)
+			return nil
+		},
+	}
+
+	// Ctrl+P is a no-op in single-session mode.
+	if cmd := a.handleKey(press("ctrl+p")); cmd != nil || a.ov != nil {
+		t.Fatalf("expected ctrl+p no-op in single-session mode, ov=%T", a.ov)
+	}
+
+	// Slash autocomplete hides /sessions and /new.
+	for _, m := range slashMatches("/", true) {
+		if m.name == "/sessions" || m.name == "/new" {
+			t.Fatalf("single-session slashMatches should hide %s", m.name)
+		}
+	}
+
+	// Explicitly running /sessions or /new shows toast and does not open overlays.
+	if _, ok := a.runSlash("/sessions"); !ok || a.ov != nil || !strings.Contains(a.toast, "Single-session") {
+		t.Fatalf("expected /sessions rejection toast, ov=%T toast=%q", a.ov, a.toast)
+	}
+	if _, ok := a.runSlash("/new"); !ok || a.ov != nil || !strings.Contains(a.toast, "Single-session") {
+		t.Fatalf("expected /new rejection toast, ov=%T toast=%q", a.ov, a.toast)
+	}
+
+	// Composer placeholder omits Ctrl+P sessions.
+	var compText strings.Builder
+	for _, l := range a.renderComposer(100) {
+		compText.WriteString(ansi.Strip(l.Paint(nil, 0)))
+	}
+	if strings.Contains(compText.String(), "Ctrl+P") {
+		t.Fatalf("single-session composer should omit Ctrl+P hint: %q", compText.String())
+	}
+
+	// Right-side cross-session badge is hidden even when other sessions are active/unread.
+	a.sessions = append(a.sessions, wire.Session{
+		SessionID:                "ses_other",
+		Name:                     "Other",
+		CurrentTurnID:            "turn_running",
+		LatestTerminalTurnID:     "turn_done",
+		LatestTerminalTurnStatus: wire.TurnStatusCompleted,
+	})
+	if badge := a.otherSessionsBadge(120); len(badge) != 0 {
+		t.Fatalf("expected nil otherSessionsBadge in single-session mode, got %d segs", len(badge))
+	}
+
+	// Session rename via doneMsg triggers rexChrome sync.
+	updated := a.conv.session
+	updated.Name = "Checkout v2"
+	_, cmd := a.Update(doneMsg{session: &updated})
+	runTeaCmd(cmd)
+	if len(renamed) != 1 || renamed[0] != "Checkout v2" {
+		t.Fatalf("renamed = %v, want [Checkout v2]", renamed)
+	}
+
+	// Archiving/deleting (doneMsg{detach: true}) exits cleanly without opening pickerOverlay.
+	_, detachCmd := a.Update(doneMsg{detach: true})
+	if a.ov != nil {
+		t.Fatalf("expected no pickerOverlay on single-session detach, got %T", a.ov)
+	}
+	if detachCmd == nil {
+		t.Fatal("expected quit cmd on single-session detach")
+	}
+
+	// Missing session on startup in single-session mode sets exit error instead of pickerOverlay.
+	a2 := newApp(a.api, Options{SessionQuery: "ses_missing", SingleSession: true})
+	_, missCmd := a2.Update(sessionsMsg{sessions: a.sessions})
+	if a2.ov != nil {
+		t.Fatalf("expected no pickerOverlay when single-session target missing, got %T", a2.ov)
+	}
+	if a2.exit == nil || missCmd == nil {
+		t.Fatalf("expected exit error and quit cmd, exit=%v", a2.exit)
+	}
+}
+
+func runTeaCmd(cmd tea.Cmd) {
+	if cmd == nil {
+		return
+	}
+	msg := cmd()
+	if m, ok := msg.(tea.BatchMsg); ok {
+		for _, c := range m {
+			runTeaCmd(c)
+		}
+	}
+}
+
+func TestWrapIndivisibleInlineCodeAndMaxWidth(t *testing.T) {
+	md := "The full build and test suite passed (`paradematch.jai`, `tools/replay.jai`, `tools/level_hashes.jai`, all 2,000 levels + 48 replays in `board_test`, and `meta_test`).\n\n" +
+		"- TestFlight: Merry Match build `10103` (`VALID`, `IN_BETA_TESTING` for internal testers)\n" +
+		"- Waiting on Mobile Builds run 103 — I'll check `origin/ci-results` as soon as the 4-minute timer fires."
+
+	for _, w := range []int{78, 80, 120, 200} {
+		lines := Markdown(md, w)
+		var joined []string
+		for _, l := range lines {
+			plain := ansi.Strip(l.Paint(nil, 0))
+			if gotW := ansi.StringWidth(plain); gotW > w {
+				t.Fatalf("width %d: line exceeded max width (%d): %q", w, gotW, plain)
+			}
+			trimmed := strings.TrimRight(plain, " ")
+			if strings.HasSuffix(trimmed, " `") || strings.HasSuffix(trimmed, "(`") {
+				t.Fatalf("width %d: orphaned opening backtick at end of line: %q", w, plain)
+			}
+			joined = append(joined, strings.TrimSpace(plain))
+		}
+		all := strings.Join(joined, " ")
+		for _, want := range []string{"`tools/level_hashes.jai`", "`origin/ci-results`", "internal testers", "as soon as the"} {
+			if !strings.Contains(all, want) {
+				t.Fatalf("width %d: missing %q in wrapped output: %q", w, want, all)
+			}
+		}
+	}
+}
+
+func TestWindowSizeReflowsFlushedScrollback(t *testing.T) {
+	a, _ := setupApp(t, Options{SessionQuery: "ses_checkout", SingleSession: true})
+	a.w, a.h = 80, 24
+	a.sb = newScrollbackState()
+
+	// Flush at narrow 80-col width -> transcriptWidth = 78.
+	if cmd := a.flushCommitted(); cmd == nil {
+		t.Fatal("expected initial flush cmd")
+	}
+	if a.sb.flushedWidth != 78 {
+		t.Fatalf("flushedWidth = %d, want 78", a.sb.flushedWidth)
+	}
+
+	// Height-only change should not schedule reflow.
+	_, hCmd := a.Update(tea.WindowSizeMsg{Width: 80, Height: 36})
+	if hCmd != nil {
+		t.Fatal("expected no reflow on height-only resize")
+	}
+
+	// Width change (80 -> 200) schedules debounced reflow.
+	_, wCmd := a.Update(tea.WindowSizeMsg{Width: 200, Height: 36})
+	if wCmd == nil {
+		t.Fatal("expected debounce cmd on width resize")
+	}
+	if a.w != 200 || a.h != 36 {
+		t.Fatalf("size = %dx%d, want 200x36", a.w, a.h)
+	}
+
+	// Firing resizeReflowMsg clears scrollback and resets flushed state.
+	_, resetCmd := a.Update(resizeReflowMsg{gen: a.resizeGen})
+	if resetCmd == nil {
+		t.Fatal("expected scheduleReset cmd from resizeReflowMsg")
+	}
+	if !a.sb.isClearing() || a.sb.flushedWidth != 0 || len(a.sb.committed) != 0 {
+		t.Fatalf("expected clearing state after resizeReflowMsg, phase=%v flushedWidth=%d committed=%d", a.sb.phase, a.sb.flushedWidth, len(a.sb.committed))
+	}
+
+	// Completing scrollback clear immediately re-flushes at 198 cols (200 - 2).
+	_, reflushedCmd := a.Update(scrollbackClearedMsg{id: a.conv.id, gen: a.sb.gen})
+	if reflushedCmd == nil {
+		t.Fatal("expected re-flush cmd after scrollbackClearedMsg")
+	}
+	if a.sb.flushedWidth != 198 {
+		t.Fatalf("reflushedWidth = %d, want 198", a.sb.flushedWidth)
 	}
 }

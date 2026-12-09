@@ -23,6 +23,7 @@ type resumeTracker struct {
 	tokenLoaded   bool
 	pid           int
 	program       string
+	singleSession bool
 	now           func() time.Time
 	lastSessionID string
 	lastTime      int64
@@ -86,8 +87,12 @@ func (rt *resumeTracker) report(sessionID string) string {
 	if sessionID == rt.lastSessionID {
 		return ""
 	}
-	argv := base64.StdEncoding.EncodeToString([]byte(rt.program)) + "," +
-		base64.StdEncoding.EncodeToString([]byte(sessionID))
+	parts := []string{base64.StdEncoding.EncodeToString([]byte(rt.program))}
+	if rt.singleSession {
+		parts = append(parts, base64.StdEncoding.EncodeToString([]byte("--single")))
+	}
+	parts = append(parts, base64.StdEncoding.EncodeToString([]byte(sessionID)))
+	argv := strings.Join(parts, ",")
 	body := fmt.Sprintf("pid=%d:time=%d:argv=%s", rt.pid, rt.nextTime(), argv)
 	rt.lastSessionID = sessionID
 	return rt.sign(body)

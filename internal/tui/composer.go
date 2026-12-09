@@ -43,14 +43,21 @@ var slashCommands = []slashCmd{
 	{name: "/quit", aliases: []string{"/exit", "/q"}, hint: "Exit barad", run: func(a *app, _ string) tea.Cmd { return a.quit() }},
 }
 
+func isSessionSwitchCommand(name string) bool {
+	return name == "/sessions" || name == "/s" || name == "/new" || name == "/n"
+}
+
 // slashMatches returns commands matching a composer prefix like "/mo" or "/".
-func slashMatches(input string) []slashCmd {
+func slashMatches(input string, singleSession bool) []slashCmd {
 	if !strings.HasPrefix(input, "/") || strings.ContainsAny(input, " \n\t") {
 		return nil
 	}
 	q := strings.ToLower(input)
 	var out []slashCmd
 	for _, cmd := range slashCommands {
+		if singleSession && isSessionSwitchCommand(cmd.name) {
+			continue
+		}
 		if strings.HasPrefix(cmd.name, q) || Fuzzy(strings.TrimPrefix(q, "/"), strings.TrimPrefix(cmd.name, "/")) {
 			out = append(out, cmd)
 			continue
@@ -73,6 +80,12 @@ func (a *app) runSlash(raw string) (tea.Cmd, bool) {
 	}
 	name, arg, _ := strings.Cut(trimmed, " ")
 	name = strings.ToLower(name)
+	if a.opts.SingleSession && isSessionSwitchCommand(name) {
+		a.comp.Reset()
+		a.compSel = 0
+		a.flash("Single-session mode — switch or create sessions from your terminal", false)
+		return nil, true
+	}
 	for _, cmd := range slashCommands {
 		if cmd.name == name {
 			a.comp.Reset()
@@ -89,7 +102,7 @@ func (a *app) runSlash(raw string) (tea.Cmd, bool) {
 	}
 	// If single unambiguous prefix match and no arg, run it.
 	if arg == "" {
-		if m := slashMatches(name); len(m) == 1 {
+		if m := slashMatches(name, a.opts.SingleSession); len(m) == 1 {
 			a.comp.Reset()
 			a.compSel = 0
 			return m[0].run(a, ""), true
@@ -126,7 +139,7 @@ type completionItem struct {
 
 func (a *app) completions() []completionItem {
 	val := a.comp.Value()
-	if matches := slashMatches(val); len(matches) > 0 {
+	if matches := slashMatches(val, a.opts.SingleSession); len(matches) > 0 {
 		out := make([]completionItem, 0, min(len(matches), 8))
 		for _, cmd := range matches {
 			c := cmd
@@ -352,13 +365,26 @@ func (a *app) renderComposer(w int) []Line {
 	}
 
 	placeholder := "Message agent… (/ for commands, @ for files, Ctrl+P sessions)"
-	if w < 62 {
+	if a.opts.SingleSession {
+		placeholder = "Message agent… (/ for commands, @ for files)"
+		if w < 62 {
+			placeholder = "Message… (/ cmds, @ files)"
+		}
+	} else if w < 62 {
 		placeholder = "Message… (/ cmds, Ctrl+P sessions)"
 	}
 	if a.conv == nil {
-		placeholder = "Select a session with /sessions or /new"
+		if a.opts.SingleSession {
+			placeholder = "Loading session…"
+		} else {
+			placeholder = "Select a session with /sessions or /new"
+		}
 	} else if !a.conv.session.ArchivedAt.IsZero() || a.conv.session.MachineStatus == wire.MachineStatusArchived {
-		placeholder = "Archived (read-only) · /continue to fork · /sessions to switch"
+		if a.opts.SingleSession {
+			placeholder = "Archived (read-only) · /continue to fork"
+		} else {
+			placeholder = "Archived (read-only) · /continue to fork · /sessions to switch"
+		}
 	} else if !a.conv.session.IsV2() {
 		placeholder = "Legacy read-only session · run /continue to continue in v2"
 	} else if a.conv.session.CurrentTurnID != "" {
@@ -418,6 +444,9 @@ func (a *app) otherSessionsSummary() (needs, alerts, running int) {
 // otherSessionsBadge renders a compact notification segment for the status bar
 // when background sessions have unread updates, alerts, or active turns.
 func (a *app) otherSessionsBadge(w int) Line {
+	if a.opts.SingleSession {
+		return nil
+	}
 	needs, alerts, running := a.otherSessionsSummary()
 	var out Line
 	if needs > 0 {
@@ -482,7 +511,11 @@ func (a *app) renderFooter(w int) Line {
 		right = append(right, S(word, SWarn))
 	}
 	if a.conv == nil {
-		left := Line{S("barad", SAccent.Bold(true)), S(" · ", SFaint), S("/sessions · /new · /quit", SFaint)}
+		hint := "/sessions · /new · /quit"
+		if a.opts.SingleSession {
+			hint = "loading session…"
+		}
+		left := Line{S("barad", SAccent.Bold(true)), S(" · ", SFaint), S(hint, SFaint)}
 		if len(right) > 0 {
 			return spread(left, right, w)
 		}

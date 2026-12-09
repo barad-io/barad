@@ -31,6 +31,7 @@ type scrollbackState struct {
 	pending         []string
 	committed       map[string]bool
 	headerPrinted   bool
+	flushedWidth    int
 }
 
 func newScrollbackState() scrollbackState {
@@ -63,6 +64,7 @@ func (sb *scrollbackState) clearPending() {
 func (sb *scrollbackState) scheduleReset(sid string, inAlt bool) tea.Cmd {
 	sb.committed = map[string]bool{}
 	sb.headerPrinted = false
+	sb.flushedWidth = 0
 	sb.pending = nil
 	sb.gen++
 	if inAlt || sb.wasAlt {

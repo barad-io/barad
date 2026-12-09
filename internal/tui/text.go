@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
+	"unicode/utf8"
 
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
@@ -68,7 +69,9 @@ func (l Line) Paint(bg color.Color, width int) string {
 	return b.String()
 }
 
-// Wrap word-wraps segments to width, preserving each word's style.
+// Wrap word-wraps segments to width, preserving each word's style and keeping
+// adjacent non-space segments (such as inline code backticks and punctuation)
+// together as indivisible words.
 func Wrap(segs []Seg, width int) []Line {
 	width = max(width, 1)
 	var lines []Line
@@ -78,39 +81,93 @@ func Wrap(segs []Seg, width int) []Line {
 		lines = append(lines, cur)
 		cur, curW = nil, 0
 	}
-	for _, s := range segs {
-		for pi, part := range strings.Split(s.Text, "\n") {
-			if pi > 0 {
-				flush()
-			}
-			for _, tok := range splitKeepSpaces(part) {
-				w := ansi.StringWidth(tok)
-				if tok == " " && curW == 0 {
-					continue
-				}
-				if curW+w > width && curW > 0 {
+	wrapFlush := func() {
+		for len(cur) > 0 && cur[len(cur)-1].Text == " " {
+			cur = cur[:len(cur)-1]
+		}
+		flush()
+	}
+
+	var word []Seg
+	wordW := 0
+	emitWord := func() {
+		if len(word) == 0 {
+			return
+		}
+		if curW+wordW <= width {
+			cur = append(cur, word...)
+			curW += wordW
+			word, wordW = nil, 0
+			return
+		}
+		if curW > 0 {
+			wrapFlush()
+		}
+		if wordW <= width {
+			cur = append(cur, word...)
+			curW = wordW
+			word, wordW = nil, 0
+			return
+		}
+		for _, ws := range word {
+			txt := ws.Text
+			for txt != "" {
+				room := width - curW
+				if room <= 0 {
 					flush()
-					if tok == " " {
+					room = width
+				}
+				if tw := ansi.StringWidth(txt); tw <= room {
+					cur = append(cur, Seg{txt, ws.Style})
+					curW += tw
+					break
+				}
+				head := ansi.Truncate(txt, room, "")
+				if head == "" {
+					if curW > 0 {
+						flush()
 						continue
 					}
+					_, sz := utf8.DecodeRuneInString(txt)
+					head = txt[:sz]
 				}
-				for w > width {
-					head := ansi.Truncate(tok, width, "")
-					if head == "" {
-						break
-					}
-					cur = append(cur, Seg{head, s.Style})
+				cur = append(cur, Seg{head, ws.Style})
+				curW += ansi.StringWidth(head)
+				txt = txt[len(head):]
+				if txt != "" {
 					flush()
-					tok = tok[len(head):]
-					w = ansi.StringWidth(tok)
-				}
-				if tok != "" {
-					cur = append(cur, Seg{tok, s.Style})
-					curW += w
 				}
 			}
 		}
+		word, wordW = nil, 0
 	}
+
+	for _, s := range segs {
+		for pi, part := range strings.Split(s.Text, "\n") {
+			if pi > 0 {
+				emitWord()
+				flush()
+			}
+			for _, tok := range splitKeepSpaces(part) {
+				if tok == " " {
+					emitWord()
+					if curW == 0 {
+						continue
+					}
+					if curW+1 > width {
+						wrapFlush()
+						continue
+					}
+					cur = append(cur, Seg{" ", s.Style})
+					curW++
+					continue
+				}
+				word = append(word, Seg{tok, s.Style})
+				wordW += ansi.StringWidth(tok)
+			}
+		}
+	}
+	emitWord()
 	if len(cur) > 0 || len(lines) == 0 {
 		flush()
 	}

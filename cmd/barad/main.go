@@ -49,6 +49,23 @@ func run(args []string) error {
 	if err != nil {
 		return err
 	}
+	singleFlag := false
+	if len(args) > 0 && args[0] == "--single" {
+		singleFlag = true
+		args = args[1:]
+	}
+	if singleFlag {
+		if len(args) == 0 {
+			return errors.New("--single requires a session (usage: barad --single SESSION)")
+		}
+		if args[0] == "-r" || args[0] == "--resume" {
+			return runTUI(client, tui.Options{Resume: true, SingleSession: true})
+		}
+		if strings.HasPrefix(args[0], "-") {
+			return fmt.Errorf("unknown flag %q; usage: barad --single SESSION", args[0])
+		}
+		return runTUI(client, tui.Options{SessionQuery: strings.Join(args, " "), SingleSession: true})
+	}
 	command := ""
 	if len(args) > 0 {
 		command = args[0]
@@ -74,14 +91,15 @@ func run(args []string) error {
 	case "update":
 		return selfUpdate()
 	case "help", "-h", "--help":
-		fmt.Print("usage: barad [SESSION | -r | COMMAND]\n\n" +
-			"  barad               open the fuzzy session picker\n" +
-			"  barad -r, --resume  resume the last session\n" +
-			"  barad SESSION       attach straight into a session's TUI\n" +
-			"  barad login         sign in: approve this computer in your browser\n" +
-			"  barad logout        sign out on this computer\n" +
-			"  barad update        replace barad with its newest release\n" +
-			"  barad version       the release this is\n")
+		fmt.Print("usage: barad [--single SESSION | SESSION | -r | COMMAND]\n\n" +
+			"  barad                    open the fuzzy session picker\n" +
+			"  barad -r, --resume       resume the last session\n" +
+			"  barad SESSION            attach straight into a session's TUI\n" +
+			"  barad --single SESSION   attach locked to one session (for embedded tabs)\n" +
+			"  barad login              sign in: approve this computer in your browser\n" +
+			"  barad logout             sign out on this computer\n" +
+			"  barad update             replace barad with its newest release\n" +
+			"  barad version            the release this is\n")
 		return cli.Help(os.Stdout, "")
 	}
 	if cli.Known(command) {
@@ -105,6 +123,9 @@ func runTUI(client *api.Client, opts tui.Options) error {
 		if err := login(client); err != nil {
 			return err
 		}
+	}
+	if os.Getenv("BARAD_SINGLE_SESSION") == "1" && (opts.SessionQuery != "" || opts.Resume) {
+		opts.SingleSession = true
 	}
 	opts.Version = version
 	return tui.Run(client, opts)
