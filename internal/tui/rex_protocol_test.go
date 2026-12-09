@@ -156,14 +156,19 @@ func TestRexChromeSyncAndSanitize(t *testing.T) {
 	}
 
 	var calls []string
+	var moves []string
 	rc := rexChrome{
 		enabled: true,
 		run: func(title string) error {
 			calls = append(calls, title)
 			return nil
 		},
+		move: func(sessionID string) error {
+			moves = append(moves, sessionID)
+			return nil
+		},
 	}
-	c := newConversation(wire.Session{SessionID: "ses_1", Name: "Initial Title"})
+	c := newConversation(wire.Session{SessionID: "ses_1", Name: "Initial Title", ProjectID: "proj_a"})
 	cmd := rc.sync(c)
 	if cmd == nil {
 		t.Fatal("expected initial chrome sync cmd")
@@ -172,8 +177,11 @@ func TestRexChromeSyncAndSanitize(t *testing.T) {
 	if len(calls) != 1 || calls[0] != "Initial Title" {
 		t.Fatalf("calls = %v, want [Initial Title]", calls)
 	}
+	if len(moves) != 0 {
+		t.Fatalf("expected no move on initial attach, got %v", moves)
+	}
 	if dup := rc.sync(c); dup != nil {
-		t.Fatal("expected duplicate title sync to be a no-op")
+		t.Fatal("expected duplicate title+project sync to be a no-op")
 	}
 	c.session.Name = "Renamed Title"
 	cmd2 := rc.sync(c)
@@ -183,6 +191,21 @@ func TestRexChromeSyncAndSanitize(t *testing.T) {
 	cmd2()
 	if len(calls) != 2 || calls[1] != "Renamed Title" {
 		t.Fatalf("calls = %v, want [Initial Title Renamed Title]", calls)
+	}
+	if len(moves) != 0 {
+		t.Fatalf("expected no move on rename-only change, got %v", moves)
+	}
+	c.session.ProjectID = "proj_b"
+	cmd3 := rc.sync(c)
+	if cmd3 == nil {
+		t.Fatal("expected chrome sync cmd after project change")
+	}
+	cmd3()
+	if len(moves) != 1 || moves[0] != "ses_1" {
+		t.Fatalf("moves = %v, want [ses_1]", moves)
+	}
+	if dup2 := rc.sync(c); dup2 != nil {
+		t.Fatal("expected duplicate post-move sync to be a no-op")
 	}
 }
 

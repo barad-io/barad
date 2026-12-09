@@ -14,12 +14,14 @@ import (
 
 const maxRexLabelBytes = 128
 
-// rexChrome keeps the enclosing Rex window's label synced with the attached
-// Barad session title when running in single-session embedded mode.
+// rexChrome keeps the enclosing Rex window's label and project section synced
+// with the attached Barad session when running in single-session embedded mode.
 type rexChrome struct {
-	enabled   bool
-	lastTitle string
-	run       func(title string) error
+	enabled       bool
+	lastTitle     string
+	lastProjectID string
+	run           func(title string) error
+	move          func(sessionID string) error
 }
 
 func newRexChrome(singleSession bool) rexChrome {
@@ -36,6 +38,11 @@ func newRexChrome(singleSession bool) rexChrome {
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
 			return exec.CommandContext(ctx, bin, "window", "rename", "--", title).Run()
+		},
+		move: func(sessionID string) error {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			return exec.CommandContext(ctx, bin, "do", "barad_switch", "session="+sessionID, "focus=false").Run()
 		},
 	}
 }
@@ -86,19 +93,44 @@ func sanitizeRexLabel(raw string) string {
 }
 
 // sync emits a non-blocking tea.Cmd that renames the enclosing Rex window
-// whenever the attached session's display title changes.
+// whenever the session title changes, and reconciles its Rex project section
+// whenever the session's project changes after initial attach.
 func (rc *rexChrome) sync(c *conversation) tea.Cmd {
-	if !rc.enabled || rc.run == nil || c == nil || c.session.SessionID == "" {
+	if !rc.enabled || c == nil || c.session.SessionID == "" {
 		return nil
 	}
 	title := sanitizeRexLabel(sessionTitle(c.session))
-	if title == "" || title == rc.lastTitle {
+	pid := projectOfSession(c.session)
+
+	var needRename bool
+	if rc.run != nil && title != "" && title != rc.lastTitle {
+		rc.lastTitle = title
+		needRename = true
+	}
+
+	var needMove bool
+	if rc.lastProjectID == "" {
+		rc.lastProjectID = pid
+	} else if pid != rc.lastProjectID {
+		rc.lastProjectID = pid
+		if rc.move != nil {
+			needMove = true
+		}
+	}
+
+	if !needRename && !needMove {
 		return nil
 	}
-	rc.lastTitle = title
+	sid := c.session.SessionID
 	run := rc.run
+	move := rc.move
 	return func() tea.Msg {
-		_ = run(title)
+		if needMove {
+			_ = move(sid)
+		}
+		if needRename {
+			_ = run(title)
+		}
 		return nil
 	}
 }

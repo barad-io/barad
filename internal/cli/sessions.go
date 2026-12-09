@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/barad-io/barad/internal/api"
@@ -15,30 +16,54 @@ import (
 )
 
 var sessionsList = command{
-	usage: "sessions [list] [--project P] [--unread] [--archived]",
+	usage: "sessions [list] [--project P] [--unread] [--archived] [--with-projects]",
 	about: "your sessions, what needs you first, as the app lists them",
 	flags: func(fs *flag.FlagSet, c *call) {
 		strFlag(fs, c, "project", "only this project's")
 		boolFlag(fs, c, "unread", "only those with a reply you have not read")
 		boolFlag(fs, c, "archived", "the archived ones instead, newest first")
+		boolFlag(fs, c, "with-projects", "include open projects alongside sessions in --json output")
 	},
 	run: func(c *call) error {
-		all, err := c.api.Sessions(c.ctx)
-		if err != nil {
-			return err
+		var (
+			all      []wire.Session
+			projects []wire.Project
+			sessErr  error
+			projErr  error
+			wg       sync.WaitGroup
+		)
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			all, sessErr = c.api.Sessions(c.ctx)
+		}()
+		go func() {
+			defer wg.Done()
+			projects, projErr = c.api.Projects(c.ctx)
+		}()
+		wg.Wait()
+		if sessErr != nil {
+			return sessErr
+		}
+		if projErr != nil {
+			return projErr
 		}
 		read := c.reviewed(all)
-		projects, err := c.api.Projects(c.ctx)
-		if err != nil {
-			return err
-		}
+		openProjects := []wire.Project{}
 		names := map[string]string{wire.DefaultProjectID: wire.DefaultProjectName}
 		for _, p := range projects {
 			names[p.ProjectID] = p.Name
+			if p.ClosingAt.IsZero() {
+				openProjects = append(openProjects, p)
+			}
 		}
 		only := ""
 		if q := c.str("project"); q != "" {
-			p, err := c.project(q)
+			candidates := openProjects
+			if !hasDefault(candidates) {
+				candidates = append([]wire.Project{{ProjectID: wire.DefaultProjectID, Name: wire.DefaultProjectName}}, candidates...)
+			}
+			p, err := pick("project", q, candidates, func(p wire.Project) string { return p.ProjectID }, func(p wire.Project) string { return p.Name })
 			if err != nil {
 				return err
 			}
@@ -65,6 +90,12 @@ var sessionsList = command{
 			}
 			return activity(list[i]).After(activity(list[j]))
 		})
+		if c.asJSON && c.flag("with-projects") {
+			return c.json(map[string]any{
+				"sessions": list,
+				"projects": openProjects,
+			})
+		}
 		var rows [][]string
 		for _, s := range list {
 			word, when := api.StandingOf(s, read[s.SessionID], false).Word, ago(activity(s))

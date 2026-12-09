@@ -205,6 +205,20 @@ func TestStartingWorkingWithAndEndingSessions(t *testing.T) {
 	if got := strings.TrimSpace(b.ok("sessions", "list", "--project", "ops", "--unread", "--json")); got != "[]" {
 		t.Fatalf("empty sessions list --json = %q, want []", got)
 	}
+	var bundled struct {
+		Sessions []struct {
+			SessionID string `json:"session_id"`
+		} `json:"sessions"`
+		Projects []struct {
+			ProjectID string `json:"project_id"`
+		} `json:"projects"`
+	}
+	if err := json.Unmarshal([]byte(b.ok("sessions", "list", "--with-projects", "--json")), &bundled); err != nil {
+		t.Fatalf("sessions list --with-projects --json unmarshal: %v", err)
+	}
+	if len(bundled.Sessions) == 0 || len(bundled.Projects) == 0 {
+		t.Fatalf("expected non-empty sessions and projects in bundled output, got %+v", bundled)
+	}
 	b.ok("sessions", "archive", "search", "--yes")
 	b.ok("sessions", "delete", "guide", "--yes")
 	if out := b.ok("sessions"); strings.Contains(out, "Profile the search API") || strings.Contains(out, "onboarding") {
