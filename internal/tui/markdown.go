@@ -133,7 +133,7 @@ func (r *mdRenderer) list(n *ast.List, width int) []Line {
 		// A task list item starts with its check box.
 		var body []Line
 		for c := item.FirstChild(); c != nil; c = c.NextSibling() {
-			block := r.block(c, width-indent)
+			block := r.block(c, max(8, width-indent))
 			if len(block) == 0 {
 				continue
 			}

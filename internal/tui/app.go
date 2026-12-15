@@ -775,7 +775,7 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		var oldLines int
 		if a.transcript != nil {
-			oldLines = len(a.transcript.lines(a, max(a.w, 32)))
+			oldLines = len(a.transcript.lines(a))
 		}
 		beforeKeys := make(map[string]bool, len(a.conv.blocks()))
 		for _, b := range a.conv.blocks() {
@@ -792,7 +792,7 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if len(newlyLoaded) > 0 {
 			a.flash("Loaded earlier history", false)
 			if a.transcript != nil {
-				newLines := len(a.transcript.lines(a, max(a.w, 32)))
+				newLines := len(a.transcript.lines(a))
 				delta := max(0, newLines-oldLines)
 				bodyH := a.transcript.bodyHeight(a.h)
 				a.transcript.scroll = max(0, a.transcript.scroll+delta-max(1, bodyH/2))

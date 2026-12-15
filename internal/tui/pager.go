@@ -33,10 +33,11 @@ func (p *transcriptPager) bodyHeight(termH int) int {
 	return max(4, termH-2)
 }
 
-func (p *transcriptPager) lines(a *app, w int) []string {
+func (p *transcriptPager) lines(a *app) []string {
 	if a.conv == nil {
 		return nil
 	}
+	w := a.transcriptWidth()
 	active := a.conv.session.CurrentTurnID != "" || a.conv.session.HasBackgroundTasks() || a.conv.loadingOlder
 	if p.cacheLines != nil &&
 		p.cacheVer == a.conv.ver &&
@@ -82,8 +83,7 @@ func (a *app) openTranscriptPager() tea.Cmd {
 		return nil
 	}
 	p := &transcriptPager{}
-	w := max(a.w, 32)
-	lines := p.lines(a, w)
+	lines := p.lines(a)
 	bodyH := p.bodyHeight(a.h)
 	maxScroll := max(0, len(lines)-bodyH)
 	// Start scrolled one page up from the bottom so PgUp feels immediate.
@@ -109,8 +109,7 @@ func (a *app) exitTranscriptPager() tea.Cmd {
 }
 
 func (p *transcriptPager) Key(a *app, k tea.KeyPressMsg) tea.Cmd {
-	w := max(a.w, 32)
-	lines := p.lines(a, w)
+	lines := p.lines(a)
 	bodyH := p.bodyHeight(a.h)
 	maxScroll := max(0, len(lines)-bodyH)
 	if p.scroll > maxScroll {
@@ -159,7 +158,7 @@ func (p *transcriptPager) Key(a *app, k tea.KeyPressMsg) tea.Cmd {
 		oldTotal := max(1, len(lines))
 		ratio := float64(p.scroll) / float64(oldTotal)
 		cmd := a.cycleWork()
-		newLines := p.lines(a, w)
+		newLines := p.lines(a)
 		newMax := max(0, len(newLines)-bodyH)
 		p.scroll = min(newMax, max(0, int(ratio*float64(len(newLines)))))
 		return cmd
@@ -170,7 +169,7 @@ func (p *transcriptPager) Key(a *app, k tea.KeyPressMsg) tea.Cmd {
 func (p *transcriptPager) View(a *app, w, h int) string {
 	w = max(w, 32)
 	bodyH := p.bodyHeight(h)
-	lines := p.lines(a, w)
+	lines := p.lines(a)
 	maxScroll := max(0, len(lines)-bodyH)
 	if p.scroll > maxScroll {
 		p.scroll = maxScroll

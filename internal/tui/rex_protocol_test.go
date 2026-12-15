@@ -376,3 +376,40 @@ func TestWindowSizeReflowsFlushedScrollback(t *testing.T) {
 		t.Fatalf("reflushedWidth = %d, want 198", a.sb.flushedWidth)
 	}
 }
+
+func TestTranscriptPagerUsesTranscriptWidthMargin(t *testing.T) {
+	a, _ := setupApp(t, Options{SessionQuery: "ses_checkout", SingleSession: true})
+	a.w, a.h = 254, 24
+
+	// Inject an ordered list whose items would land on column 254 if wrapped at
+	// full terminal width (254) instead of transcriptWidth() (252).
+	text := "1. **No shipped plugin API yet.** T3 Code has two open, unmerged proposals—`#34534` (host extensions in Node) and `#40222` (`DO NOT MERGE` experimental plugin kernel)—and closed `#14793` (external sandbox broker). Nothing like Rex's plugin surface is live on `main` today.\n" +
+		"2. **Product-layer overlap with Barad.** T3 Code already *is* a multi-harness agent control plane (Claude Code, Codex, Grok, Antigravity, Pi, OpenCode, ACP) with its own server, threads, diffs, terminal, preview browser, and mobile app. Driving **Barad** *inside* T3 Code creates double-orchestration."
+	a.conv.merge([]wire.TranscriptItem{{
+		Sequence: 99,
+		Kind:     wire.ItemKindAssistant,
+		TurnID:   "turn_pager",
+		Payload:  []byte(`{"text":` + `"` + strings.ReplaceAll(strings.ReplaceAll(text, `\`, `\\`), "\n", `\n`) + `"}`),
+	}})
+	a.conv.changed()
+
+	p := &transcriptPager{}
+	lines := p.lines(a)
+	if p.cacheW != 252 {
+		t.Fatalf("pager cacheW = %d, want 252 (a.w - 2)", p.cacheW)
+	}
+	var joined []string
+	for i, l := range lines {
+		plain := ansi.Strip(l)
+		if gotW := ansi.StringWidth(plain); gotW > 252 {
+			t.Fatalf("pager line %d exceeded transcriptWidth 252 (%d): %q", i, gotW, plain)
+		}
+		joined = append(joined, strings.TrimSpace(plain))
+	}
+	all := strings.Join(joined, " ")
+	for _, want := range []string{"live on `main` today.", "Driving Barad inside T3 Code"} {
+		if !strings.Contains(all, want) {
+			t.Fatalf("pager output missing %q: %q", want, all)
+		}
+	}
+}
