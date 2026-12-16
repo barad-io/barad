@@ -1,7 +1,6 @@
 package fakeapi
 
 import (
-	"archive/zip"
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
@@ -45,18 +44,19 @@ func decodeTermFrame(frame []byte) (byte, []byte, error) {
 // source control, billing, and a session's files and terminal.
 
 type account struct {
-	Providers []wire.ProviderView
-	Sources   []wire.AccountResource
-	GitHub    wire.GitHubAccount
-	Git       wire.GitSettings
-	Billing   wire.BillingAccount
-	History   []wire.BillingEntry
-	Bought    []int64           // cents, at each checkout
-	Password  string            // the account's password, for ChangePassword
-	Activity  []string          // the sessions activity was reported for, in order
-	Flows     map[string]*flow  // provider sign-ins, by flow ID
-	Objects   map[string][]byte // what a command left, or an upload brought, by key
-	tickets   map[string]bool   // unused terminal tickets
+	Providers    []wire.ProviderView
+	Sources      []wire.AccountResource
+	GitHub       wire.GitHubAccount
+	Git          wire.GitSettings
+	Billing      wire.BillingAccount
+	History      []wire.BillingEntry
+	Bought       []int64           // cents, at each checkout
+	Password     string            // the account's password, for ChangePassword
+	Activity     []string          // the sessions activity was reported for, in order
+	Flows        map[string]*flow  // provider sign-ins, by flow ID
+	fileTickets  map[string]string // unused files relay tickets -> session ID
+	fileSessions map[string]string // active files relay bearer tokens -> session ID
+	tickets      map[string]bool   // unused terminal tickets
 }
 
 type flow struct {
@@ -84,7 +84,7 @@ func (f *API) seedAccount() {
 		{OperationID: "op_1", Kind: "account_initialized", AmountUSDNanos: 0, EffectiveAt: Start.Add(-30 * 24 * time.Hour)},
 	}
 	f.Password = "correct horse"
-	f.Flows, f.Objects, f.tickets = map[string]*flow{}, map[string][]byte{}, map[string]bool{}
+	f.Flows, f.fileTickets, f.fileSessions, f.tickets = map[string]*flow{}, map[string]string{}, map[string]string{}, map[string]bool{}
 }
 
 func (f *API) provider(id string) *wire.ProviderView {
@@ -223,28 +223,19 @@ func (f *API) serveAccount(w http.ResponseWriter, r *http.Request, parts []strin
 		reply(201, wire.Checkout{PurchaseID: "pur_1", URL: f.Srv.URL + "/pay/pur_1"})
 	case p == "account/billing/history":
 		reply(200, wire.BillingHistory{Entries: f.History})
-	case len(parts) == 3 && parts[0] == "sessions" && parts[2] == "commands":
-		f.command(parts[1], body, reply, fail)
-	case len(parts) == 4 && parts[0] == "sessions" && parts[2] == "commands":
-		var out wire.OwnerCommand
-		if json.Unmarshal(f.Objects["command/"+parts[1]+"/"+parts[3]], &out) != nil {
-			fail(404, "not_found", "no such command")
+	case len(parts) == 3 && parts[0] == "sessions" && parts[2] == "files" && r.Method == http.MethodPost:
+		s := f.Find(parts[1])
+		if s == nil {
+			fail(404, "not_found", "no such session")
 			return true
 		}
-		reply(200, out)
-	case len(parts) == 3 && parts[0] == "sessions" && parts[2] == "file-uploads":
-		var in struct {
-			TransferID string `json:"transfer_id"`
-			Files      []struct {
-				Name string `json:"name"`
-			} `json:"files"`
+		if s.S.MachineStatus != wire.MachineStatusHydrated {
+			fail(409, "files_unavailable", "files access requires an already hydrated session")
+			return true
 		}
-		_ = json.Unmarshal(raw(body), &in)
-		out := wire.FileUploads{Arguments: raw(body)}
-		for i := range in.Files {
-			out.Uploads = append(out.Uploads, wire.PresignedHTTPRequest{Method: "PUT", URL: fmt.Sprintf("%s/object/upload/%s/%d", f.Srv.URL, in.TransferID, i)})
-		}
-		reply(201, out)
+		ticket := fmt.Sprintf("ftkt_%d", len(f.fileTickets)+1)
+		f.fileTickets[ticket] = s.S.SessionID
+		reply(201, wire.FilesTicket{Ticket: ticket, RelayURL: f.Srv.URL + "/files-relay"})
 	case len(parts) == 3 && parts[0] == "sessions" && parts[2] == "terminal":
 		s := f.Find(parts[1])
 		if s.S.MachineStatus != wire.MachineStatusHydrated {
@@ -264,33 +255,74 @@ func (f *API) serveAccount(w http.ResponseWriter, r *http.Request, parts []strin
 	return true
 }
 
-// command runs an owner command against the session's files at once.
-func (f *API) command(id string, body map[string]any, reply func(int, any), fail func(int, string, string)) {
-	s := f.Find(id)
+// filesRelay emulates Jinn's direct SFTP files relay (/files-relay/{sessions,list,raw}).
+func (f *API) filesRelay(w http.ResponseWriter, r *http.Request) {
+	reply := func(status int, v any) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_ = json.NewEncoder(w).Encode(v)
+	}
+	fail := func(status int, code, msg string) {
+		reply(status, map[string]any{"error": map[string]string{"code": code, "message": msg}})
+	}
+	sub := strings.TrimPrefix(r.URL.Path, "/files-relay/")
+	if sub == "sessions" && r.Method == http.MethodPost {
+		var in struct {
+			Ticket string `json:"ticket"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&in)
+		f.Mu.Lock()
+		sid, ok := f.fileTickets[in.Ticket]
+		delete(f.fileTickets, in.Ticket)
+		var token string
+		if ok {
+			token = fmt.Sprintf("fs_%d", len(f.fileSessions)+1)
+			f.fileSessions[token] = sid
+		}
+		f.Mu.Unlock()
+		if !ok {
+			fail(401, "invalid_ticket", "invalid or used files ticket")
+			return
+		}
+		reply(201, map[string]any{"token": token, "idle_seconds": 300})
+		return
+	}
+	token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if token == "" || token == r.Header.Get("Authorization") {
+		fail(401, "session_expired", "files session expired")
+		return
+	}
+	f.Mu.Lock()
+	sid, ok := f.fileSessions[token]
+	if sub == "sessions" && r.Method == http.MethodDelete {
+		delete(f.fileSessions, token)
+		f.Mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if !ok {
+		f.Mu.Unlock()
+		fail(401, "session_expired", "files session expired")
+		return
+	}
+	s := f.Find(sid)
+	if s == nil {
+		f.Mu.Unlock()
+		fail(404, "not_found", "no such session")
+		return
+	}
 	if s.Files == nil {
 		s.Files = map[string][]byte{}
 	}
-	var in struct {
-		OwnerRequestID string          `json:"owner_request_id"`
-		Kind           string          `json:"kind"`
-		Arguments      json.RawMessage `json:"arguments"`
+	relKey := func(p string) string {
+		p = path.Clean("/" + strings.TrimSpace(p))
+		p = strings.TrimPrefix(p, "/workspace")
+		return strings.TrimPrefix(p, "/")
 	}
-	_ = json.Unmarshal(raw(body), &in)
-	var args struct {
-		Path        string   `json:"path"`
-		Offset      int64    `json:"offset"`
-		Length      int64    `json:"length"`
-		Directory   string   `json:"directory"`
-		Files       []string `json:"files"`
-		TransferID  string   `json:"transfer_id"`
-		Destination string   `json:"destination"`
-	}
-	_ = json.Unmarshal(in.Arguments, &args)
-	out := wire.OwnerCommand{OwnerRequestID: in.OwnerRequestID, Kind: in.Kind, Status: "completed"}
-	clean := func(p string) string { return strings.TrimPrefix(path.Clean("/"+p), "/") }
-	switch in.Kind {
-	case "fs_list":
-		dir := clean(args.Path)
+	switch {
+	case sub == "list" && r.Method == http.MethodGet:
+		rawPath := r.URL.Query().Get("path")
+		dir := relKey(rawPath)
 		seen := map[string]wire.FileEntry{}
 		for name, data := range s.Files {
 			rel := name
@@ -300,96 +332,66 @@ func (f *API) command(id string, body map[string]any, reply func(int, any), fail
 				}
 				rel = strings.TrimPrefix(name, dir+"/")
 			}
-			first, rest, nested := strings.Cut(rel, "/")
-			_ = rest
+			first, _, nested := strings.Cut(rel, "/")
 			if nested {
 				seen[first] = wire.FileEntry{Name: first, Type: "directory"}
 			} else {
 				seen[first] = wire.FileEntry{Name: first, Type: "file", Size: int64(len(data))}
 			}
 		}
+		f.Mu.Unlock()
 		if len(seen) == 0 && dir != "" {
-			out.Status, out.Error = "failed", &wire.ErrorInfo{Code: "not_found", Message: args.Path + ": no such directory"}
-			break
+			fail(404, "not_found", rawPath+": no such directory")
+			return
 		}
 		var list wire.FileList
 		for _, e := range seen {
 			list.Entries = append(list.Entries, e)
 		}
 		sort.Slice(list.Entries, func(i, j int) bool { return list.Entries[i].Name < list.Entries[j].Name })
-		out.Result = raw(list)
-	case "fs_read":
-		data, ok := s.Files[clean(args.Path)]
-		if !ok {
-			out.Status, out.Error = "failed", &wire.ErrorInfo{Code: "not_found", Message: args.Path + ": no such file"}
-			break
+		reply(200, list)
+	case sub == "raw" && r.Method == http.MethodGet:
+		rawPath := r.URL.Query().Get("path")
+		data, exists := s.Files[relKey(rawPath)]
+		var buf []byte
+		if exists {
+			buf = slices.Clone(data)
 		}
-		end := min(int64(len(data)), args.Offset+args.Length)
-		chunk := data[min(args.Offset, end):end]
-		key := "read/" + in.OwnerRequestID
-		f.Objects[key] = chunk
-		out.Result = raw(wire.FileRange{Offset: args.Offset, Length: int64(len(chunk)), Size: int64(len(data)), EOF: end == int64(len(data))})
-		out.Download = &wire.OwnerCommandDownload{URL: f.Srv.URL + "/object/" + key, Bytes: int64(len(chunk))}
-	case "fs_download":
-		var b bytes.Buffer
-		zw := zip.NewWriter(&b)
-		for _, name := range args.Files {
-			data, ok := s.Files[clean(path.Join(args.Directory, name))]
-			if !ok {
-				out.Status, out.Error = "failed", &wire.ErrorInfo{Code: "not_found", Message: name + ": no such file"}
-				break
-			}
-			fw, _ := zw.Create(name)
-			_, _ = fw.Write(data)
+		f.Mu.Unlock()
+		if !exists {
+			fail(404, "not_found", rawPath+": no such file")
+			return
 		}
-		_ = zw.Close()
-		key := "zip/" + in.OwnerRequestID
-		f.Objects[key] = b.Bytes()
-		out.Download = &wire.OwnerCommandDownload{URL: f.Srv.URL + "/object/" + key, Filename: "barad-files.zip", Bytes: int64(b.Len())}
-	case "fs_upload":
-		var up struct {
-			TransferID  string `json:"transfer_id"`
-			Destination string `json:"destination"`
-			Files       []struct {
-				Name string `json:"name"`
-			} `json:"files"`
-			Overwrite bool `json:"overwrite"`
+		http.ServeContent(w, r, path.Base(rawPath), time.Time{}, bytes.NewReader(buf))
+	case sub == "raw" && r.Method == http.MethodPut:
+		rawPath := r.URL.Query().Get("path")
+		key := relKey(rawPath)
+		overwrite := r.URL.Query().Get("overwrite") == "1"
+		_, exists := s.Files[key]
+		if exists && !overwrite {
+			f.Mu.Unlock()
+			fail(409, "already_exists", path.Base(rawPath)+" exists")
+			return
 		}
-		_ = json.Unmarshal(in.Arguments, &up)
-		for i, file := range up.Files {
-			name := clean(path.Join(up.Destination, file.Name))
-			if _, exists := s.Files[name]; exists && !up.Overwrite {
-				out.Status, out.Error = "failed", &wire.ErrorInfo{Code: "exists", Message: file.Name + " exists"}
-				break
-			}
-			s.Files[name] = f.Objects[fmt.Sprintf("upload/%s/%d", up.TransferID, i)]
+		f.Mu.Unlock()
+		data, err := io.ReadAll(r.Body)
+		if err != nil {
+			fail(500, "io_error", err.Error())
+			return
 		}
-		out.Result = raw(map[string]any{"files": len(up.Files)})
+		f.Mu.Lock()
+		if _, exists := s.Files[key]; exists && !overwrite {
+			f.Mu.Unlock()
+			fail(409, "already_exists", path.Base(rawPath)+" exists")
+			return
+		}
+		s.Files[key] = data
+		f.Mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
 	default:
-		fail(400, "invalid_kind", "unsupported command kind "+in.Kind)
-		return
+		f.Mu.Unlock()
+		fail(404, "not_found", "no route "+r.URL.Path)
 	}
-	data, _ := json.Marshal(out)
-	f.Objects["command/"+id+"/"+in.OwnerRequestID] = data
-	reply(202, map[string]any{"owner_request_id": in.OwnerRequestID, "status": "queued"})
-}
-
-// objects serves what commands left and takes uploads, as S3 would.
-func (f *API) objects(w http.ResponseWriter, r *http.Request) {
-	key := strings.TrimPrefix(r.URL.Path, "/object/")
-	f.Mu.Lock()
-	defer f.Mu.Unlock()
-	if r.Method == http.MethodPut {
-		data, _ := io.ReadAll(r.Body)
-		f.Objects[key] = data
-		return
-	}
-	data, ok := f.Objects[key]
-	if !ok {
-		http.NotFound(w, r)
-		return
-	}
-	_, _ = w.Write(data)
 }
 
 // relay is Jinn's relay and the run's shell in one: it redeems a ticket once, and the shell

@@ -1,9 +1,6 @@
 package wire
 
-import (
-	"encoding/json"
-	"time"
-)
+import "time"
 
 // The account: provider connections, source control, billing.
 
@@ -105,25 +102,12 @@ type Checkout struct {
 	URL        string `json:"url"`
 }
 
-// Owner commands: what the web app's Files panel asks a session's computer.
+// Direct workspace files via Jinn's SFTP relay.
 
-// OwnerCommand is a command's state; Result's shape is its kind's.
-type OwnerCommand struct {
-	OwnerRequestID string                `json:"owner_request_id"`
-	Kind           string                `json:"kind"`
-	Status         string                `json:"status"` // queued, running, completed, failed, stale
-	Result         json.RawMessage       `json:"result,omitempty"`
-	Error          *ErrorInfo            `json:"error,omitempty"`
-	Download       *OwnerCommandDownload `json:"download,omitempty"`
-}
-
-// OwnerCommandDownload is the object a command left: a file's range, or a
-// zip of files.
-type OwnerCommandDownload struct {
-	URL       string    `json:"url"`
-	Filename  string    `json:"filename"`
-	Bytes     int64     `json:"bytes"`
-	ExpiresAt time.Time `json:"expires_at"`
+// FilesTicket is a single-use ticket for a session's direct files relay.
+type FilesTicket struct {
+	Ticket   string `json:"ticket"`
+	RelayURL string `json:"relay_url"`
 }
 
 // FileEntry is a name in a workspace directory.
@@ -138,25 +122,3 @@ type FileList struct {
 	Entries    []FileEntry `json:"entries"`
 	NextCursor string      `json:"next_cursor,omitempty"`
 }
-
-// FileRange is a range of a file; its bytes are the command's download.
-type FileRange struct {
-	Offset int64 `json:"offset"`
-	Length int64 `json:"length"`
-	Size   int64 `json:"size"`
-	EOF    bool  `json:"eof"`
-}
-
-// FileUploads is a reservation for files to upload: PUT each to its
-// request, then run fs_upload with the arguments.
-type FileUploads struct {
-	Arguments json.RawMessage        `json:"arguments"`
-	Uploads   []PresignedHTTPRequest `json:"uploads"`
-}
-
-// The API's limits on a file transfer.
-const (
-	FileTransferMaximumFiles       = 32
-	FileTransferMaximumBytes int64 = 512 << 20
-	FileReadMaximumBytes     int64 = 16 << 20
-)

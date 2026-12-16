@@ -118,6 +118,11 @@ func Run(client *api.Client, opts Options) error {
 	a := newApp(client, opts)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	defer func() {
+		closeCtx, stop := context.WithTimeout(context.Background(), 2*time.Second)
+		defer stop()
+		client.CloseAllFiles(closeCtx)
+	}()
 	p := tea.NewProgram(a, tea.WithFPS(60))
 	go a.follow(ctx, p)
 	if _, err := p.Run(); err != nil {

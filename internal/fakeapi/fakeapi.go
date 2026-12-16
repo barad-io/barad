@@ -352,8 +352,8 @@ func (f *API) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		reply(200, map[string]any{"AuthenticationResult": map[string]any{"AccessToken": "fake", "IdToken": "fake", "RefreshToken": "fake", "ExpiresIn": 3600}})
 		return
-	case strings.HasPrefix(path, "/object/"):
-		f.objects(w, r)
+	case strings.HasPrefix(path, "/files-relay/"):
+		f.filesRelay(w, r)
 		return
 	case path == "/relay":
 		f.relay(w, r)

@@ -56,6 +56,9 @@ type Client struct {
 	mu        sync.Mutex
 	tokens    Tokens
 	refreshMu sync.Mutex // one token exchange at a time
+
+	filesMu sync.Mutex
+	files   map[string]*filesSession
 }
 
 // ErrSignedOut means there are no usable credentials; run `barad login`.

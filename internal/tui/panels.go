@@ -2,8 +2,8 @@ package tui
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path"
 	"path/filepath"
@@ -585,17 +585,33 @@ func (a *app) openFilesOverlay(dir string) tea.Cmd {
 	return a.fetchFiles(a.conv.id, dir, true)
 }
 
+func workspaceAbsPath(dir string) string {
+	dir = strings.TrimSpace(dir)
+	if dir == "" || dir == "." {
+		return "/workspace"
+	}
+	if strings.HasPrefix(dir, "/") {
+		return path.Clean(dir)
+	}
+	return path.Clean("/workspace/" + dir)
+}
+
 func (a *app) fetchFiles(sessionID, dir string, forOverlay bool) tea.Cmd {
 	return call(func(ctx context.Context) ([]wire.FileEntry, error) {
-		out, err := a.api.Command(ctx, sessionID, randomID("cmd_", 8), "fs_list", map[string]string{"path": dir})
-		if err != nil {
-			return nil, err
+		absDir := workspaceAbsPath(dir)
+		var all []wire.FileEntry
+		cursor := ""
+		for {
+			page, err := a.api.ListFiles(ctx, sessionID, absDir, cursor)
+			if err != nil {
+				return nil, err
+			}
+			all = append(all, page.Entries...)
+			if cursor = page.NextCursor; cursor == "" {
+				break
+			}
 		}
-		var list wire.FileList
-		if err := json.Unmarshal(out.Result, &list); err != nil {
-			return nil, err
-		}
-		return list.Entries, nil
+		return all, nil
 	}, func(entries []wire.FileEntry, err error) tea.Msg {
 		return filesLoadedMsg{sessionID: sessionID, dir: dir, entries: entries, err: err, openOverlay: forOverlay}
 	})
@@ -642,18 +658,19 @@ func (a *app) buildFilesOverlay(sessionID, dir string, entries []wire.FileEntry)
 			ov.items = append(ov.items, listItem{label: entry.Name, value: fmt.Sprintf("%d B", entry.Size), run: func(a *app) tea.Cmd {
 				ov.loading = "Reading " + full + "…"
 				return call(func(ctx context.Context) (string, error) {
-					out, err := a.api.Command(ctx, sessionID, randomID("cmd_", 8), "fs_read", map[string]any{"path": full, "offset": 0, "length": 32768})
+					rc, err := a.api.ReadFile(ctx, sessionID, workspaceAbsPath(full), 32768)
 					if err != nil {
 						return "", err
 					}
-					if out.Download == nil {
-						return "(empty)", nil
-					}
-					var b strings.Builder
-					if err := a.api.Download(ctx, out.Download.URL, &b); err != nil {
+					defer rc.Close()
+					data, err := io.ReadAll(rc)
+					if err != nil {
 						return "", err
 					}
-					return b.String(), nil
+					if len(data) == 0 {
+						return "(empty)", nil
+					}
+					return string(data), nil
 				}, func(content string, err error) tea.Msg {
 					return filePreviewMsg{path: full, content: content, err: err}
 				})

@@ -1,9 +1,7 @@
 package cli
 
 import (
-	"archive/zip"
-	"bytes"
-	"encoding/json"
+	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -12,8 +10,8 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"time"
 
-	"github.com/barad-io/barad/internal/api"
 	"github.com/barad-io/barad/internal/shell"
 	"github.com/barad-io/barad/wire"
 )
@@ -109,14 +107,23 @@ func ExitCode(err error) (code int, say bool) {
 	return 1, true
 }
 
-// workspacePath is a path in the workspace as the commands take it:
-// relative to /workspace, whether or not it is written with it.
+// workspacePath resolves a path argument to an absolute VM path: relative paths
+// (and empty / ".") are under /workspace; absolute paths are cleaned as-is.
 func workspacePath(p string) string {
-	p = strings.TrimPrefix(path.Clean("/"+strings.TrimPrefix(p, "/workspace")), "/")
-	if p == "" {
-		return "."
+	p = strings.TrimSpace(p)
+	if p == "" || p == "." {
+		return "/workspace"
 	}
-	return p
+	if strings.HasPrefix(p, "/") {
+		return path.Clean(p)
+	}
+	return path.Clean("/workspace/" + p)
+}
+
+func (c *call) closeFiles(sessionID string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	c.api.CloseFiles(ctx, sessionID)
 }
 
 // awake is the session the first argument names, its computer awake.
@@ -130,29 +137,22 @@ func (c *call) awake() (wire.Session, error) {
 
 var filesList = command{
 	usage: "files SESSION [PATH]",
-	about: "what is in a directory of a session's workspace (/workspace, or PATH in it)",
+	about: "what is in a directory of a session's workspace (/workspace, or PATH)",
 	run: func(c *call) error {
 		s, err := c.awake()
 		if err != nil {
 			return err
 		}
-		dir := "."
+		defer c.closeFiles(s.SessionID)
+		dir := "/workspace"
 		if len(c.args) > 1 {
 			dir = workspacePath(c.args[1])
 		}
 		var all []wire.FileEntry
 		cursor := ""
 		for {
-			args := map[string]string{"path": dir}
-			if cursor != "" {
-				args["cursor"] = cursor
-			}
-			out, err := c.api.Command(c.ctx, s.SessionID, requestID(), "fs_list", args)
+			page, err := c.api.ListFiles(c.ctx, s.SessionID, dir, cursor)
 			if err != nil {
-				return err
-			}
-			var page wire.FileList
-			if err := json.Unmarshal(out.Result, &page); err != nil {
 				return err
 			}
 			all = append(all, page.Entries...)
@@ -187,31 +187,20 @@ var filesCat = command{
 		if err != nil {
 			return err
 		}
-		for offset := int64(0); ; {
-			out, err := c.api.Command(c.ctx, s.SessionID, requestID(), "fs_read", map[string]any{"path": workspacePath(p), "offset": offset, "length": wire.FileReadMaximumBytes})
-			if err != nil {
-				return err
-			}
-			var r wire.FileRange
-			if err := json.Unmarshal(out.Result, &r); err != nil {
-				return err
-			}
-			if out.Download != nil && r.Length > 0 {
-				if err := c.api.Download(c.ctx, out.Download.URL, c.out); err != nil {
-					return err
-				}
-			}
-			offset += r.Length
-			if r.EOF || r.Length == 0 {
-				return nil
-			}
+		defer c.closeFiles(s.SessionID)
+		rc, err := c.api.ReadFile(c.ctx, s.SessionID, workspacePath(p), 0)
+		if err != nil {
+			return err
 		}
+		defer rc.Close()
+		_, err = io.Copy(c.out, rc)
+		return err
 	},
 }
 
 var filesGet = command{
 	usage: "files get SESSION PATH… [--to DIR]",
-	about: "copy files from a session's workspace here (or to DIR); at most 32 files, 512 MB",
+	about: "copy files from a session's workspace here (or to DIR)",
 	flags: func(fs *flag.FlagSet, c *call) { strFlag(fs, c, "to", "the directory they go to (default: here)") },
 	run: func(c *call) error {
 		s, err := c.awake()
@@ -221,82 +210,44 @@ var filesGet = command{
 		if len(c.args) < 2 {
 			return errors.New("missing the files to get")
 		}
+		defer c.closeFiles(s.SessionID)
 		to := firstNonEmpty(c.str("to"), ".")
-		// One download per directory: the API zips files of one directory.
-		byDir := map[string][]string{}
-		var dirs []string
-		for _, p := range c.args[1:] {
-			p = workspacePath(p)
-			dir, name := path.Split(p)
-			dir = firstNonEmpty(strings.TrimSuffix(dir, "/"), ".")
-			if byDir[dir] == nil {
-				dirs = append(dirs, dir)
-			}
-			byDir[dir] = append(byDir[dir], name)
-		}
 		var got []string
-		for _, dir := range dirs {
-			out, err := c.api.Command(c.ctx, s.SessionID, requestID(), "fs_download", map[string]any{"directory": dir, "files": byDir[dir]})
+		for _, raw := range c.args[1:] {
+			remote := workspacePath(raw)
+			base := path.Base(remote)
+			if !filepath.IsLocal(base) {
+				return fmt.Errorf("unexpected file name %q", raw)
+			}
+			rc, err := c.api.ReadFile(c.ctx, s.SessionID, remote, 0)
 			if err != nil {
 				return err
 			}
-			if out.Download == nil {
-				return errors.New("the download is unavailable")
-			}
-			var zipped bytes.Buffer
-			if err := c.api.Download(c.ctx, out.Download.URL, &zipped); err != nil {
+			target := filepath.Join(to, base)
+			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+				rc.Close()
 				return err
 			}
-			names, err := unzip(zipped.Bytes(), to)
+			dst, err := os.Create(target)
+			if err == nil {
+				_, err = io.Copy(dst, rc)
+				if cerr := dst.Close(); err == nil {
+					err = cerr
+				}
+			}
+			rc.Close()
 			if err != nil {
 				return err
 			}
-			got = append(got, names...)
+			got = append(got, target)
 		}
 		return c.say(got, "Copied %s to %s.", strings.Join(got, ", "), to)
 	},
 }
 
-// unzip writes a download's files into dir, refusing names that would
-// leave it.
-func unzip(data []byte, dir string) ([]string, error) {
-	r, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
-	if err != nil {
-		return nil, err
-	}
-	var names []string
-	for _, f := range r.File {
-		name := filepath.FromSlash(f.Name)
-		if !filepath.IsLocal(name) || f.FileInfo().IsDir() {
-			return nil, fmt.Errorf("the download holds an unexpected entry %q", f.Name)
-		}
-		target := filepath.Join(dir, name)
-		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-			return nil, err
-		}
-		src, err := f.Open()
-		if err != nil {
-			return nil, err
-		}
-		dst, err := os.Create(target)
-		if err == nil {
-			_, err = io.Copy(dst, src)
-			if cerr := dst.Close(); err == nil {
-				err = cerr
-			}
-		}
-		src.Close()
-		if err != nil {
-			return nil, err
-		}
-		names = append(names, target)
-	}
-	return names, nil
-}
-
 var filesPut = command{
 	usage: "files put SESSION FILE… [--to DIR] [--overwrite]",
-	about: "copy files here into a session's workspace (/workspace, or DIR in it); at most 32 files, 512 MB",
+	about: "copy files here into a session's workspace (/workspace, or DIR)",
 	flags: func(fs *flag.FlagSet, c *call) {
 		strFlag(fs, c, "to", "the workspace directory they go to")
 		boolFlag(fs, c, "overwrite", "replace files that are there already")
@@ -309,8 +260,12 @@ var filesPut = command{
 		if len(c.args) < 2 {
 			return errors.New("missing the files to put")
 		}
-		var files []api.FileSize
-		var total int64
+		defer c.closeFiles(s.SessionID)
+		type uploadedFile struct {
+			Name  string `json:"name"`
+			Bytes int64  `json:"bytes"`
+		}
+		var files []uploadedFile
 		for _, p := range c.args[1:] {
 			info, err := os.Stat(p)
 			if err != nil {
@@ -319,35 +274,21 @@ var filesPut = command{
 			if !info.Mode().IsRegular() {
 				return fmt.Errorf("%s is not a file", p)
 			}
-			files = append(files, api.FileSize{Name: filepath.Base(p), Bytes: info.Size()})
-			total += info.Size()
-		}
-		if len(files) > wire.FileTransferMaximumFiles || total > wire.FileTransferMaximumBytes {
-			return errors.New("a transfer takes at most 32 files, 512 MB together")
+			files = append(files, uploadedFile{Name: filepath.Base(p), Bytes: info.Size()})
 		}
 		dir := workspacePath(c.str("to"))
-		transfer := "cli_" + strings.TrimPrefix(requestID(), "msg_")
-		res, err := c.api.ReserveUploads(c.ctx, s.SessionID, transfer, dir, files, c.flag("overwrite"))
-		if err != nil {
-			return err
-		}
-		if len(res.Uploads) != len(files) {
-			return errors.New("the API reserved the wrong number of uploads")
-		}
+		overwrite := c.flag("overwrite")
 		for i, p := range c.args[1:] {
 			f, err := os.Open(p)
 			if err != nil {
 				return err
 			}
-			err = c.api.Put(c.ctx, res.Uploads[i], f, files[i].Bytes)
+			err = c.api.WriteFile(c.ctx, s.SessionID, path.Join(dir, files[i].Name), f, files[i].Bytes, overwrite)
 			f.Close()
 			if err != nil {
 				return fmt.Errorf("%s: %w", p, err)
 			}
 		}
-		if _, err := c.api.Command(c.ctx, s.SessionID, transfer, "fs_upload", res.Arguments); err != nil {
-			return err
-		}
-		return c.say(files, "Put %s in /workspace/%s.", count(len(files), "file"), strings.TrimPrefix(dir, "."))
+		return c.say(files, "Put %s in %s.", count(len(files), "file"), dir)
 	},
 }

@@ -2,13 +2,10 @@ package api
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
-	"time"
 
 	"github.com/barad-io/barad/wire"
 )
@@ -163,97 +160,6 @@ func (c *Client) ChangePassword(ctx context.Context, previous, proposed string) 
 	if errors.As(err, &ce) && ce.Type == "NotAuthorizedException" {
 		return errors.New("the current password is not right")
 	}
-	return err
-}
-
-// Owner commands are what you ask a session's computer directly, as the
-// web app's Files panel does: list, read, upload, download.
-
-// Command runs an owner command and waits for it to end.
-func (c *Client) Command(ctx context.Context, sessionID, requestID, kind string, args any) (*wire.OwnerCommand, error) {
-	raw, err := json.Marshal(args)
-	if err != nil {
-		return nil, err
-	}
-	if err := c.Do(ctx, http.MethodPost, "/sessions/"+escape(sessionID)+"/commands",
-		map[string]any{"owner_request_id": requestID, "kind": kind, "arguments": json.RawMessage(raw)}, nil); err != nil {
-		return nil, err
-	}
-	for wait := 100 * time.Millisecond; ; wait = min(2*wait, 650*time.Millisecond) {
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-time.After(wait):
-		}
-		var out wire.OwnerCommand
-		if err := c.Do(ctx, http.MethodGet, "/sessions/"+escape(sessionID)+"/commands/"+escape(requestID), nil, &out); err != nil {
-			return nil, err
-		}
-		switch out.Status {
-		case "completed":
-			return &out, nil
-		case "stale":
-			return nil, fmt.Errorf("%s expired before the session's computer was ready", kind)
-		case "failed":
-			if out.Error != nil && out.Error.Message != "" {
-				return nil, errors.New(out.Error.Message)
-			}
-			return nil, fmt.Errorf("%s failed", kind)
-		}
-	}
-}
-
-// ReserveUploads reserves room for files to go to a workspace directory.
-func (c *Client) ReserveUploads(ctx context.Context, sessionID, transferID, destination string, files []FileSize, overwrite bool) (*wire.FileUploads, error) {
-	var out wire.FileUploads
-	err := c.Do(ctx, http.MethodPost, "/sessions/"+escape(sessionID)+"/file-uploads", map[string]any{
-		"transfer_id": transferID, "destination": destination, "files": files, "overwrite": overwrite,
-	}, &out)
-	return &out, err
-}
-
-// FileSize names a file to upload.
-type FileSize struct {
-	Name  string `json:"name"`
-	Bytes int64  `json:"bytes"`
-}
-
-// Put sends size bytes from body to a presigned request.
-func (c *Client) Put(ctx context.Context, to wire.PresignedHTTPRequest, body io.Reader, size int64) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, to.URL, body)
-	if err != nil {
-		return err
-	}
-	req.ContentLength = size
-	for k, v := range to.Headers {
-		req.Header.Set(k, v)
-	}
-	resp, err := (&http.Client{}).Do(req) // no timeout: a file may be large; ctx ends it
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 300 {
-		return fmt.Errorf("upload failed (HTTP %d)", resp.StatusCode)
-	}
-	return nil
-}
-
-// Download copies a presigned URL to w.
-func (c *Client) Download(ctx context.Context, rawURL string, w io.Writer) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
-	if err != nil {
-		return err
-	}
-	resp, err := (&http.Client{}).Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("download failed (HTTP %d)", resp.StatusCode)
-	}
-	_, err = io.Copy(w, resp.Body)
 	return err
 }
 
