@@ -425,7 +425,9 @@ func DefaultLoginCommand(agentID string) string {
 	case "agy":
 		return "agy acp --login"
 	case "copilot":
-		return "copilot login"
+		return "copilot login --device-code"
+	case "opencode":
+		return "env -u DISPLAY -u WAYLAND_DISPLAY BROWSER=true opencode auth login --standalone"
 	default:
 		return "claude auth login"
 	}

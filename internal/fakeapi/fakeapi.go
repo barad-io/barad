@@ -455,9 +455,15 @@ func (f *API) serve(w http.ResponseWriter, r *http.Request) {
 					},
 				},
 				{
-					ID: "copilot", Label: "GitHub Copilot", Binary: "copilot", APIKeyEnv: "COPILOT_GITHUB_TOKEN", LoginCommand: "copilot login", DefaultModel: "default",
+					ID: "copilot", Label: "GitHub Copilot", Binary: "copilot", APIKeyEnv: "COPILOT_GITHUB_TOKEN", LoginCommand: "copilot login --device-code", DefaultModel: "default",
 					Models: []wire.AgentModelSpec{
 						{ID: "default", Label: "CLI Default", SupportsReasoningEffort: true, Efforts: []wire.ReasoningEffort{"low", "medium", "high", "xhigh"}, DefaultEffort: "high"},
+					},
+				},
+				{
+					ID: "opencode", Label: "OpenCode", Binary: "opencode", LoginCommand: "env -u DISPLAY -u WAYLAND_DISPLAY BROWSER=true opencode auth login --standalone", DefaultModel: "default",
+					Models: []wire.AgentModelSpec{
+						{ID: "default", Label: "CLI Default", SupportsReasoningEffort: true, Efforts: []wire.ReasoningEffort{"low", "medium", "high", "xhigh", "max"}, DefaultEffort: "high"},
 					},
 				},
 			},
@@ -492,6 +498,8 @@ func (f *API) serve(w http.ResponseWriter, r *http.Request) {
 			provider = "antigravity"
 		case "copilot":
 			provider = "copilot"
+		case "opencode":
+			provider = "opencode"
 		}
 		name, _ := body["name"].(string)
 		if name == "" {

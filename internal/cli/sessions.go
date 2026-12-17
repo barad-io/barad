@@ -192,7 +192,7 @@ var sessionsShow = command{
 }
 
 var sessionsNew = command{
-	usage: "sessions new [TASK] [--name N] [--wait] [--project P] [--agent claude|codex|grok|agy|copilot] [--model M] [--effort E] [--fast] [--repo OWNER/NAME[@BRANCH]]… [--no-repos] [--env NAME=VALUE]… [--secret-env NAME=VALUE]…",
+	usage: "sessions new [TASK] [--name N] [--wait] [--project P] [--agent claude|codex|grok|agy|copilot|opencode] [--model M] [--effort E] [--fast] [--repo OWNER/NAME[@BRANCH]]… [--no-repos] [--env NAME=VALUE]… [--secret-env NAME=VALUE]…",
 	about: "start a session (using its project defaults unless overridden), and optionally send it TASK",
 	flags: func(fs *flag.FlagSet, c *call) {
 		strFlag(fs, c, "name", "its name (default: generated)")
@@ -276,7 +276,7 @@ var sessionsNew = command{
 }
 
 var sessionsContinue = command{
-	usage: "sessions continue SESSION [--agent claude|codex|grok|agy|copilot] [--model M] [--effort E] [--name N]",
+	usage: "sessions continue SESSION [--agent claude|codex|grok|agy|copilot|opencode] [--model M] [--effort E] [--name N]",
 	about: "continue a legacy read-only session in a new v2 session carrying over its transcript and disk",
 	flags: func(fs *flag.FlagSet, c *call) {
 		strFlag(fs, c, "name", "new session name")
