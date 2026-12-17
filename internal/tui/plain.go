@@ -11,7 +11,7 @@ import (
 // Message is one entry of a conversation as plain text, read the way the
 // app reads it: what `barad sessions log` prints, and `barad send --wait`.
 type Message struct {
-	From  string    `json:"from"` // you, agent, failed, stopped, proposal, compacted
+	From  string    `json:"from"` // you, agent, failed, stopped, compacted
 	Text  string    `json:"text"`
 	At    time.Time `json:"at,omitzero"`
 	Steps int       `json:"steps,omitempty"` // the agent's tool calls and thoughts before it
@@ -41,9 +41,6 @@ func Plain(s *api.Sync) []Message {
 					out = append(out, Message{From: "agent", Text: p.text, Steps: steps})
 					steps = 0
 				}
-			case partProposal:
-				title, _ := p.steps[0].args["title"].(string)
-				out = append(out, Message{From: "proposal", Text: "Proposed a session: " + title})
 			case partCompaction:
 				out = append(out, Message{From: "compacted", Text: p.text})
 			case partFailure:

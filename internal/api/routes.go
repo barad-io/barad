@@ -46,18 +46,17 @@ type PendingMessage struct {
 // Sync is one page of a session: its state, the transcript after a cursor
 // (or the newest page), and live events after a cursor.
 type Sync struct {
-	Session                wire.Session               `json:"session"`
-	Turns                  []wire.Turn                `json:"turns"`
-	PendingMessages        []PendingMessage           `json:"pending_messages"`
-	Proposals              []wire.SessionProposalView `json:"proposals"`
-	Items                  []wire.TranscriptItem      `json:"items"`
-	TranscriptNextCursor   int64                      `json:"transcript_next_cursor"`
-	TranscriptHasMore      bool                       `json:"transcript_has_more"`
-	TranscriptBeforeCursor int64                      `json:"transcript_before_cursor"`
-	TranscriptHasOlder     bool                       `json:"transcript_has_older"`
-	Events                 []wire.Event               `json:"events"`
-	EventNextCursor        int64                      `json:"event_next_cursor"`
-	EventHasMore           bool                       `json:"event_has_more"`
+	Session                wire.Session          `json:"session"`
+	Turns                  []wire.Turn           `json:"turns"`
+	PendingMessages        []PendingMessage      `json:"pending_messages"`
+	Items                  []wire.TranscriptItem `json:"items"`
+	TranscriptNextCursor   int64                 `json:"transcript_next_cursor"`
+	TranscriptHasMore      bool                  `json:"transcript_has_more"`
+	TranscriptBeforeCursor int64                 `json:"transcript_before_cursor"`
+	TranscriptHasOlder     bool                  `json:"transcript_has_older"`
+	Events                 []wire.Event          `json:"events"`
+	EventNextCursor        int64                 `json:"event_next_cursor"`
+	EventHasMore           bool                  `json:"event_has_more"`
 }
 
 // Sync reads a session. With initial set it returns the newest transcript
@@ -74,11 +73,10 @@ func (c *Client) Sync(ctx context.Context, sessionID string, initial bool, after
 
 // Older is a page of the transcript before a cursor.
 type Older struct {
-	Items        []wire.TranscriptItem      `json:"items"`
-	Turns        []wire.Turn                `json:"turns"`
-	BeforeCursor int64                      `json:"before_cursor"`
-	HasOlder     bool                       `json:"has_older"`
-	Proposals    []wire.SessionProposalView `json:"proposals"`
+	Items        []wire.TranscriptItem `json:"items"`
+	Turns        []wire.Turn           `json:"turns"`
+	BeforeCursor int64                 `json:"before_cursor"`
+	HasOlder     bool                  `json:"has_older"`
 }
 
 func (c *Client) TranscriptBefore(ctx context.Context, sessionID string, before int64) (*Older, error) {
@@ -259,10 +257,6 @@ func (c *Client) Branches(ctx context.Context, sourceID, repository string) (*wi
 	return &out, err
 }
 
-func (c *Client) DismissProposal(ctx context.Context, sessionID string, sequence int64) error {
-	return c.Do(ctx, http.MethodPost, fmt.Sprintf("/sessions/%s/proposals/%d/dismiss", escape(sessionID), sequence), map[string]any{}, nil)
-}
-
 // Repository is a GitHub repository one of the account's connections reaches.
 type Repository struct {
 	SourceID      string `json:"-"`
@@ -318,60 +312,6 @@ func cloneDirectories(repos []RepositoryRequest) {
 			repos[i].Directory = strings.Replace(r.Repository, "/", "-", 1)
 		}
 	}
-}
-
-// ApproveProposal starts the session a proposal describes, with the proposing
-// session's provider connection, model and effort, its proposed
-// repositories (each through the connection that reaches it) and the proposed
-// variables. The decision names the new session.
-func (c *Client) ApproveProposal(ctx context.Context, s wire.Session, view wire.SessionProposalView) (*wire.SessionProposalDecision, error) {
-	repositories := []RepositoryRequest{}
-	if len(view.Proposal.Repositories) > 0 {
-		reachable, err := c.Repositories(ctx)
-		if err != nil {
-			return nil, err
-		}
-		for _, r := range view.Proposal.Repositories {
-			source := ""
-			for _, candidate := range reachable {
-				if strings.EqualFold(candidate.FullName, r.Repository) {
-					source = candidate.SourceID
-					break
-				}
-			}
-			if source == "" {
-				return nil, fmt.Errorf("%s is not reachable through your GitHub connections", r.Repository)
-			}
-			ref := ""
-			if r.RequestedRef != nil {
-				ref = *r.RequestedRef
-			}
-			repositories = append(repositories, RepositoryRequest{SourceID: source, Repository: r.Repository, RequestedRef: ref})
-		}
-	}
-	cloneDirectories(repositories)
-	environment := []string{}
-	for _, v := range view.Proposal.Environment {
-		environment = append(environment, v.Name)
-	}
-	body := map[string]any{
-		"model": s.Model, "repositories": repositories,
-		"title": view.Proposal.Title, "prompt": view.Proposal.Prompt, "proposal_environment": environment,
-	}
-	if s.IsV2() {
-		body["agent"] = s.HarnessID()
-		if s.Size != "" {
-			body["size"] = s.Size
-		}
-	} else if s.ProviderResourceID != "" {
-		body["provider_resource_id"] = s.ProviderResourceID
-	}
-	if s.SupportsReasoningEffort && s.ReasoningEffort != "" {
-		body["reasoning_effort"] = s.ReasoningEffort
-	}
-	var out wire.SessionProposalDecision
-	err := c.Do(ctx, http.MethodPost, fmt.Sprintf("/sessions/%s/proposals/%d/approve", escape(s.SessionID), view.Sequence), body, &out)
-	return &out, err
 }
 
 // UploadMedia attaches an image to the message with requestID: reserve, upload
@@ -457,10 +397,33 @@ type Share struct {
 	PublishedAt time.Time `json:"published_at,omitzero"`
 }
 
+// Publication is a published page or shared transcript link belonging to a session.
+type Publication struct {
+	ID          string    `json:"id"`
+	URL         string    `json:"url"`
+	Source      string    `json:"source"`
+	Files       int       `json:"files"`
+	Bytes       int64     `json:"bytes"`
+	CreatedAt   time.Time `json:"created_at"`
+	PublishedAt time.Time `json:"published_at"`
+}
+
 func (c *Client) Share(ctx context.Context, sessionID, _ string) (*Share, error) {
 	var out Share
 	err := c.Do(ctx, http.MethodPost, "/sessions/"+escape(sessionID)+"/publications/transcript", map[string]any{}, &out)
 	return &out, err
+}
+
+func (c *Client) Publications(ctx context.Context, sessionID string) ([]Publication, error) {
+	var out struct {
+		Publications []Publication `json:"publications"`
+	}
+	err := c.Do(ctx, http.MethodGet, "/sessions/"+escape(sessionID)+"/publications", nil, &out)
+	return out.Publications, err
+}
+
+func (c *Client) DeletePublication(ctx context.Context, sessionID, publicationID string) error {
+	return c.Do(ctx, http.MethodDelete, "/sessions/"+escape(sessionID)+"/publications/"+escape(publicationID), nil, nil)
 }
 
 // SessionRepositories names the repositories a session can reach (owner/name).
@@ -496,13 +459,6 @@ func (c *Client) MoveSession(ctx context.Context, sessionID, projectID string) (
 // removed for good.
 func (c *Client) DeleteSession(ctx context.Context, sessionID string) error {
 	return c.Do(ctx, http.MethodDelete, "/sessions/"+escape(sessionID), nil, nil)
-}
-
-// WorkspaceInstructions are the instruction files the session's agent reads.
-func (c *Client) WorkspaceInstructions(ctx context.Context, sessionID string) (*wire.WorkspaceInstructions, error) {
-	var out wire.WorkspaceInstructions
-	err := c.Do(ctx, http.MethodGet, "/sessions/"+escape(sessionID)+"/workspace-instructions", nil, &out)
-	return &out, err
 }
 
 // WorkspaceUsage is the account's computer time over the last days, by local day.

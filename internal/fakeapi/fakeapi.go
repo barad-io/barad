@@ -48,16 +48,16 @@ type API struct {
 }
 
 type Session struct {
-	S         wire.Session
-	Created   map[string]any // what it was started with: the create request's body
-	Items     []wire.TranscriptItem
-	Turns     map[string]wire.Turn
-	Events    []wire.Event
-	Pending   []api.PendingMessage
-	Proposals map[int64]wire.SessionProposalView
-	Repos     []string
-	Files     map[string][]byte // the workspace, by path under /workspace
-	Seq, Ev   int64
+	S            wire.Session
+	Created      map[string]any // what it was started with: the create request's body
+	Items        []wire.TranscriptItem
+	Turns        map[string]wire.Turn
+	Events       []wire.Event
+	Pending      []api.PendingMessage
+	Publications []api.Publication
+	Repos        []string
+	Files        map[string][]byte // the workspace, by path under /workspace
+	Seq, Ev      int64
 }
 
 func New(pace time.Duration) *API {
@@ -105,7 +105,7 @@ func (f *API) seed() {
 			Agent: agentID, RuntimeVersion: wire.RuntimeVersionV2, Size: "l", AgentAuthenticated: &authed, AgentAuthMethod: "cli_login",
 			Model: mdl, ReasoningEffort: effort, SupportsReasoningEffort: effort != "", SupportedReasoningEfforts: []wire.ReasoningEffort{"low", "medium", "high"},
 			MachineStatus: machine, ContextWindowTokens: 200_000, AutoCompactTokenLimit: 160_000, ProjectID: "proj_acme", CreatedAt: created, UpdatedAt: created},
-			Turns: map[string]wire.Turn{}, Proposals: map[int64]wire.SessionProposalView{}, Repos: []string{"acme/web"},
+			Turns: map[string]wire.Turn{}, Repos: []string{"acme/web"},
 			Files: map[string][]byte{"web/README.md": []byte("# Web\n\nThe storefront.\n"), "web/checkout/cart.go": []byte("package checkout\n"), "notes.txt": []byte("remember the milk\n")}}
 	}
 
@@ -133,9 +133,7 @@ func (f *API) seed() {
 	guide.S.DehydrateAfter = Start.Add(6*time.Minute + 30*time.Second) // someone was just at its shell
 	guide.User("Draft docs/onboarding.md from what new people ask in #help.", ago(25*time.Hour), nil)
 	t = guide.Turn("turn_g1", ago(25*time.Hour))
-	guide.Reply(t, "I drafted **docs/onboarding.md**. The deploy section is long enough to be its own guide, so I am proposing a separate session for it.", ago(25*time.Hour))
-	guide.Propose(t, wire.SessionProposal{Title: "Write the deploy guide", Reason: "Deploys deserve their own page: environments, rollbacks, and who to call.", Prompt: "Write docs/deploy.md.",
-		Repositories: []wire.SessionProposalRepository{{Repository: "acme/web"}}}, ago(25*time.Hour))
+	guide.Reply(t, "I drafted **docs/onboarding.md**.", ago(25*time.Hour))
 	guide.Finish(t, wire.TurnStatusCompleted, nil, ago(25*time.Hour))
 	guide.S.LatestProviderUsage = wire.TokenUsage{ContextTokens: 22_000}
 
@@ -223,13 +221,6 @@ func (fs *Session) Tool(turn, kind string, args, result map[string]any, at time.
 func (fs *Session) Reply(turn, text string, at time.Time) {
 	fs.add(wire.TranscriptItem{TurnID: turn, StreamID: "stream_" + turn, Kind: wire.ItemKindProviderOutput,
 		Payload: raw(map[string]any{"type": "message", "content": []any{map[string]any{"type": "output_text", "text": text}}}), CreatedAt: at})
-}
-
-func (fs *Session) Propose(turn string, p wire.SessionProposal, at time.Time) {
-	id := fs.Call(turn, string(wire.CommandKindNewSession), map[string]any{"title": p.Title, "reason": p.Reason}, at)
-	fs.Result(turn, id, map[string]any{"output": "Proposed."}, at)
-	seq := fs.Items[len(fs.Items)-1].Sequence
-	fs.Proposals[seq] = wire.SessionProposalView{Sequence: seq, Proposal: p}
 }
 
 func (fs *Session) Finish(turn string, status wire.TurnStatus, failure *wire.ErrorInfo, at time.Time) {
@@ -463,6 +454,12 @@ func (f *API) serve(w http.ResponseWriter, r *http.Request) {
 						{ID: "default", Label: "CLI Default", SupportsReasoningEffort: true, Efforts: []wire.ReasoningEffort{"low", "medium", "high"}, DefaultEffort: "high"},
 					},
 				},
+				{
+					ID: "copilot", Label: "GitHub Copilot", Binary: "copilot", APIKeyEnv: "COPILOT_GITHUB_TOKEN", LoginCommand: "copilot login", DefaultModel: "default",
+					Models: []wire.AgentModelSpec{
+						{ID: "default", Label: "CLI Default", SupportsReasoningEffort: true, Efforts: []wire.ReasoningEffort{"low", "medium", "high", "xhigh"}, DefaultEffort: "high"},
+					},
+				},
 			},
 			Sizes: []wire.MachineSize{
 				{ID: "l", Label: "Standard (4 vCPU, 8 GiB RAM, 96 GiB disk)", Default: true},
@@ -493,6 +490,8 @@ func (f *API) serve(w http.ResponseWriter, r *http.Request) {
 			provider = "grok"
 		case "agy":
 			provider = "antigravity"
+		case "copilot":
+			provider = "copilot"
 		}
 		name, _ := body["name"].(string)
 		if name == "" {
@@ -514,7 +513,7 @@ func (f *API) serve(w http.ResponseWriter, r *http.Request) {
 			ReasoningEffort: wire.ReasoningEffort(eff), FastMode: body["fast_mode"] == true,
 			SupportsReasoningEffort: eff != "", SupportedReasoningEfforts: []wire.ReasoningEffort{"low", "medium", "high"},
 			MachineStatus: wire.MachineStatusHydrating, ContextWindowTokens: 200_000,
-			ProjectID: projID, CreatedAt: time.Now(), UpdatedAt: time.Now()}, Turns: map[string]wire.Turn{}, Proposals: map[int64]wire.SessionProposalView{}}
+			ProjectID: projID, CreatedAt: time.Now(), UpdatedAt: time.Now()}, Turns: map[string]wire.Turn{}}
 		repos, _ := body["repositories"].([]any)
 		for _, r := range repos {
 			fs.Repos = append(fs.Repos, fmt.Sprint(r.(map[string]any)["repository"]))
@@ -642,7 +641,7 @@ func (f *API) serve(w http.ResponseWriter, r *http.Request) {
 			ns := &Session{S: wire.Session{SessionID: newID, Name: name, Agent: agentID, RuntimeVersion: wire.RuntimeVersionV2, Size: "l",
 				AgentAuthenticated: &authed, Provider: wire.Provider(agentID), Model: mdl, LegacySourceID: fs.S.SessionID,
 				MachineStatus: wire.MachineStatusDehydrated, ContextWindowTokens: 200_000, ProjectID: fs.S.ProjectID,
-				CreatedAt: time.Now(), UpdatedAt: time.Now()}, Turns: map[string]wire.Turn{}, Proposals: map[int64]wire.SessionProposalView{}, Repos: slices.Clone(fs.Repos)}
+				CreatedAt: time.Now(), UpdatedAt: time.Now()}, Turns: map[string]wire.Turn{}, Repos: slices.Clone(fs.Repos)}
 			f.List = append(f.List, ns)
 			reply(201, wire.ContinueSessionResponse{Session: ns.S, HandoffPrompt: "Continue from our previous session."})
 		case len(parts) == 2 && r.Method == http.MethodDelete:
@@ -652,9 +651,6 @@ func (f *API) serve(w http.ResponseWriter, r *http.Request) {
 			fs.S.ProjectID = fmt.Sprint(body["project_id"])
 			fs.S.UpdatedAt = time.Now()
 			reply(200, fs.S)
-		case parts[2] == "workspace-instructions":
-			reply(200, wire.WorkspaceInstructions{ScannedAt: fs.S.CreatedAt, Loaded: []wire.WorkspaceInstructionFile{{Path: "AGENTS.md", LoadedBytes: 2048, SourceBytes: 2048}},
-				Discovered: []string{"AGENTS.md", "web/AGENTS.md"}})
 		case parts[2] == "repositories" && r.Method == http.MethodPost:
 			fs.Repos = append(fs.Repos, fmt.Sprint(body["repository"]))
 			reply(201, map[string]any{})
@@ -717,23 +713,23 @@ func (f *API) serve(w http.ResponseWriter, r *http.Request) {
 		case parts[2] == "hydrate":
 			fs.S.MachineStatus = wire.MachineStatusHydrating
 			reply(202, map[string]any{})
-		case parts[2] == "shares" || (len(parts) == 4 && parts[2] == "publications" && parts[3] == "transcript"):
-			reply(200, api.Share{ID: "abc", URL: f.Srv.URL + "/s/abc", PublishedAt: time.Now()})
-		case parts[2] == "proposals" && len(parts) == 5:
-			var seq int64
-			fmt.Sscan(parts[3], &seq)
-			v := fs.Proposals[seq]
-			status := map[string]string{"approve": "approved", "dismiss": "dismissed"}[parts[4]]
-			v.Decision = &wire.SessionProposalDecision{Sequence: seq, Status: status, CreatedAt: time.Now()}
-			if status == "approved" {
-				id := fmt.Sprintf("ses_new%d", len(f.List))
-				n := &Session{S: wire.Session{SessionID: id, Name: v.Proposal.Title, ProviderResourceID: fs.S.ProviderResourceID, Provider: fs.S.Provider, Model: fs.S.Model,
-					MachineStatus: wire.MachineStatusHydrating, ProjectID: fs.S.ProjectID, CreatedAt: time.Now(), UpdatedAt: time.Now()}, Turns: map[string]wire.Turn{}, Proposals: map[int64]wire.SessionProposalView{}}
-				f.List = append(f.List, n)
-				v.Decision.DestinationID = id
+		case parts[2] == "publications" && len(parts) == 3 && r.Method == http.MethodGet:
+			reply(200, map[string]any{"publications": fs.Publications})
+		case parts[2] == "shares" || (len(parts) == 4 && parts[2] == "publications" && parts[3] == "transcript" && r.Method == http.MethodPost):
+			now := time.Now()
+			id := fmt.Sprintf("pub_%d", len(fs.Publications)+1)
+			pub := api.Publication{ID: id, URL: f.Srv.URL + "/s/" + id, Source: "transcript", CreatedAt: now, PublishedAt: now}
+			fs.Publications = append(fs.Publications, pub)
+			reply(200, api.Share{ID: pub.ID, URL: pub.URL, PublishedAt: pub.PublishedAt})
+		case len(parts) == 4 && parts[2] == "publications" && r.Method == http.MethodDelete:
+			id := parts[3]
+			before := len(fs.Publications)
+			fs.Publications = slices.DeleteFunc(fs.Publications, func(p api.Publication) bool { return p.ID == id })
+			if len(fs.Publications) == before {
+				fail(404, "not_found", "publication not found")
+				return
 			}
-			fs.Proposals[seq] = v
-			reply(200, v.Decision)
+			w.WriteHeader(http.StatusNoContent)
 		case parts[2] == "prompt-media" && len(parts) == 3:
 			id := fmt.Sprint(body["media_id"])
 			f.refs[id] = wire.PromptMediaRef{MediaID: id, Filename: fmt.Sprint(body["filename"]), MediaType: fmt.Sprint(body["media_type"])}
@@ -783,9 +779,6 @@ func (f *API) sync(fs *Session, r *http.Request, reply func(int, any)) {
 	out.EventNextCursor = max(afterEvent, fs.Ev)
 	for _, t := range fs.Turns {
 		out.Turns = append(out.Turns, t)
-	}
-	for _, p := range fs.Proposals {
-		out.Proposals = append(out.Proposals, p)
 	}
 	reply(200, out)
 }
@@ -900,7 +893,7 @@ func (f *API) Long(exchanges int) {
 	at := Start.Add(-48 * time.Hour)
 	fs := &Session{S: wire.Session{SessionID: "ses_long", Name: "A long session", ProviderResourceID: "prov_claude", Provider: "claude", Model: "claude-opus-5",
 		MachineStatus: wire.MachineStatusHydrated, ContextWindowTokens: 200_000, ProjectID: "proj_acme", CreatedAt: at, UpdatedAt: at},
-		Turns: map[string]wire.Turn{}, Proposals: map[int64]wire.SessionProposalView{}}
+		Turns: map[string]wire.Turn{}}
 	output := strings.Repeat("ok  \tacme/pkg/something\t0.123s\n", 200)
 	for i := range exchanges {
 		fs.User(fmt.Sprintf("Step %d: look at the failing build and fix what you find. Keep the change small.", i), at, nil)

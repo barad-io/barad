@@ -424,6 +424,8 @@ func DefaultLoginCommand(agentID string) string {
 		return "grok login --device-code"
 	case "agy":
 		return "agy acp --login"
+	case "copilot":
+		return "copilot login"
 	default:
 		return "claude auth login"
 	}

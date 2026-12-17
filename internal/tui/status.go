@@ -140,17 +140,6 @@ func (st *statusTracker) compute(c *conversation) ansi.ProgramStatus {
 		}
 	}
 
-	if _, hasProposal := c.openProposal(); hasProposal {
-		return ansi.ProgramStatus{
-			State:   ansi.ProgramStateBlocked,
-			Kind:    ansi.ProgramStatusKindPermission,
-			ID:      id,
-			App:     "barad",
-			Title:   title,
-			Message: "Session proposal waiting",
-		}
-	}
-
 	if st.doneTurnID != "" && s.LatestTerminalTurnID == st.doneTurnID && s.LatestTerminalTurnStatus == wire.TurnStatusCompleted {
 		return ansi.ProgramStatus{
 			State:   ansi.ProgramStateDone,

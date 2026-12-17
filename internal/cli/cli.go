@@ -54,10 +54,12 @@ var verbs = []struct {
 	cmd        *command
 }{
 	{"sessions", "list", &sessionsList}, {"sessions", "show", &sessionsShow}, {"sessions", "log", &sessionsLog},
-	{"sessions", "read", &sessionsRead}, {"sessions", "unread", &sessionsUnread}, {"sessions", "proposal", &sessionsProposal},
+	{"sessions", "read", &sessionsRead}, {"sessions", "unread", &sessionsUnread},
 	{"sessions", "new", &sessionsNew}, {"sessions", "continue", &sessionsContinue},
 	{"sessions", "edit", &sessionsEdit}, {"sessions", "repos", &sessionsRepos}, {"sessions", "wake", &sessionsWake},
-	{"sessions", "stop", &sessionsStop}, {"sessions", "share", &sessionsShare}, {"sessions", "archive", &sessionsArchive},
+	{"sessions", "stop", &sessionsStop}, {"sessions", "share", &sessionsShare},
+	{"sessions", "publications", &sessionsPublications}, {"sessions", "unshare", &sessionsUnshare},
+	{"sessions", "archive", &sessionsArchive},
 	{"sessions", "delete", &sessionsDelete}, {"sessions", "login", &loginAgentCommand},
 	{"send", "", &send},
 	{"shell", "", &shellCommand},

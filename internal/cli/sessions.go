@@ -192,7 +192,7 @@ var sessionsShow = command{
 }
 
 var sessionsNew = command{
-	usage: "sessions new [TASK] [--name N] [--wait] [--project P] [--agent claude|codex|grok|agy] [--model M] [--effort E] [--fast] [--repo OWNER/NAME[@BRANCH]]… [--no-repos] [--env NAME=VALUE]… [--secret-env NAME=VALUE]…",
+	usage: "sessions new [TASK] [--name N] [--wait] [--project P] [--agent claude|codex|grok|agy|copilot] [--model M] [--effort E] [--fast] [--repo OWNER/NAME[@BRANCH]]… [--no-repos] [--env NAME=VALUE]… [--secret-env NAME=VALUE]…",
 	about: "start a session (using its project defaults unless overridden), and optionally send it TASK",
 	flags: func(fs *flag.FlagSet, c *call) {
 		strFlag(fs, c, "name", "its name (default: generated)")
@@ -276,7 +276,7 @@ var sessionsNew = command{
 }
 
 var sessionsContinue = command{
-	usage: "sessions continue SESSION [--agent claude|codex|grok|agy] [--model M] [--effort E] [--name N]",
+	usage: "sessions continue SESSION [--agent claude|codex|grok|agy|copilot] [--model M] [--effort E] [--name N]",
 	about: "continue a legacy read-only session in a new v2 session carrying over its transcript and disk",
 	flags: func(fs *flag.FlagSet, c *call) {
 		strFlag(fs, c, "name", "new session name")
@@ -480,7 +480,49 @@ var sessionsShare = command{
 		if err != nil {
 			return err
 		}
-		return c.say(map[string]string{"session_id": s.SessionID, "url": sh.URL}, "%s", sh.URL)
+		return c.say(map[string]string{"session_id": s.SessionID, "id": sh.ID, "url": sh.URL}, "%s", sh.URL)
+	},
+}
+
+var sessionsPublications = command{
+	usage: "sessions publications SESSION",
+	about: "list published pages and shared transcript links for a session",
+	run: func(c *call) error {
+		s, err := c.sessionArg(false)
+		if err != nil {
+			return err
+		}
+		pubs, err := c.api.Publications(c.ctx, s.SessionID)
+		if err != nil {
+			return err
+		}
+		var rows [][]string
+		for _, p := range pubs {
+			rows = append(rows, []string{p.ID, p.Source, p.URL, ago(p.PublishedAt)})
+		}
+		return c.table(pubs, []string{"ID", "SOURCE", "URL", "PUBLISHED"}, rows)
+	},
+}
+
+var sessionsUnshare = command{
+	usage: "sessions unshare SESSION PUBLICATION_ID [--yes]",
+	about: "delete a published page or shared transcript link so its URL stops working",
+	run: func(c *call) error {
+		s, err := c.sessionArg(false)
+		if err != nil {
+			return err
+		}
+		pubID, err := c.arg(1, "the publication ID")
+		if err != nil {
+			return err
+		}
+		if err := c.confirm(fmt.Sprintf("Unpublish %s from %s?", pubID, sessionName(s))); err != nil {
+			return err
+		}
+		if err := c.api.DeletePublication(c.ctx, s.SessionID, pubID); err != nil {
+			return err
+		}
+		return c.say(map[string]string{"session_id": s.SessionID, "deleted": pubID}, "Unpublished %s.", pubID)
 	},
 }
 

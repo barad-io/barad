@@ -150,7 +150,6 @@ func (c *call) conversation(id string, all bool) ([]tui.Message, error) {
 		}
 		sync.Items = append(older.Items, sync.Items...)
 		sync.Turns = append(older.Turns, sync.Turns...)
-		sync.Proposals = append(older.Proposals, sync.Proposals...)
 		sync.TranscriptBeforeCursor, sync.TranscriptHasOlder = older.BeforeCursor, older.HasOlder
 	}
 	return tui.Plain(sync), nil
@@ -182,7 +181,7 @@ func (c *call) print(msgs []tui.Message) {
 		if i > 0 {
 			fmt.Fprintln(c.out)
 		}
-		head := map[string]string{"you": "You", "agent": "Agent", "failed": "Failed", "stopped": "Stopped", "proposal": "Proposal", "compacted": "Context compacted"}[m.From]
+		head := map[string]string{"you": "You", "agent": "Agent", "failed": "Failed", "stopped": "Stopped", "compacted": "Context compacted"}[m.From]
 		if !m.At.IsZero() {
 			head += "  ·  " + m.At.Local().Format("2 Jan 15:04")
 		}
@@ -338,69 +337,4 @@ func count(n int, thing string) string {
 		return "1 " + thing
 	}
 	return fmt.Sprintf("%d %ss", n, thing)
-}
-
-var sessionsProposal = command{
-	usage: "sessions proposal SESSION [--approve | --dismiss]",
-	about: "the session a session's agent proposes you start; --approve starts it, --dismiss declines it",
-	flags: func(fs *flag.FlagSet, c *call) {
-		boolFlag(fs, c, "approve", "start the proposed session")
-		boolFlag(fs, c, "dismiss", "decline it")
-	},
-	run: func(c *call) error {
-		s, err := c.sessionArg(false)
-		if err != nil {
-			return err
-		}
-		sync, err := c.api.Sync(c.ctx, s.SessionID, true, 0, 0)
-		if err != nil {
-			return err
-		}
-		var open *wire.SessionProposalView
-		for i, p := range sync.Proposals {
-			if p.Decision == nil && (open == nil || p.Sequence > open.Sequence) {
-				open = &sync.Proposals[i]
-			}
-		}
-		if open == nil {
-			return fmt.Errorf("%s proposes nothing now", sessionName(s))
-		}
-		switch {
-		case c.flag("approve") && c.flag("dismiss"):
-			return errors.New("--approve or --dismiss, not both")
-		case c.flag("approve"):
-			d, err := c.api.ApproveProposal(c.ctx, s, *open)
-			if err != nil {
-				return err
-			}
-			return c.say(d, "Started %q (%s).", open.Proposal.Title, d.DestinationID)
-		case c.flag("dismiss"):
-			if err := c.api.DismissProposal(c.ctx, s.SessionID, open.Sequence); err != nil {
-				return err
-			}
-			return c.say(open, "Dismissed %q.", open.Proposal.Title)
-		}
-		if c.asJSON {
-			return c.json(open)
-		}
-		p := open.Proposal
-		fmt.Fprintf(c.out, "%s\n\n  why        %s\n", p.Title, p.Reason)
-		var repos, env []string
-		for _, r := range p.Repositories {
-			name := r.Repository
-			if r.RequestedRef != nil && *r.RequestedRef != "" {
-				name += "@" + *r.RequestedRef
-			}
-			repos = append(repos, name)
-		}
-		for _, v := range p.Environment {
-			env = append(env, v.Name)
-		}
-		fmt.Fprintf(c.out, "  repos      %s\n  variables  %s\n\n", firstNonEmpty(strings.Join(repos, ", "), "none"), firstNonEmpty(strings.Join(env, ", "), "none"))
-		for _, line := range strings.Split(p.Prompt, "\n") {
-			fmt.Fprintln(c.out, "  "+line)
-		}
-		fmt.Fprintf(c.out, "\nbarad sessions proposal %s --approve starts it; --dismiss declines it.\n", s.SessionID)
-		return nil
-	},
 }

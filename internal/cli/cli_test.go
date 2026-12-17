@@ -194,12 +194,12 @@ func TestStartingWorkingWithAndEndingSessions(t *testing.T) {
 	contains(t, b.ok("sessions", "show", "checkout"), "Fix the flaky checkout test", "ses_checkout", "repositories", "acme/api", "Acme")
 	b.fails("is not working", "sessions", "stop", "checkout")
 	contains(t, b.ok("sessions", "stop", "cron"), "Stopping")
-	contains(t, b.ok("sessions", "share", "checkout"), "/s/abc")
+	contains(t, b.ok("sessions", "share", "checkout"), "/s/pub_1")
 	var shared map[string]string
 	if err := json.Unmarshal([]byte(b.ok("sessions", "share", "checkout", "--json")), &shared); err != nil {
 		t.Fatalf("share --json unmarshal: %v", err)
 	}
-	if shared["session_id"] != "ses_checkout" || !strings.Contains(shared["url"], "/s/abc") {
+	if shared["session_id"] != "ses_checkout" || !strings.Contains(shared["url"], "/s/pub_") {
 		t.Fatalf("share --json = %+v", shared)
 	}
 	if got := strings.TrimSpace(b.ok("sessions", "list", "--project", "ops", "--unread", "--json")); got != "[]" {

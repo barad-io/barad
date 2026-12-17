@@ -60,13 +60,13 @@ var projectsShow = command{
 
 // agentFlags are how a project's or a session's v2 agent is named.
 func agentFlags(fs *flag.FlagSet, c *call) {
-	strFlag(fs, c, "agent", "the harness: claude, codex, grok, or agy")
+	strFlag(fs, c, "agent", "the harness: claude, codex, grok, agy, or copilot")
 	strFlag(fs, c, "model", "the model (default: harness default, or custom model ID)")
 	strFlag(fs, c, "effort", "the reasoning effort (low, medium, high, max…)")
 }
 
 var projectsNew = command{
-	usage: "projects new NAME [--agent claude|codex|grok|agy [--model M] [--effort E]] [--repo OWNER/NAME]… [--colour C]",
+	usage: "projects new NAME [--agent claude|codex|grok|agy|copilot [--model M] [--effort E]] [--repo OWNER/NAME]… [--colour C]",
 	about: "make a project; its sessions start with this default harness and clone these repositories",
 	flags: func(fs *flag.FlagSet, c *call) {
 		agentFlags(fs, c)

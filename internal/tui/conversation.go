@@ -13,16 +13,15 @@ import (
 
 // conversation holds the currently attached session's state synced from the
 // Barad API: transcript items (supporting Barad v2 in-place streaming updates),
-// turns, proposals, server-queued inbox messages, and live status events.
+// turns, server-queued inbox messages, and live status events.
 type conversation struct {
-	id        string
-	session   wire.Session
-	items     []wire.TranscriptItem
-	read      map[int64]readItem
-	turns     map[string]wire.Turn
-	proposals map[int64]wire.SessionProposalView
-	pending   []api.PendingMessage // uniform post-turn queue held by server
-	sending   []api.PendingMessage // in-flight upload/send from this client
+	id      string
+	session wire.Session
+	items   []wire.TranscriptItem
+	read    map[int64]readItem
+	turns   map[string]wire.Turn
+	pending []api.PendingMessage // uniform post-turn queue held by server
+	sending []api.PendingMessage // in-flight upload/send from this client
 
 	initialized     bool
 	afterTranscript int64
@@ -50,11 +49,10 @@ func (c *conversation) changed() {
 
 func newConversation(s wire.Session) *conversation {
 	return &conversation{
-		id:        s.SessionID,
-		session:   s,
-		read:      map[int64]readItem{},
-		turns:     map[string]wire.Turn{},
-		proposals: map[int64]wire.SessionProposalView{},
+		id:      s.SessionID,
+		session: s,
+		read:    map[int64]readItem{},
+		turns:   map[string]wire.Turn{},
 	}
 }
 
@@ -90,13 +88,6 @@ func (c *conversation) applySync(d *api.Sync) bool {
 	c.session = nextSession
 	for _, t := range d.Turns {
 		c.turns[t.TurnID] = t
-	}
-	for _, p := range d.Proposals {
-		prev, ok := c.proposals[p.Sequence]
-		if p.Decision == nil && ok {
-			p.Decision = prev.Decision
-		}
-		c.proposals[p.Sequence] = p
 	}
 	c.applyEvents(d.Events)
 	c.merge(d.Items)
@@ -211,23 +202,15 @@ func (c *conversation) applyEvents(events []wire.Event) {
 			c.liveText += *p.Delta
 		case wire.EventKindStatus:
 			var p struct {
-				Type        string                        `json:"type"`
-				Message     string                        `json:"message"`
-				Code        string                        `json:"code"`
-				HTTPStatus  int                           `json:"http_status"`
-				Attempt     int                           `json:"attempt"`
-				MaxAttempts int                           `json:"max_attempts"`
-				RetryInMS   int64                         `json:"retry_in_ms"`
-				Decision    *wire.SessionProposalDecision `json:"decision"`
+				Type        string `json:"type"`
+				Message     string `json:"message"`
+				Code        string `json:"code"`
+				HTTPStatus  int    `json:"http_status"`
+				Attempt     int    `json:"attempt"`
+				MaxAttempts int    `json:"max_attempts"`
+				RetryInMS   int64  `json:"retry_in_ms"`
 			}
 			if json.Unmarshal(e.Payload, &p) != nil {
-				continue
-			}
-			if p.Type == "session_proposal_decided" && p.Decision != nil {
-				if v, ok := c.proposals[p.Decision.Sequence]; ok {
-					v.Decision = p.Decision
-					c.proposals[p.Decision.Sequence] = v
-				}
 				continue
 			}
 			if p.Type == "provider_retry" {
@@ -279,11 +262,6 @@ func (c *conversation) applyOlder(d *api.Older) {
 			c.turns[t.TurnID] = t
 		}
 	}
-	for _, p := range d.Proposals {
-		if _, ok := c.proposals[p.Sequence]; !ok {
-			c.proposals[p.Sequence] = p
-		}
-	}
 	c.merge(d.Items)
 	c.changed()
 	c.before, c.hasOlder = d.BeforeCursor, d.HasOlder
@@ -313,7 +291,6 @@ const (
 	partRun partKind = iota
 	partText
 	partCompaction
-	partProposal
 	partFailure
 	partEnd
 )
@@ -452,13 +429,8 @@ func (c *conversation) deriveBlocks() []scrollBlock {
 			if it.ToolCallID != "" {
 				calls[it.ToolCallID] = s
 			}
-			if s.kind == string(wire.CommandKindNewSession) {
-				b := blockForTurn(it.TurnID, it.Sequence)
-				b.ex.parts = append(b.ex.parts, part{kind: partProposal, turnID: it.TurnID, call: it, steps: []*step{s}})
-			} else {
-				run := runFor(it.TurnID, it.Sequence)
-				run.steps = append(run.steps, s)
-			}
+			run := runFor(it.TurnID, it.Sequence)
+			run.steps = append(run.steps, s)
 		case wire.ItemKindToolResult:
 			if s, ok := calls[it.ToolCallID]; ok && it.ToolCallID != "" {
 				s.result = it
@@ -471,14 +443,6 @@ func (c *conversation) deriveBlocks() []scrollBlock {
 				b := blockForTurn(it.TurnID, it.Sequence)
 				live := it.Streaming && (it.TurnID == "" || it.TurnID == c.session.CurrentTurnID)
 				b.ex.parts = append(b.ex.parts, part{kind: partText, turnID: it.TurnID, text: r.text, live: live})
-			}
-		}
-	}
-
-	for i := range out {
-		for j := range out[i].ex.parts {
-			if p := &out[i].ex.parts[j]; p.kind == partProposal && len(p.steps) > 0 {
-				p.result = p.steps[0].result
 			}
 		}
 	}
@@ -596,9 +560,6 @@ func (c *conversation) settle(ex *exchange) {
 				ex.pics = append(ex.pics, shotRef(s.result))
 			}
 		}
-		if p.kind == partProposal && p.result == nil {
-			ex.moving = true
-		}
 		if c.session.CurrentTurnID != "" && p.turnID == c.session.CurrentTurnID {
 			ex.moving = true
 		}
@@ -616,17 +577,6 @@ func (c *conversation) allSteps() []*step {
 		}
 	}
 	return out
-}
-
-func (c *conversation) openProposal() (wire.SessionProposalView, bool) {
-	var best wire.SessionProposalView
-	found := false
-	for _, p := range c.proposals {
-		if p.Decision == nil && (!found || p.Sequence > best.Sequence) {
-			best, found = p, true
-		}
-	}
-	return best, found
 }
 
 type picRef struct {

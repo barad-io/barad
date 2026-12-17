@@ -155,7 +155,7 @@ func NewerSession(prev, next Session) Session {
 	return next
 }
 
-// HarnessID returns the canonical v2 agent identifier (claude, codex, grok, agy).
+// HarnessID returns the canonical v2 agent identifier (claude, codex, grok, agy, copilot).
 func (s Session) HarnessID() string {
 	if s.Agent != "" {
 		return s.Agent
@@ -169,6 +169,8 @@ func (s Session) HarnessID() string {
 		return "grok"
 	case "antigravity":
 		return "agy"
+	case "github", "copilot":
+		return "copilot"
 	default:
 		return string(s.Provider)
 	}

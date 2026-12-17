@@ -326,6 +326,11 @@ type (
 	shareMsg struct {
 		url string
 	}
+	publicationsLoadedMsg struct {
+		sessionID string
+		pubs      []api.Publication
+		err       error
+	}
 	doneMsg struct {
 		say            string
 		err            error
@@ -979,7 +984,14 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return a, nil
 		}
-		subdirs := a.mergeWorkspaceEntries(msg.sessionID, msg.dir, msg.entries)
+		var subdirs []string
+		if !strings.HasPrefix(msg.dir, "/") {
+			subdirs = a.mergeWorkspaceEntries(msg.sessionID, msg.dir, msg.entries)
+		} else if msg.dir == "/workspace" {
+			subdirs = a.mergeWorkspaceEntries(msg.sessionID, ".", msg.entries)
+		} else if strings.HasPrefix(msg.dir, "/workspace/") {
+			subdirs = a.mergeWorkspaceEntries(msg.sessionID, strings.TrimPrefix(msg.dir, "/workspace/"), msg.entries)
+		}
 		var cmds []tea.Cmd
 		if msg.dir == "." && !msg.openOverlay && len(subdirs) > 0 {
 			for _, sd := range subdirs {
@@ -1081,6 +1093,22 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.flash("Share link printed above", false)
 		line := Line{S("Published share link: ", SMuted), S(msg.url, linked(SAgent.Underline(true), msg.url))}.Paint(nil, 0)
 		return a, tea.Println(line)
+
+	case publicationsLoadedMsg:
+		if msg.err != nil {
+			a.flash(msg.err.Error(), true)
+			if lo, ok := a.ov.(*listOverlay); ok {
+				lo.loading = ""
+			}
+			return a, nil
+		}
+		if lo, ok := a.ov.(*listOverlay); ok && strings.HasPrefix(lo.title, "Published links") {
+			parent := lo.parent
+			next := a.buildPublicationsOverlay(msg.sessionID, msg.pubs)
+			next.parent = parent
+			a.ov = next
+		}
+		return a, nil
 
 	case doneMsg:
 		if lo, ok := a.ov.(*listOverlay); ok {

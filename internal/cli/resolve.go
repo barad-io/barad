@@ -145,6 +145,8 @@ func (c *call) agentSpec(query string) (wire.AgentSpec, error) {
 		q = "grok"
 	case "antigravity":
 		q = "agy"
+	case "github", "github-copilot":
+		q = "copilot"
 	}
 	for _, a := range cat.Agents {
 		if strings.EqualFold(a.ID, q) || strings.EqualFold(a.Label, q) {

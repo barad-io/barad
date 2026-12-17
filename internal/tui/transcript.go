@@ -73,9 +73,6 @@ func renderExchange(c *conversation, ex exchange, w int, work prefs.Work, frame 
 			lines = append(lines, md...)
 		case partCompaction:
 			lines = append(lines, Line{}, Line{S("── ", Fg(BorderDefault)), S(strings.ToLower(p.text), SFaint), S(" ──", Fg(BorderDefault))})
-		case partProposal:
-			lines = append(lines, Line{})
-			lines = append(lines, renderProposal(c, p, w, frame)...)
 		case partFailure:
 			msg := "The turn failed."
 			if p.turn != nil && p.turn.Failure != nil {
@@ -394,6 +391,13 @@ func renderStep(s *step, running bool, w int, work prefs.Work, frame int) []Line
 			under(Line{S(fmt.Sprintf("%d lines", strings.Count(text, "\n")+1), SFaint)})
 		}
 		return out
+	case (s.kind == "web_search" || s.kind == "websearch" || s.kind == "search_web") && text == "" && failure == "":
+		if detail := webSearchDetail(s, r.value); detail != "" {
+			for _, line := range strings.Split(detail, "\n") {
+				under(Line{S(clip(line), SFaint)})
+			}
+		}
+		return out
 	}
 
 	if text == "" {
@@ -580,41 +584,6 @@ func renderTurnEnd(t wire.Turn, w int, now time.Time) Line {
 	return l
 }
 
-func renderProposal(c *conversation, p part, w int, frame int) []Line {
-	var view wire.SessionProposalView
-	known := false
-	if p.result != nil {
-		view, known = c.proposals[p.result.Sequence]
-	}
-	title, reason := view.Proposal.Title, view.Proposal.Reason
-	if !known && len(p.steps) > 0 {
-		title, _ = p.steps[0].args["title"].(string)
-		reason, _ = p.steps[0].args["reason"].(string)
-	}
-	head := Line{S("◆ ", SAccent.Bold(true)), S("Proposed new session", SAccent.Bold(true))}
-	edge := Accent
-	if known && view.Decision != nil {
-		head, edge = Line{S("◆ ", SFaint), S("Proposed new session", SMuted)}, BorderDefault
-	}
-	body := []Line{{S(title, SText.Bold(true))}}
-	if reason != "" {
-		body = append(body, Wrap([]Seg{S(reason, SSec)}, max(12, w-2))...)
-	}
-	switch {
-	case !known && p.result != nil:
-		body = append(body, Line{S(readResult(p.result).failure("new_session"), SMuted)})
-	case !known:
-		body = append(body, Line{S(Spinner[frame%len(Spinner)]+" proposing…", SAgent)})
-	case view.Decision == nil:
-		body = append(body, Line{S("Open /settings to approve or dismiss this proposal.", SMuted)})
-	case view.Decision.Status == "approved":
-		body = append(body, Line{S("✓ Approved", SOk)})
-	default:
-		body = append(body, Line{S("Dismissed", SMuted)})
-	}
-	return append([]Line{head}, ruled(body, edge)...)
-}
-
 func shortWorkspacePath(p string) string {
 	p = strings.TrimSpace(p)
 	if strings.HasPrefix(p, "/workspace/") && len(p) > len("/workspace/") {
@@ -650,7 +619,7 @@ func toolSummary(s *step) string {
 	}
 	switch s.kind {
 	case "web_search", "websearch", "search_web":
-		return str("query", "Query", "q", "input")
+		return webSearchSummary(s)
 	case "webfetch", "fetch":
 		return str("url", "Url", "URL", "input")
 	case "bash", "shell", "exec", "execute", "run_command":
@@ -734,6 +703,94 @@ func toolSummary(s *step) string {
 		}
 	}
 	return ""
+}
+
+func webSearchFields(s *step) map[string]any {
+	merged := map[string]any{}
+	if s.result != nil {
+		for k, v := range readResult(s.result).value {
+			merged[k] = v
+		}
+	}
+	for k, v := range s.args {
+		if sv, ok := v.(string); ok && strings.TrimSpace(sv) == "" {
+			continue
+		}
+		if v != nil {
+			merged[k] = v
+		}
+	}
+	return merged
+}
+
+func webSearchQueries(m map[string]any) []string {
+	raw, ok := m["queries"].([]any)
+	if !ok {
+		return nil
+	}
+	var out []string
+	for _, item := range raw {
+		if q, ok := item.(string); ok && strings.TrimSpace(q) != "" {
+			out = append(out, strings.TrimSpace(q))
+		}
+	}
+	return out
+}
+
+func webSearchSummary(s *step) string {
+	m := webSearchFields(s)
+	str := func(keys ...string) string {
+		for _, k := range keys {
+			if v, ok := m[k].(string); ok && strings.TrimSpace(v) != "" {
+				return strings.TrimSpace(v)
+			}
+		}
+		return ""
+	}
+	pat, u := str("pattern", "Pattern"), str("url", "Url", "URL")
+	if pat != "" && u != "" {
+		return pat + " in " + u
+	}
+	if u != "" {
+		return u
+	}
+	if q := str("query", "Query", "q", "input"); q != "" {
+		return q
+	}
+	if qs := webSearchQueries(m); len(qs) > 0 {
+		return strings.Join(qs, " · ")
+	}
+	return ""
+}
+
+func webSearchDetail(s *step, res map[string]any) string {
+	m := webSearchFields(s)
+	for k, v := range res {
+		if _, exists := m[k]; !exists {
+			m[k] = v
+		}
+	}
+	str := func(k string) string {
+		v, _ := m[k].(string)
+		return strings.TrimSpace(v)
+	}
+	var lines []string
+	if action := str("action"); action != "" {
+		lines = append(lines, "action: "+action)
+	}
+	if q := str("query"); q != "" {
+		lines = append(lines, "query: "+q)
+	}
+	if qs := webSearchQueries(m); len(qs) > 1 {
+		lines = append(lines, "queries: "+strings.Join(qs, " · "))
+	}
+	if u := str("url"); u != "" {
+		lines = append(lines, "url: "+u)
+	}
+	if pat := str("pattern"); pat != "" {
+		lines = append(lines, "pattern: "+pat)
+	}
+	return strings.Join(lines, "\n")
 }
 
 func plural(n int, one, many string) string {

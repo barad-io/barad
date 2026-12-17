@@ -265,29 +265,6 @@ func (a *app) buildSettingsOverlay(s wire.Session) *listOverlay {
 		hint:  "↑/↓ move · Enter select · Esc close",
 	}
 
-	// Open session proposal actions if present.
-	if prop, ok := a.conv.openProposal(); ok {
-		ov.items = append(ov.items,
-			listItem{label: "Approve proposed session", value: prop.Proposal.Title, run: func(a *app) tea.Cmd {
-				return call(func(ctx context.Context) (*wire.SessionProposalDecision, error) {
-					return a.api.ApproveProposal(ctx, s, prop)
-				}, func(d *wire.SessionProposalDecision, err error) tea.Msg {
-					if err != nil {
-						return doneMsg{err: err}
-					}
-					return doneMsg{say: "Proposal approved", relist: true, open: d.DestinationID}
-				})
-			}},
-			listItem{label: "Dismiss proposed session", value: prop.Proposal.Title, run: func(a *app) tea.Cmd {
-				return call(func(ctx context.Context) (struct{}, error) {
-					return struct{}{}, a.api.DismissProposal(ctx, s.SessionID, prop.Sequence)
-				}, func(_ struct{}, err error) tea.Msg {
-					return doneMsg{say: "Proposal dismissed", err: err, resync: true}
-				})
-			}},
-		)
-	}
-
 	if !s.IsV2() {
 		ov.items = append(ov.items, listItem{label: "Continue in new v2 session", value: "migrates disk + transcript", run: func(a *app) tea.Cmd {
 			a.ov = nil
@@ -391,16 +368,14 @@ func (a *app) buildSettingsOverlay(s wire.Session) *listOverlay {
 				return doneMsg{say: "Waking workspace…", err: err, resync: true, relist: true}
 			})
 		}},
-		listItem{label: "Publish share link", value: "read-only page", run: func(a *app) tea.Cmd {
-			ov.loading = "Publishing share link…"
-			return call(func(ctx context.Context) (*api.Share, error) {
-				return a.api.Share(ctx, s.SessionID, "")
-			}, func(sh *api.Share, err error) tea.Msg {
-				if err != nil {
-					return doneMsg{err: err}
-				}
-				return shareMsg{url: sh.URL}
+		listItem{label: "Published links", value: "share & manage", run: func(a *app) tea.Cmd {
+			sub := ov.push(&listOverlay{
+				title:   "Published links · " + sessionTitle(s),
+				loading: "Loading published links…",
+				hint:    "Esc back",
 			})
+			a.ov = sub
+			return a.loadPublications(s.SessionID)
 		}},
 		listItem{label: "Archive session", value: "erases workspace, keeps transcript", danger: true, run: func(a *app) tea.Cmd {
 			ov.confirm = &confirmPrompt{
@@ -562,6 +537,69 @@ func (a *app) mutateEnv(owner api.EnvironmentOwner, set []wire.EnvironmentVariab
 	})
 }
 
+func (a *app) loadPublications(sessionID string) tea.Cmd {
+	return call(func(ctx context.Context) ([]api.Publication, error) {
+		return a.api.Publications(ctx, sessionID)
+	}, func(pubs []api.Publication, err error) tea.Msg {
+		return publicationsLoadedMsg{sessionID: sessionID, pubs: pubs, err: err}
+	})
+}
+
+func (a *app) buildPublicationsOverlay(sessionID string, pubs []api.Publication) *listOverlay {
+	ov := &listOverlay{
+		title: "Published links",
+		hint:  "Enter open/publish · d unpublish · Esc back",
+	}
+	ov.items = append(ov.items, listItem{label: "+ Publish transcript link", value: "read-only snapshot", run: func(a *app) tea.Cmd {
+		ov.loading = "Publishing share link…"
+		return call(func(ctx context.Context) (*api.Share, error) {
+			return a.api.Share(ctx, sessionID, "")
+		}, func(sh *api.Share, err error) tea.Msg {
+			if err != nil {
+				return doneMsg{err: err}
+			}
+			return shareMsg{url: sh.URL}
+		})
+	}})
+	for _, p := range pubs {
+		pub := p
+		lbl := pub.Source
+		if lbl == "" {
+			lbl = pub.ID
+		}
+		ov.items = append(ov.items, listItem{label: lbl + "  (" + pub.ID + ")", value: pub.URL, run: func(a *app) tea.Cmd {
+			if err := OpenURL(pub.URL); err != nil {
+				a.flash(pub.URL, false)
+			} else {
+				a.flash("Opened "+pub.URL, false)
+			}
+			return nil
+		}})
+	}
+	ov.onKey = func(a *app, k tea.KeyPressMsg) (tea.Cmd, bool) {
+		if k.String() == "d" && ov.sel >= 1 && ov.sel-1 < len(pubs) {
+			pub := pubs[ov.sel-1]
+			ov.confirm = &confirmPrompt{
+				question: "Unpublish " + pub.ID + " (" + pub.URL + ")? Its link will stop working.",
+				run: func(a *app) tea.Cmd {
+					ov.loading = "Unpublishing " + pub.ID + "…"
+					return call(func(ctx context.Context) ([]api.Publication, error) {
+						if err := a.api.DeletePublication(ctx, sessionID, pub.ID); err != nil {
+							return nil, err
+						}
+						return a.api.Publications(ctx, sessionID)
+					}, func(next []api.Publication, err error) tea.Msg {
+						return publicationsLoadedMsg{sessionID: sessionID, pubs: next, err: err}
+					})
+				},
+			}
+			return nil, true
+		}
+		return nil, false
+	}
+	return ov
+}
+
 // ---------------------------------------------------------------- /files
 
 func (a *app) openFilesOverlay(dir string) tea.Cmd {
@@ -573,16 +611,10 @@ func (a *app) openFilesOverlay(dir string) tea.Cmd {
 		a.flash("Workspace is sleeping — wake it first (/settings → Wake)", true)
 		return nil
 	}
-	if dir == "" {
-		dir = "."
-	}
-	disp := "/workspace"
-	if dir != "." {
-		disp = "/workspace/" + strings.TrimPrefix(dir, "/")
-	}
-	ov := &listOverlay{title: "Files · " + disp, loading: "Loading " + disp + "…", hint: "Esc cancel"}
+	absDir := workspaceAbsPath(dir)
+	ov := &listOverlay{title: "Files · " + absDir, loading: "Loading " + absDir + "…", hint: "Esc cancel"}
 	a.ov = ov
-	return a.fetchFiles(a.conv.id, dir, true)
+	return a.fetchFiles(a.conv.id, absDir, true)
 }
 
 func workspaceAbsPath(dir string) string {
@@ -618,22 +650,15 @@ func (a *app) fetchFiles(sessionID, dir string, forOverlay bool) tea.Cmd {
 }
 
 func (a *app) buildFilesOverlay(sessionID, dir string, entries []wire.FileEntry) *listOverlay {
-	disp := "/workspace"
-	if dir != "" && dir != "." {
-		disp = "/workspace/" + strings.TrimPrefix(dir, "/")
-	}
+	absDir := workspaceAbsPath(dir)
 	ov := &listOverlay{
-		title: "Files · " + disp,
+		title: "Files · " + absDir,
 		hint:  "Enter open/preview · i insert @path · Esc close",
 	}
-	if dir != "" && dir != "." {
-		parent := path.Dir(dir)
-		nextDisp := "/workspace"
-		if parent != "" && parent != "." {
-			nextDisp = "/workspace/" + strings.TrimPrefix(parent, "/")
-		}
-		ov.items = append(ov.items, listItem{label: "../", value: "parent directory", run: func(a *app) tea.Cmd {
-			ov.loading = "Loading " + nextDisp + "…"
+	if absDir != "/" {
+		parent := path.Dir(absDir)
+		ov.items = append(ov.items, listItem{label: "../", value: parent, run: func(a *app) tea.Cmd {
+			ov.loading = "Loading " + parent + "…"
 			return a.fetchFiles(sessionID, parent, true)
 		}})
 	}
@@ -645,20 +670,17 @@ func (a *app) buildFilesOverlay(sessionID, dir string, entries []wire.FileEntry)
 	})
 	for _, e := range entries {
 		entry := e
-		full := entry.Name
-		if dir != "" && dir != "." {
-			full = path.Join(dir, entry.Name)
-		}
+		full := path.Join(absDir, entry.Name)
 		if entry.Type == "directory" {
 			ov.items = append(ov.items, listItem{label: entry.Name + "/", value: "dir", run: func(a *app) tea.Cmd {
-				ov.loading = "Loading /workspace/" + full + "…"
+				ov.loading = "Loading " + full + "…"
 				return a.fetchFiles(sessionID, full, true)
 			}})
 		} else {
 			ov.items = append(ov.items, listItem{label: entry.Name, value: fmt.Sprintf("%d B", entry.Size), run: func(a *app) tea.Cmd {
 				ov.loading = "Reading " + full + "…"
 				return call(func(ctx context.Context) (string, error) {
-					rc, err := a.api.ReadFile(ctx, sessionID, workspaceAbsPath(full), 32768)
+					rc, err := a.api.ReadFile(ctx, sessionID, full, 32768)
 					if err != nil {
 						return "", err
 					}
@@ -681,13 +703,14 @@ func (a *app) buildFilesOverlay(sessionID, dir string, entries []wire.FileEntry)
 		if k.String() == "i" && ov.sel >= 0 && ov.sel < len(ov.items) {
 			name := strings.TrimSuffix(ov.items[ov.sel].label, "/")
 			if name != ".." {
-				full := name
-				if dir != "" && dir != "." {
-					full = path.Join(dir, name)
+				full := path.Join(absDir, name)
+				insert := full
+				if strings.HasPrefix(full, "/workspace/") {
+					insert = strings.TrimPrefix(full, "/workspace/")
 				}
-				a.comp.Insert("@" + full + " ")
+				a.comp.Insert("@" + insert + " ")
 				a.ov = nil
-				a.flash("Inserted @"+full, false)
+				a.flash("Inserted @"+insert, false)
 				return nil, true
 			}
 		}

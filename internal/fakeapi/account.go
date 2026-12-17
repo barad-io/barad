@@ -44,7 +44,6 @@ func decodeTermFrame(frame []byte) (byte, []byte, error) {
 // source control, billing, and a session's files and terminal.
 
 type account struct {
-	Providers    []wire.ProviderView
 	Sources      []wire.AccountResource
 	GitHub       wire.GitHubAccount
 	Git          wire.GitSettings
@@ -53,23 +52,12 @@ type account struct {
 	Bought       []int64           // cents, at each checkout
 	Password     string            // the account's password, for ChangePassword
 	Activity     []string          // the sessions activity was reported for, in order
-	Flows        map[string]*flow  // provider sign-ins, by flow ID
 	fileTickets  map[string]string // unused files relay tickets -> session ID
 	fileSessions map[string]string // active files relay bearer tokens -> session ID
 	tickets      map[string]bool   // unused terminal tickets
 }
 
-type flow struct {
-	Type, Name, ResourceID string
-	Polls                  int
-	Code                   string // Claude: the code you pasted
-}
-
 func (f *API) seedAccount() {
-	f.Providers = []wire.ProviderView{
-		{AccountResource: wire.AccountResource{ResourceID: "prov_claude", Name: "Claude Max", ProviderType: "claude"}, Ready: true},
-		{AccountResource: wire.AccountResource{ResourceID: "prov_openai", Name: "OpenAI", ProviderType: "openai_api"}, Ready: true},
-	}
 	f.Sources = []wire.AccountResource{{ResourceID: "src_1", Name: "acme", GitSourceType: "github", InstallationID: 1, AccountLogin: "acme"}}
 	f.GitHub = wire.GitHubAccount{SignedIn: true, Login: "you", Installations: []wire.GitHubInstallation{
 		{InstallationID: 1, AccountLogin: "acme", AccountType: "Organization", SourceID: "src_1"},
@@ -84,16 +72,7 @@ func (f *API) seedAccount() {
 		{OperationID: "op_1", Kind: "account_initialized", AmountUSDNanos: 0, EffectiveAt: Start.Add(-30 * 24 * time.Hour)},
 	}
 	f.Password = "correct horse"
-	f.Flows, f.fileTickets, f.fileSessions, f.tickets = map[string]*flow{}, map[string]string{}, map[string]string{}, map[string]bool{}
-}
-
-func (f *API) provider(id string) *wire.ProviderView {
-	for i := range f.Providers {
-		if f.Providers[i].ResourceID == id {
-			return &f.Providers[i]
-		}
-	}
-	return nil
+	f.fileTickets, f.fileSessions, f.tickets = map[string]string{}, map[string]string{}, map[string]bool{}
 }
 
 // serveAccount answers the account's routes and a session's files and
@@ -102,81 +81,22 @@ func (f *API) serveAccount(w http.ResponseWriter, r *http.Request, parts []strin
 	p := strings.Join(parts, "/")
 	str := func(k string) string { s, _ := body[k].(string); return s }
 	switch {
-	case p == "account/providers" && r.Method == http.MethodGet:
-		reply(200, map[string]any{"providers": f.Providers})
-	case p == "account/providers/api-key":
-		v := wire.ProviderView{AccountResource: wire.AccountResource{ResourceID: fmt.Sprintf("prov_%d", len(f.Providers)), Name: str("name"), ProviderType: str("type")}, Ready: str("api_key") != ""}
-		f.Providers = append(f.Providers, v)
-		reply(201, v)
-	case p == "account/providers/authorize":
-		id := str("resource_id")
-		if id == "" {
-			id = fmt.Sprintf("prov_%d", len(f.Providers))
-			f.Providers = append(f.Providers, wire.ProviderView{AccountResource: wire.AccountResource{ResourceID: id, Name: str("name"), ProviderType: str("type")}})
-		}
-		fid := fmt.Sprintf("flow_%d", len(f.Flows))
-		f.Flows[fid] = &flow{Type: str("type"), Name: str("name"), ResourceID: id}
-		out := wire.ProviderAuthorization{FlowID: fid, ResourceID: id, ExpiresAt: time.Now().Add(15 * time.Minute)}
-		if str("type") != "claude" {
-			out.VerificationURL, out.UserCode = f.Srv.URL+"/device", "WXYZ-1234"
-		}
-		reply(201, out)
-	case len(parts) == 5 && parts[1] == "providers" && parts[2] == "authorization":
-		fl := f.Flows[parts[3]]
-		if fl == nil {
-			fail(404, "not_found", "no such flow")
-			return true
-		}
-		switch parts[4] {
-		case "code":
-			fl.Code = str("code")
-			reply(200, map[string]any{"accepted": true})
-		case "cancel":
-			delete(f.Flows, parts[3])
-			reply(200, map[string]any{"accepted": true})
-		case "poll":
-			fl.Polls++
-			out := wire.ProviderAuthorizationPoll{Pending: true}
-			switch {
-			case fl.Type == "claude" && fl.Code == "":
-				out.VerificationURL = f.Srv.URL + "/claude-sign-in"
-			case fl.Type == "claude" || fl.Polls >= 2:
-				out = wire.ProviderAuthorizationPoll{Connected: true}
-				f.provider(fl.ResourceID).Ready = true
-			}
-			if out.Pending {
-				reply(202, out)
-			} else {
-				reply(200, out)
-			}
-		}
-	case len(parts) == 4 && parts[1] == "providers" && parts[3] == "api-key":
-		v := f.provider(parts[2])
-		v.Ready = true
-		reply(200, v)
-	case len(parts) == 4 && parts[1] == "providers" && parts[3] == "credential":
-		f.provider(parts[2]).Ready = false
-		w.WriteHeader(http.StatusNoContent)
-	case len(parts) == 4 && parts[0] == "account" && parts[3] == "dependencies":
+	case len(parts) == 4 && parts[0] == "account" && parts[1] == "git-sources" && parts[3] == "dependencies":
 		var out []wire.ResourceDependency
 		for _, s := range f.List {
-			if s.S.ProviderResourceID == parts[2] || parts[1] == "git-sources" && len(s.Repos) > 0 {
+			if len(s.Repos) > 0 {
 				out = append(out, wire.ResourceDependency{SessionID: s.S.SessionID, AttachedAt: s.S.CreatedAt})
 			}
 		}
 		reply(200, map[string]any{"sessions": out})
-	case len(parts) == 3 && parts[0] == "account" && (parts[1] == "providers" || parts[1] == "git-sources") && r.Method == http.MethodPatch:
-		if v := f.provider(parts[2]); v != nil {
-			v.Name = str("name")
-		}
+	case len(parts) == 3 && parts[0] == "account" && parts[1] == "git-sources" && r.Method == http.MethodPatch:
 		for i := range f.Sources {
 			if f.Sources[i].ResourceID == parts[2] {
 				f.Sources[i].Name = str("name")
 			}
 		}
 		reply(200, map[string]any{})
-	case len(parts) == 3 && parts[0] == "account" && (parts[1] == "providers" || parts[1] == "git-sources") && r.Method == http.MethodDelete:
-		f.Providers = slices.DeleteFunc(f.Providers, func(v wire.ProviderView) bool { return v.ResourceID == parts[2] })
+	case len(parts) == 3 && parts[0] == "account" && parts[1] == "git-sources" && r.Method == http.MethodDelete:
 		f.Sources = slices.DeleteFunc(f.Sources, func(v wire.AccountResource) bool { return v.ResourceID == parts[2] })
 		w.WriteHeader(http.StatusNoContent)
 	case p == "account/git-sources" && r.Method == http.MethodGet:

@@ -1865,3 +1865,38 @@ func TestAdaptiveTickZeroStaleContent(t *testing.T) {
 		t.Fatalf("expected idleTickEvery after toast auto-clears, got %v", got)
 	}
 }
+
+func TestCodexWebSearchAndFullFSFilesOverlay(t *testing.T) {
+	// 1. Codex web_search with empty call args and query/action in result renders clearly.
+	resItem := &wire.TranscriptItem{
+		Kind:    wire.ItemKindToolResult,
+		Payload: json.RawMessage(`{"status":"completed","result":{"action":"search","query":"jinn sftp relay","queries":["jinn sftp relay","barad files"]}}`),
+	}
+	st := &step{kind: "web_search", args: map[string]any{}, result: resItem}
+	if got := toolSummary(st); got != "jinn sftp relay" {
+		t.Fatalf("toolSummary(codex web_search) = %q, want %q", got, "jinn sftp relay")
+	}
+	lines := renderStep(st, false, 90, prefs.WorkFull, 0)
+	var rendered strings.Builder
+	for _, l := range lines {
+		rendered.WriteString(ansi.Strip(l.Paint(nil, 0)))
+		rendered.WriteByte('\n')
+	}
+	if !strings.Contains(rendered.String(), "jinn sftp relay") || !strings.Contains(rendered.String(), "action: search") {
+		t.Fatalf("expected Codex web_search details in rendered step:\n%s", rendered.String())
+	}
+
+	// 2. Full-FS /files overlay shows "../" at /workspace (leading to "/") and hides it at "/".
+	fake := fakeapi.New(0)
+	defer fake.Srv.Close()
+	c := fake.SignIn(t, t.TempDir())
+	a := newApp(c, Options{})
+	ovWS := a.buildFilesOverlay("ses_checkout", "/workspace", []wire.FileEntry{{Name: "notes.txt", Type: "file", Size: 18}})
+	if len(ovWS.items) < 2 || ovWS.items[0].label != "../" || ovWS.items[0].value != "/" {
+		t.Fatalf("expected ../ -> / at /workspace, got %+v", ovWS.items)
+	}
+	ovRoot := a.buildFilesOverlay("ses_checkout", "/", []wire.FileEntry{{Name: "workspace", Type: "directory"}})
+	if len(ovRoot.items) != 1 || ovRoot.items[0].label == "../" {
+		t.Fatalf("expected no ../ at /, got %+v", ovRoot.items)
+	}
+}
