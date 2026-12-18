@@ -428,6 +428,8 @@ func DefaultLoginCommand(agentID string) string {
 		return "copilot login --device-code"
 	case "opencode":
 		return "env -u DISPLAY -u WAYLAND_DISPLAY BROWSER=true opencode auth login --standalone"
+	case "muse":
+		return "env -u DISPLAY -u WAYLAND_DISPLAY BROWSER=true muse login"
 	default:
 		return "claude auth login"
 	}

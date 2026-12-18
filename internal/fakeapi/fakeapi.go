@@ -466,6 +466,12 @@ func (f *API) serve(w http.ResponseWriter, r *http.Request) {
 						{ID: "default", Label: "CLI Default", SupportsReasoningEffort: true, Efforts: []wire.ReasoningEffort{"low", "medium", "high", "xhigh", "max"}, DefaultEffort: "high"},
 					},
 				},
+				{
+					ID: "muse", Label: "Muse Code", Binary: "muse", APIKeyEnv: "META_API_KEY", LoginCommand: "env -u DISPLAY -u WAYLAND_DISPLAY BROWSER=true muse login", DefaultModel: "default",
+					Models: []wire.AgentModelSpec{
+						{ID: "default", Label: "CLI Default", SupportsReasoningEffort: true, Efforts: []wire.ReasoningEffort{"low", "medium", "high", "xhigh", "max", "ultra"}, DefaultEffort: "high"},
+					},
+				},
 			},
 			Sizes: []wire.MachineSize{
 				{ID: "l", Label: "Standard (4 vCPU, 8 GiB RAM, 96 GiB disk)", Default: true},
@@ -500,6 +506,8 @@ func (f *API) serve(w http.ResponseWriter, r *http.Request) {
 			provider = "copilot"
 		case "opencode":
 			provider = "opencode"
+		case "muse":
+			provider = "muse"
 		}
 		name, _ := body["name"].(string)
 		if name == "" {

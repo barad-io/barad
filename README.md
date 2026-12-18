@@ -1,6 +1,6 @@
 # barad
 
-The coding-agent TUI and CLI for Barad: persistent cloud workspaces, six native harnesses (`claude`, `codex`, `grok`, `agy`, `copilot`, `opencode`), full web-app parity, and first-class terminal multiplexer citizenship (Rex, Ghostty, tmux).
+The coding-agent TUI and CLI for Barad: persistent cloud workspaces, seven native harnesses (`claude`, `codex`, `grok`, `agy`, `copilot`, `opencode`, `muse`), full web-app parity, and first-class terminal multiplexer citizenship (Rex, Ghostty, tmux).
 
 ```sh
 curl -fsSL https://github.com/barad-io/barad/releases/latest/download/install.sh | sh
@@ -47,9 +47,9 @@ Signing in never asks for your password. `barad login` prints a short code such 
 | Command | Action |
 |---|---|
 | `/sessions` (`Ctrl+P`) | Fuzzy session picker across projects with unread dots, live status, and `+ New session` |
-| `/new` | Create a new session (project defaults, `claude`/`codex`/`grok`/`agy`/`copilot`/`opencode`, model + custom ID, effort, Codex fast mode, GitHub repos) |
+| `/new` | Create a new session (project defaults, `claude`/`codex`/`grok`/`agy`/`copilot`/`opencode`/`muse`, model + custom ID, effort, Codex fast mode, GitHub repos) |
 | `/model` | Switch model (catalog or custom ID), reasoning effort, and Codex `fast_mode` (fenced while a turn is active) |
-| `/login` | Sign in to the session's native harness CLI (`claude`, `codex`, `grok`, `agy`, `copilot`, `opencode`) directly in your terminal and report auth |
+| `/login` | Sign in to the session's native harness CLI (`claude`, `codex`, `grok`, `agy`, `copilot`, `opencode`, `muse`) directly in your terminal and report auth |
 | `/shell` | Drop into an interactive login shell inside the session's workspace VM (`exit` returns to the TUI) |
 | `/settings` | Rename, move project, Git repos, env & secret vars, wake VM, publish share link, archive/delete |
 | `/files` | Browse `/workspace`, preview files, insert `@path` (`i`) into the composer |

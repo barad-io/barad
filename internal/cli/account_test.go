@@ -152,4 +152,7 @@ func TestSessionPublicationsAndCopilot(t *testing.T) {
 
 	oc := b.ok("sessions", "new", "--agent", "opencode", "--name", "OpenCode session", "--json")
 	contains(t, oc, `"agent": "opencode"`)
+
+	muse := b.ok("sessions", "new", "--agent", "muse", "--name", "Muse session", "--json")
+	contains(t, muse, `"agent": "muse"`)
 }
