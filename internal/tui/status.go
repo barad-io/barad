@@ -174,7 +174,10 @@ func (st *statusTracker) ackUserInput() {
 // emit returns a tea.Raw command if the OSC 7501 sequence changed since the last emission.
 // When switching to a different session ID, the previous session's record is cleared first.
 func (st *statusTracker) emit(c *conversation) tea.Cmd {
-	ps := st.compute(c)
+	return st.emitStatus(st.compute(c))
+}
+
+func (st *statusTracker) emitStatus(ps ansi.ProgramStatus) tea.Cmd {
 	seq := ansi.SetProgramStatus(ps)
 	if seq == "" || seq == st.lastSeq {
 		return nil

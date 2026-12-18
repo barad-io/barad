@@ -27,6 +27,7 @@ import (
 
 	"github.com/barad-io/barad/internal/api"
 	"github.com/barad-io/barad/internal/cli"
+	"github.com/barad-io/barad/internal/herdr"
 	"github.com/barad-io/barad/internal/tui"
 	"github.com/barad-io/barad/internal/update"
 )
@@ -90,12 +91,17 @@ func run(args []string) error {
 		return nil
 	case "update":
 		return selfUpdate()
+	case "herdr":
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+		defer stop()
+		return herdr.Run(ctx, client, args[1:], login)
 	case "help", "-h", "--help":
 		fmt.Print("usage: barad [--single SESSION | SESSION | -r | COMMAND]\n\n" +
 			"  barad                    open the fuzzy session picker\n" +
 			"  barad -r, --resume       resume the last session\n" +
 			"  barad SESSION            attach straight into a session's TUI\n" +
 			"  barad --single SESSION   attach locked to one session (for embedded tabs)\n" +
+			"  barad herdr [SUBCMD]     Herdr multiplexer popup palette, shell split, and opener\n" +
 			"  barad login              sign in: approve this computer in your browser\n" +
 			"  barad logout             sign out on this computer\n" +
 			"  barad update             replace barad with its newest release\n" +

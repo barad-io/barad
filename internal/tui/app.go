@@ -77,6 +77,7 @@ type app struct {
 	status              statusTracker
 	resume              resumeTracker
 	chrome              rexChrome
+	herdr               *herdrReporter
 
 	// Active session + primary-buffer scrollback state.
 	conv              *conversation
@@ -119,6 +120,7 @@ func Run(client *api.Client, opts Options) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	defer func() {
+		a.herdr.close()
 		closeCtx, stop := context.WithTimeout(context.Background(), 2*time.Second)
 		defer stop()
 		client.CloseAllFiles(closeCtx)
@@ -151,6 +153,7 @@ func newApp(client *api.Client, opts Options) *app {
 		wsFetchedDirs:       map[string]map[string]bool{},
 		resume:              resumeTracker{singleSession: opts.SingleSession},
 		chrome:              newRexChrome(opts.SingleSession),
+		herdr:               newHerdrReporter(opts.SingleSession),
 		sb:                  newScrollbackState(),
 		drafts:              map[string]sessionDraft{},
 		sentHistory:         map[string][]string{},
@@ -458,6 +461,12 @@ func (a *app) Init() tea.Cmd {
 	)
 }
 
+func (a *app) emitStatus() tea.Cmd {
+	ps := a.status.compute(a.conv)
+	a.herdr.sync(a.conv, ps)
+	return a.status.emitStatus(ps)
+}
+
 func (a *app) quit() tea.Cmd {
 	if a.conv != nil {
 		sid := a.conv.id
@@ -569,7 +578,7 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 			}
 		}
-		if c := a.status.emit(a.conv); c != nil {
+		if c := a.emitStatus(); c != nil {
 			cmds = append(cmds, c)
 		}
 		return a, tea.Batch(cmds...)
@@ -716,7 +725,7 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				a.ov = &pickerOverlay{}
 			}
 		}
-		if c := a.status.emit(a.conv); c != nil {
+		if c := a.emitStatus(); c != nil {
 			cmds = append(cmds, c)
 		}
 		if c := a.chrome.sync(a.conv); c != nil {
@@ -766,7 +775,7 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				cmds = append(cmds, a.fetchFiles(a.conv.id, ".", false))
 			}
 		}
-		if c := a.status.emit(a.conv); c != nil {
+		if c := a.emitStatus(); c != nil {
 			cmds = append(cmds, c)
 		}
 		if c := a.chrome.sync(a.conv); c != nil {
@@ -852,7 +861,7 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return a, nil
 		}
 		if a.conv != nil && a.conv.id == msg.id {
-			return a, tea.Batch(a.syncConv(a.conv), a.status.emit(a.conv))
+			return a, tea.Batch(a.syncConv(a.conv), a.emitStatus())
 		}
 		return a, nil
 
@@ -1154,6 +1163,7 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return a, a.quit()
 			}
 			a.ov = &pickerOverlay{}
+			a.herdr.clear()
 			cmds = append(cmds, clearTerminalScrollback(), a.status.clear(), a.resume.clear())
 		}
 		if msg.relist {
@@ -1204,7 +1214,7 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.KeyPressMsg:
 		a.status.ackUserInput()
 		cmd := a.handleKey(msg)
-		if stCmd := a.status.emit(a.conv); stCmd != nil {
+		if stCmd := a.emitStatus(); stCmd != nil {
 			return a, tea.Batch(cmd, stCmd)
 		}
 		return a, cmd
@@ -1613,7 +1623,7 @@ func (a *app) attachSession(s wire.Session) tea.Cmd {
 			p.LastSession = s.SessionID
 			p.Read([]wire.Session{s})
 		})
-		return tea.Batch(a.syncConv(a.conv), a.status.emit(a.conv), a.resume.emit(a.conv), a.chrome.sync(a.conv))
+		return tea.Batch(a.syncConv(a.conv), a.emitStatus(), a.resume.emit(a.conv), a.chrome.sync(a.conv))
 	}
 	prevID := ""
 	prevText := ""
@@ -1636,7 +1646,7 @@ func (a *app) attachSession(s wire.Session) tea.Cmd {
 			p.SetDraft(prevID, prevText)
 		}
 	})
-	cmds := []tea.Cmd{a.syncConv(a.conv), a.status.emit(a.conv), a.resume.emit(a.conv), a.chrome.sync(a.conv)}
+	cmds := []tea.Cmd{a.syncConv(a.conv), a.emitStatus(), a.resume.emit(a.conv), a.chrome.sync(a.conv)}
 	if resetCmd := a.sb.scheduleReset(s.SessionID, a.inAltScreen()); resetCmd != nil {
 		cmds = append(cmds, resetCmd)
 	}

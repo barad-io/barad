@@ -1,6 +1,6 @@
 # barad
 
-The coding-agent TUI and CLI for Barad: persistent cloud workspaces, seven native harnesses (`claude`, `codex`, `grok`, `agy`, `copilot`, `opencode`, `muse`), full web-app parity, and first-class terminal multiplexer citizenship (Rex, Ghostty, tmux).
+The coding-agent TUI and CLI for Barad: persistent cloud workspaces, seven native harnesses (`claude`, `codex`, `grok`, `agy`, `copilot`, `opencode`, `muse`), full web-app parity, and first-class terminal multiplexer citizenship (Herdr, Rex, Ghostty, tmux).
 
 ```sh
 curl -fsSL https://github.com/barad-io/barad/releases/latest/download/install.sh | sh
