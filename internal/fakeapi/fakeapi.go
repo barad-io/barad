@@ -23,6 +23,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/barad-io/barad/internal/api"
+	"github.com/barad-io/barad/internal/tunnel"
 	"github.com/barad-io/barad/wire"
 )
 
@@ -348,6 +349,9 @@ func (f *API) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	case path == "/relay":
 		f.relay(w, r)
+		return
+	case path == "/tunnel-relay":
+		f.tunnelRelay(w, r)
 		return
 	case path == "/updates":
 		f.socket(w, r)
@@ -729,6 +733,12 @@ func (f *API) serve(w http.ResponseWriter, r *http.Request) {
 		case parts[2] == "hydrate":
 			fs.S.MachineStatus = wire.MachineStatusHydrating
 			reply(202, map[string]any{})
+		case parts[2] == "tunnel" && r.Method == http.MethodPost:
+			if fs.S.MachineStatus != wire.MachineStatusHydrated {
+				fail(409, "tunnel_unavailable", "tunnel access requires an already hydrated session")
+				return
+			}
+			reply(201, map[string]any{"url": "ws" + strings.TrimPrefix(f.Srv.URL, "http") + "/tunnel-relay?session=" + fs.S.SessionID})
 		case parts[2] == "publications" && len(parts) == 3 && r.Method == http.MethodGet:
 			reply(200, map[string]any{"publications": fs.Publications})
 		case parts[2] == "shares" || (len(parts) == 4 && parts[2] == "publications" && parts[3] == "transcript" && r.Method == http.MethodPost):
@@ -931,4 +941,32 @@ func hash(x, y int) float64 {
 	h := uint32(x*374761393 + y*668265263)
 	h = (h ^ (h >> 13)) * 1274126177
 	return float64(h^(h>>16)) / float64(1<<32)
+}
+
+func (f *API) tunnelRelay(w http.ResponseWriter, r *http.Request) {
+	conn, err := websocket.Accept(w, r, nil)
+	if err != nil {
+		return
+	}
+	defer conn.CloseNow()
+	conn.SetReadLimit(64 << 10)
+	ctx := r.Context()
+	for {
+		_, msg, err := conn.Read(ctx)
+		if err != nil {
+			return
+		}
+		kind, sid, payload, err := tunnel.DecodeFrame(msg)
+		if err != nil {
+			return
+		}
+		switch kind {
+		case tunnel.FrameOpen:
+			_ = conn.Write(ctx, websocket.MessageBinary, tunnel.EncodeFrame(tunnel.FrameOpenOK, sid, nil))
+		case tunnel.FrameData:
+			_ = conn.Write(ctx, websocket.MessageBinary, tunnel.EncodeFrame(tunnel.FrameData, sid, payload))
+		case tunnel.FrameCloseWrite:
+			_ = conn.Write(ctx, websocket.MessageBinary, tunnel.EncodeFrame(tunnel.FrameCloseWrite, sid, nil))
+		}
+	}
 }

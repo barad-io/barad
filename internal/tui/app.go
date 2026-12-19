@@ -106,6 +106,8 @@ type app struct {
 	toast    string
 	toastBad bool
 	toastAt  time.Time
+
+	tunnels map[string]*activeTunnel
 }
 
 type sessionDraft struct {
@@ -120,6 +122,7 @@ func Run(client *api.Client, opts Options) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	defer func() {
+		a.closeAllTunnels()
 		a.herdr.close()
 		closeCtx, stop := context.WithTimeout(context.Background(), 2*time.Second)
 		defer stop()
@@ -478,6 +481,7 @@ func (a *app) quit() tea.Cmd {
 			})
 		}
 	}
+	a.closeAllTunnels()
 	return tea.Sequence(a.status.clear(), a.resume.clear(), tea.Quit)
 }
 
@@ -1073,6 +1077,13 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			mediaType: "image/png",
 		})
 		a.flash("Attached clipboard image", false)
+		return a, nil
+
+	case tunnelOpenedMsg:
+		return a, a.onTunnelOpened(msg)
+
+	case tunnelClosedMsg:
+		a.onTunnelClosed(msg)
 		return a, nil
 
 	case execDoneMsg:

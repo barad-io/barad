@@ -177,6 +177,19 @@ func (c *Client) OpenTerminal(ctx context.Context, sessionID string, rows, cols 
 	return &out, err
 }
 
+// TunnelTicket is a single-use WebSocket URL for forwarding loopback TCP ports
+// from a hydrated session's workspace VM.
+type TunnelTicket struct {
+	URL string `json:"url"`
+}
+
+// OpenTunnel mints a single-use tunnel ticket for an awake session.
+func (c *Client) OpenTunnel(ctx context.Context, sessionID string) (*TunnelTicket, error) {
+	var out TunnelTicket
+	err := c.Do(ctx, http.MethodPost, "/sessions/"+escape(sessionID)+"/tunnel", map[string]any{}, &out)
+	return &out, err
+}
+
 // Activity keeps an awake session awake while you type, in its terminal or
 // a message to it: Barad cannot see either until it is sent. It sleeps ten
 // minutes after the last.

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/barad-io/barad/internal/shell"
+	"github.com/barad-io/barad/internal/tunnel"
 	"github.com/barad-io/barad/wire"
 )
 
@@ -55,6 +56,87 @@ var shellCommand = command{
 			return exitStatus(status)
 		}
 		return nil
+	},
+}
+
+var tunnelCommand = command{
+	usage: "tunnel SESSION PORT [LOCAL:REMOTE…] [--bind 127.0.0.1]",
+	about: "forward loopback TCP ports from a session's workspace to localhost (waking if asleep)",
+	flags: func(fs *flag.FlagSet, c *call) {
+		c.values["bind"] = fs.String("bind", "127.0.0.1", "local address to bind (default 127.0.0.1)")
+	},
+	run: func(c *call) error {
+		if len(c.args) < 2 {
+			return errors.New("pass a session and at least one port (e.g. barad tunnel my-app 3000 or 8080:3000)")
+		}
+		bindHost := c.str("bind")
+		specs := make([]tunnel.Spec, 0, len(c.args)-1)
+		for _, raw := range c.args[1:] {
+			sp, err := tunnel.ParseSpec(raw, bindHost)
+			if err != nil {
+				return err
+			}
+			specs = append(specs, sp)
+		}
+		s, err := c.sessionArg(true)
+		if err != nil {
+			return err
+		}
+		wakeOut := c.out
+		if c.asJSON {
+			wakeOut = io.Discard
+		}
+		if err := shell.Wake(c.ctx, c.api, s, wakeOut); err != nil {
+			return err
+		}
+		ticket, err := c.api.OpenTunnel(c.ctx, s.SessionID)
+		if err != nil {
+			return err
+		}
+		sess, err := tunnel.Dial(c.ctx, ticket.URL, tunnel.Options{
+			OnStreamError: func(port uint16, err error) {
+				if !c.asJSON {
+					fmt.Fprintf(os.Stderr, "tunnel :%d: %v\n", port, err)
+				}
+			},
+		})
+		if err != nil {
+			return err
+		}
+		defer sess.Close()
+
+		forwards := make([]tunnel.Forward, 0, len(specs))
+		for _, sp := range specs {
+			fwd, err := sess.Add(sp)
+			if err != nil {
+				return err
+			}
+			forwards = append(forwards, fwd)
+		}
+		if c.asJSON {
+			if err := c.json(map[string]any{
+				"session_id": s.SessionID,
+				"forwards":   forwards,
+			}); err != nil {
+				return err
+			}
+		} else {
+			label := s.Name
+			if label == "" {
+				label = s.SessionID
+			}
+			fmt.Fprintf(c.out, "Tunneling %s:\n", label)
+			for _, f := range forwards {
+				fmt.Fprintf(c.out, "  %s -> vm:%d\n", f.LocalAddr(), f.RemotePort)
+			}
+			fmt.Fprintln(c.out, "Press Ctrl+C to stop.")
+		}
+		select {
+		case <-c.ctx.Done():
+			return nil
+		case <-sess.Done():
+			return sess.Err()
+		}
 	},
 }
 

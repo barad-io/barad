@@ -63,6 +63,7 @@ var verbs = []struct {
 	{"sessions", "delete", &sessionsDelete}, {"sessions", "login", &loginAgentCommand},
 	{"send", "", &send},
 	{"shell", "", &shellCommand},
+	{"tunnel", "", &tunnelCommand},
 	{"login-agent", "", &loginAgentCommand},
 	{"files", "list", &filesList}, {"files", "cat", &filesCat}, {"files", "get", &filesGet}, {"files", "put", &filesPut},
 	{"projects", "list", &projectsList}, {"projects", "show", &projectsShow}, {"projects", "new", &projectsNew},

@@ -27,6 +27,7 @@ var slashCommands = []slashCmd{
 	{name: "/model", aliases: []string{"/m"}, hint: "Switch model, reasoning effort, or fast mode", run: func(a *app, _ string) tea.Cmd { return a.openModelOverlay() }},
 	{name: "/login", hint: "Sign in to the session's coding agent CLI", run: func(a *app, _ string) tea.Cmd { return a.execLogin() }},
 	{name: "/shell", aliases: []string{"/sh"}, hint: "Open interactive shell in workspace VM", run: func(a *app, _ string) tea.Cmd { return a.execShell() }},
+	{name: "/tunnel", hint: "Forward workspace loopback ports locally (/tunnel 3000)", run: func(a *app, arg string) tea.Cmd { return a.handleTunnelCommand(arg) }},
 	{name: "/settings", hint: "Rename, project, repos, env vars, wake, share, archive", run: func(a *app, _ string) tea.Cmd { return a.openSettingsOverlay() }},
 	{name: "/files", aliases: []string{"/f"}, hint: "Browse /workspace files and preview", run: func(a *app, arg string) tea.Cmd { return a.openFilesOverlay(arg) }},
 	{name: "/tools", hint: "Inspect full tool diffs/outputs & load older history", run: func(a *app, _ string) tea.Cmd { return a.openToolsOverlay() }},
@@ -497,7 +498,13 @@ func (a *app) renderFooter(w int) Line {
 	}
 	badge := a.otherSessionsBadge(w)
 	var right Line
+	if tb := a.tunnelBadge(); tb != "" {
+		right = append(right, S(tb, SOk))
+	}
 	if len(badge) > 0 {
+		if len(right) > 0 {
+			right = append(right, S(" · ", SFaint))
+		}
 		right = append(right, badge...)
 	}
 	if !a.online {
