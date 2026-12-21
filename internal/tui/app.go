@@ -365,7 +365,7 @@ func (a *app) needsFastTick() bool {
 	}
 	if a.conv != nil {
 		s := a.conv.session
-		if !a.conv.initialized || a.conv.loadingOlder || a.sb.isClearing() ||
+		if !a.conv.initialized || a.conv.loadingOlder || a.conv.backfilling || a.sb.isClearing() ||
 			s.CurrentTurnID != "" || s.HasBackgroundTasks() ||
 			s.MachineStatus == wire.MachineStatusHydrating || len(a.conv.sending) > 0 {
 			return true
@@ -762,6 +762,11 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			a.updatePrefs(func(p *prefs.Prefs) { p.Read([]wire.Session{s}) })
 		}
 		var cmds []tea.Cmd
+		if !more && !a.sb.headerPrinted && !a.conv.backfilling {
+			if bf := a.maybeAutoBackfill(); bf != nil {
+				cmds = append(cmds, bf)
+			}
+		}
 		if flushCmd := a.flushCommitted(); flushCmd != nil {
 			cmds = append(cmds, flushCmd)
 		}
@@ -792,7 +797,12 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return a, nil
 		}
 		a.conv.loadingOlder = false
+		wasBackfilling := a.conv.backfilling
 		if msg.err != nil {
+			a.conv.backfilling = false
+			if wasBackfilling {
+				return a, a.flushCommitted()
+			}
 			a.flash(msg.err.Error(), true)
 			return a, nil
 		}
@@ -809,8 +819,16 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		for _, b := range a.conv.blocks() {
 			if !beforeKeys[b.key] {
 				newlyLoaded = append(newlyLoaded, b)
-				a.sb.committed[b.key] = true
 			}
+		}
+		if wasBackfilling {
+			if len(newlyLoaded) > 0 {
+				if bf := a.maybeAutoBackfill(); bf != nil {
+					return a, bf
+				}
+			}
+			a.conv.backfilling = false
+			return a, a.flushCommitted()
 		}
 		if len(newlyLoaded) > 0 {
 			a.flash("Loaded earlier history", false)
@@ -819,17 +837,12 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				delta := max(0, newLines-oldLines)
 				bodyH := a.transcript.bodyHeight(a.h)
 				a.transcript.scroll = max(0, a.transcript.scroll+delta-max(1, bodyH/2))
+				// Schedule a clean primary-scrollback redraw on pager exit so
+				// newly loaded earlier turns appear in native terminal scrollback.
+				a.sb.scheduleReset(a.conv.id, true)
 				return a, nil
 			}
-			// Print the newly loaded older blocks to scrollback cleanly.
-			var lines []string
-			lines = append(lines, Line{S("── Earlier history ──", SFaint)}.Paint(nil, 0))
-			olderW := a.transcriptWidth()
-			for _, b := range newlyLoaded {
-				lines = append(lines, renderExchange(a.conv, b.ex, olderW, a.prefs.Work, a.frame, a.now, a.cancelRequestedOn)...)
-				lines = append(lines, "")
-			}
-			return a, a.sb.queuePrint(lines, a.h)
+			return a, a.sb.scheduleReset(a.conv.id, false)
 		}
 		a.flash("No older messages", false)
 		return a, nil
@@ -1436,7 +1449,7 @@ func (a *app) View() tea.View {
 
 	// 1. Live active/unflushed exchange (streaming text, active tools, spinner).
 	if a.conv != nil {
-		if !a.conv.initialized || a.sb.isClearing() {
+		if !a.conv.initialized || a.conv.backfilling || a.sb.isClearing() {
 			sections = append(sections, "", Line{S("  "+Spinner[a.frame%len(Spinner)]+" Loading conversation…", SMuted)}.Paint(nil, 0))
 		} else {
 			if a.conv.loadingOlder {
@@ -1529,12 +1542,38 @@ func (a *app) transcriptWidth() int {
 	return max(a.w-2, 28)
 }
 
+const maxAutoBackfillPages = 4
+
+// maybeAutoBackfill fetches older transcript pages before the initial primary
+// scrollback flush when a tool-heavy 128 KiB /sync page renders shorter than
+// two viewports with tools folded (matching app.barad.io's underflow fill).
+func (a *app) maybeAutoBackfill() tea.Cmd {
+	if a.conv == nil || !a.conv.initialized || !a.conv.hasOlder || a.conv.loadingOlder || a.conv.backfillPages >= maxAutoBackfillPages {
+		return nil
+	}
+	target := max(a.h*2, 80)
+	w := a.transcriptWidth()
+	total := 0
+	for _, b := range a.conv.blocks() {
+		if b.moving {
+			break
+		}
+		total += 1 + len(renderExchange(a.conv, b.ex, w, a.prefs.Work, a.frame, a.now, a.cancelRequestedOn))
+		if total >= target {
+			return nil
+		}
+	}
+	a.conv.backfilling = true
+	a.conv.backfillPages++
+	return a.loadOlder()
+}
+
 // flushCommitted prints newly settled immutable blocks ONCE into the terminal's
 // native primary scrollback via tea.Println so native scroll, selection, and
 // copy work seamlessly. Walking in chronological order and stopping at the first
 // moving block preserves exact transcript ordering.
 func (a *app) flushCommitted() tea.Cmd {
-	if a.conv == nil || !a.conv.initialized || !a.sb.canFlush(a.inAltScreen()) {
+	if a.conv == nil || !a.conv.initialized || a.conv.backfilling || !a.sb.canFlush(a.inAltScreen()) {
 		return nil
 	}
 	w := a.transcriptWidth()

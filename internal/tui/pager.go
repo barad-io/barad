@@ -139,6 +139,9 @@ func (p *transcriptPager) Key(a *app, k tea.KeyPressMsg) tea.Cmd {
 	case "f", "space", " ":
 		p.scroll = min(maxScroll, p.scroll+pageStep)
 	case "up", "k":
+		if p.scroll == 0 && a.conv != nil && a.conv.hasOlder && !a.conv.loadingOlder {
+			return a.loadOlder()
+		}
 		if p.scroll > 0 {
 			p.scroll--
 		}

@@ -29,6 +29,8 @@ type conversation struct {
 	before          int64
 	hasOlder        bool
 	loadingOlder    bool
+	backfilling     bool
+	backfillPages   int
 	syncing, resync bool
 
 	// Legacy v1 event-streamed text + v2 retry notice.

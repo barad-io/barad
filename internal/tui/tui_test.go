@@ -1900,3 +1900,80 @@ func TestCodexWebSearchAndFullFSFilesOverlay(t *testing.T) {
 		t.Fatalf("expected no ../ at /, got %+v", ovRoot.items)
 	}
 }
+
+func TestScrollbackAutoBackfillAndPagerSync(t *testing.T) {
+	a, _ := setupApp(t, Options{SessionQuery: "checkout"})
+	// 1. Simulate a short initial /sync page with hasOlder=true: auto-backfill
+	//    holds the initial scrollback flush until older history loads, then
+	//    commits both older and newer blocks in chronological order.
+	now := time.Now()
+	s := a.conv.session
+	a.conv = newConversation(s)
+	a.sb = newScrollbackState()
+	a.h = 40
+
+	_, cmd := a.Update(syncMsg{
+		id: s.SessionID,
+		data: &api.Sync{
+			Session:                s,
+			Turns:                  []wire.Turn{{TurnID: "t2", Status: wire.TurnStatusCompleted, CreatedAt: now}},
+			Items:                  []wire.TranscriptItem{{Sequence: 20, TurnID: "t2", Kind: wire.ItemKindUser, Payload: json.RawMessage(`{"text":"latest prompt"}`), CreatedAt: now}},
+			TranscriptNextCursor:   20,
+			TranscriptBeforeCursor: 20,
+			TranscriptHasOlder:     true,
+		},
+	})
+	if !a.conv.backfilling || a.conv.backfillPages != 1 || cmd == nil {
+		t.Fatalf("expected auto-backfill to start on underfilled initial sync (backfilling=%v pages=%d cmd=%v)", a.conv.backfilling, a.conv.backfillPages, cmd != nil)
+	}
+	if a.sb.headerPrinted {
+		t.Fatal("initial scrollback flush must wait until auto-backfill completes")
+	}
+
+	// Deliver older page with HasOlder=false -> backfill completes and flushes chronologically.
+	_, flushCmd := a.Update(olderMsg{
+		id: s.SessionID,
+		data: &api.Older{
+			Turns:        []wire.Turn{{TurnID: "t1", Status: wire.TurnStatusCompleted, CreatedAt: now.Add(-time.Minute)}},
+			Items:        []wire.TranscriptItem{{Sequence: 10, TurnID: "t1", Kind: wire.ItemKindUser, Payload: json.RawMessage(`{"text":"earlier prompt"}`), CreatedAt: now.Add(-time.Minute)}},
+			BeforeCursor: 10,
+			HasOlder:     false,
+		},
+	})
+	if a.conv.backfilling {
+		t.Fatal("expected backfilling to finish when HasOlder becomes false")
+	}
+	if !a.sb.headerPrinted || flushCmd == nil {
+		t.Fatalf("expected initial scrollback flush after backfill (headerPrinted=%v cmd=%v)", a.sb.headerPrinted, flushCmd != nil)
+	}
+	if !a.sb.committed["user:10"] || !a.sb.committed["user:20"] {
+		t.Fatalf("expected both earlier and latest blocks committed, got %+v", a.sb.committed)
+	}
+
+	// 2. Loading older history inside PgUp pager schedules a clean primary-scrollback
+	//    redraw on pager exit, and pressing Up at scroll==0 triggers loadOlder().
+	a.conv.hasOlder = true
+	a.conv.before = 10
+	openCmd := a.openTranscriptPager()
+	if openCmd == nil || !a.conv.loadingOlder {
+		t.Fatalf("expected openTranscriptPager on short transcript to trigger loadOlder (cmd=%v loading=%v)", openCmd != nil, a.conv.loadingOlder)
+	}
+	a.conv.loadingOlder = false
+	a.transcript.scroll = 0
+	upCmd := a.transcript.Key(a, tea.KeyPressMsg{Code: tea.KeyUp})
+	if upCmd == nil || !a.conv.loadingOlder {
+		t.Fatalf("expected Up at top of pager to trigger loadOlder (cmd=%v loading=%v)", upCmd != nil, a.conv.loadingOlder)
+	}
+	_, _ = a.Update(olderMsg{
+		id: s.SessionID,
+		data: &api.Older{
+			Turns:        []wire.Turn{{TurnID: "t0", Status: wire.TurnStatusCompleted, CreatedAt: now.Add(-2 * time.Minute)}},
+			Items:        []wire.TranscriptItem{{Sequence: 5, TurnID: "t0", Kind: wire.ItemKindUser, Payload: json.RawMessage(`{"text":"oldest prompt"}`), CreatedAt: now.Add(-2 * time.Minute)}},
+			BeforeCursor: 5,
+			HasOlder:     false,
+		},
+	})
+	if !a.sb.clearAfterAlt {
+		t.Fatal("expected olderMsg loaded inside PgUp pager to schedule primary-scrollback redraw on exit")
+	}
+}
