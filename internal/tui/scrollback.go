@@ -16,15 +16,17 @@ const (
 	sbShrinking
 )
 
-// scrollbackState coordinates primary-buffer tea.Println commits with alt-screen
-// transitions, full scrollback clears (session switch / Ctrl+T redraw), and
-// 1-frame viewport shrinks so Bubble Tea's inline renderer never duplicates
-// lines or leaves blank rows below the composer.
+// scrollbackState coordinates primary-buffer raw CRLF commits with alt-screen
+// transitions, atomic scrollback clears (session switch / Ctrl+T / resize
+// redraw), and 1-frame cursor-parking shrinks so Bubble Tea's inline renderer
+// never emits CSI IL (which breaks scrollback in foot/Alacritty), never leaks
+// loading lines into scrollback, and never flashes blank frames on open.
 type scrollbackState struct {
 	phase           scrollbackPhase
 	wasAlt          bool
 	clearAfterAlt   bool
 	clearSessionID  string
+	needsClear      bool
 	gen             uint64
 	lastViewLines   int
 	lastChromeLines int
@@ -66,6 +68,7 @@ func (sb *scrollbackState) scheduleReset(sid string, inAlt bool) tea.Cmd {
 	sb.headerPrinted = false
 	sb.flushedWidth = 0
 	sb.pending = nil
+	sb.needsClear = false
 	sb.gen++
 	if inAlt || sb.wasAlt {
 		sb.clearAfterAlt = true
@@ -110,6 +113,7 @@ func (sb *scrollbackState) onAltExited(msg altExitedMsg, currentSID string, term
 	if msg.clearScrollback {
 		if currentSID != "" && (msg.sessionID == "" || currentSID == msg.sessionID) {
 			sb.phase = sbClearing
+			sb.needsClear = false
 			sb.gen++
 			gen := sb.gen
 			return false, tea.Sequence(
@@ -145,16 +149,21 @@ func (sb *scrollbackState) onCleared(msg scrollbackClearedMsg, currentSID string
 	return currentSID != "" && currentSID == msg.id
 }
 
-// queuePrint stages lines to emit directly into the terminal's primary
-// scrollback using plain CRLF writes (avoiding Bubble Tea v2's CSI IL
-// insertAbove, which breaks native scrollback in foot/Alacritty).
+// queuePrint emits lines directly into the terminal's primary scrollback using
+// plain CRLF writes (zero CSI IL).
 //
-// While sb.phase == sbShrinking, View() returns an empty inline frame so
-// Bubble Tea erases the bottom composer cleanly and parks the cursor at (0, 0)
-// of the inline region before flushPendingMsg streams the lines out.
+// When the previous inline View() was <= 1 line tall, Bubble Tea's relative
+// cursor y is already 0, so lines stream immediately in one atomic DECSET 2026
+// frame with zero blank-frame flicker. Otherwise, collapse the inline frame to
+// 1 line for one tick (20ms) so Bubble Tea parks y at 0 before streaming.
 func (sb *scrollbackState) queuePrint(lines []string, termH int) tea.Cmd {
 	if len(lines) == 0 {
 		return nil
+	}
+	if sb.phase == sbReady && len(sb.pending) == 0 && sb.lastViewLines <= 1 {
+		clearFirst := sb.needsClear
+		sb.needsClear = false
+		return writeScrollbackRaw(lines, clearFirst)
 	}
 	sb.pending = append(sb.pending, lines...)
 	sb.phase = sbShrinking
@@ -182,19 +191,25 @@ func (sb *scrollbackState) drain(termH int) tea.Cmd {
 	if len(lines) == 0 {
 		return nil
 	}
-	return writeScrollbackRaw(lines)
+	clearFirst := sb.needsClear
+	sb.needsClear = false
+	return writeScrollbackRaw(lines, clearFirst)
 }
 
 // writeScrollbackRaw writes immutable lines straight to the primary terminal
 // buffer using plain CRLF inside synchronized output (DECSET 2026) with zero
 // CSI IL (InsertLine), so native scrollback and mouse wheel work identically
 // across foot, Alacritty, Ghostty, Kitty, iTerm2, Rex, and tmux.
-func writeScrollbackRaw(lines []string) tea.Cmd {
+func writeScrollbackRaw(lines []string, clearFirst bool) tea.Cmd {
 	if len(lines) == 0 {
 		return nil
 	}
 	var b strings.Builder
-	b.WriteString("\x1b[?2026h\r\x1b[J")
+	if clearFirst {
+		b.WriteString("\x1b[?2026h\x1b[2J\x1b[3J\x1b[H")
+	} else {
+		b.WriteString("\x1b[?2026h\r\x1b[J")
+	}
 	for _, line := range lines {
 		b.WriteString(line)
 		b.WriteString("\x1b[K\r\n")

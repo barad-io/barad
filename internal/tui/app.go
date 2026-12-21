@@ -532,7 +532,7 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if a.conv != nil && a.conv.initialized && a.sb.flushedWidth > 0 && a.transcriptWidth() != a.sb.flushedWidth {
 			a.resizeGen++
 			gen := a.resizeGen
-			return a, tea.Tick(80*time.Millisecond, func(time.Time) tea.Msg {
+			return a, tea.Tick(150*time.Millisecond, func(time.Time) tea.Msg {
 				return resizeReflowMsg{gen: gen}
 			})
 		}
@@ -1446,9 +1446,24 @@ func (a *app) View() tea.View {
 		return v
 	}
 	if a.sb.phase == sbShrinking {
-		// Briefly collapse the inline frame so Bubble Tea erases the old bottom
-		// chrome and parks its relative cursor at (0, 0) before raw CRLF writes.
-		v := tea.NewView("")
+		// Collapse the inline frame to the single-line status footer so Bubble Tea
+		// keeps its relative cursor at y == 0 without flashing an empty void.
+		a.sb.recordView(1, 1)
+		v := tea.NewView(a.renderFooter(w).Paint(nil, 0))
+		v.AltScreen = false
+		v.MouseMode = tea.MouseModeNone
+		v.WindowTitle = a.windowTitle()
+		return v
+	}
+	if a.conv != nil && (!a.conv.initialized || a.conv.backfilling || a.sb.isClearing()) {
+		// Single-line loading/clearing state keeps relative cursor at y == 0 so the
+		// scrollback flush streams atomically in one DECSET 2026 frame with zero blink.
+		a.sb.recordView(1, 1)
+		line := a.renderFooter(w).Paint(nil, 0)
+		if !a.conv.initialized || a.conv.backfilling {
+			line = Line{S("  "+Spinner[a.frame%len(Spinner)]+" Loading conversation…", SMuted)}.Paint(nil, 0)
+		}
+		v := tea.NewView(line)
 		v.AltScreen = false
 		v.MouseMode = tea.MouseModeNone
 		v.WindowTitle = a.windowTitle()
@@ -1458,42 +1473,38 @@ func (a *app) View() tea.View {
 
 	// 1. Live active/unflushed exchange (streaming text, active tools, spinner).
 	if a.conv != nil {
-		if !a.conv.initialized || a.conv.backfilling || a.sb.isClearing() {
-			sections = append(sections, "", Line{S("  "+Spinner[a.frame%len(Spinner)]+" Loading conversation…", SMuted)}.Paint(nil, 0))
-		} else {
-			if a.conv.loadingOlder {
-				sections = append(sections, "", Line{S("  "+Spinner[a.frame%len(Spinner)]+" Loading earlier history…", SMuted)}.Paint(nil, 0))
+		if a.conv.loadingOlder {
+			sections = append(sections, "", Line{S("  "+Spinner[a.frame%len(Spinner)]+" Loading earlier history…", SMuted)}.Paint(nil, 0))
+		}
+		// Render every block not yet committed to primary scrollback.
+		blocks := a.conv.blocks()
+		hasPrinted := a.sb.headerPrinted || len(a.sb.committed) > 0
+		tw := a.transcriptWidth()
+		for _, b := range blocks {
+			if a.sb.committed[b.key] {
+				continue
 			}
-			// Render every block not yet committed to primary scrollback.
-			blocks := a.conv.blocks()
-			hasPrinted := a.sb.headerPrinted || len(a.sb.committed) > 0
-			tw := a.transcriptWidth()
-			for _, b := range blocks {
-				if a.sb.committed[b.key] {
-					continue
-				}
-				if hasPrinted || len(sections) > 0 {
-					sections = append(sections, "")
-				}
-				rendered := renderExchange(a.conv, b.ex, tw, a.prefs.Work, a.frame, a.now, a.cancelRequestedOn)
-				sections = append(sections, rendered...)
+			if hasPrinted || len(sections) > 0 {
+				sections = append(sections, "")
 			}
-			// Auth Gate / legacy notices.
-			if a.conv.session.AuthRequired() {
-				sections = append(sections, "", Line{
-					S("⚠ ", SWarn.Bold(true)),
-					S("Sign-in required for "+harnessLabel(a.conv.session.HarnessID())+" — run ", SWarn),
-					S("/login", SAccent.Bold(true)),
-					S(" to authenticate and run queued prompts", SWarn),
-				}.Paint(nil, 0))
-			} else if !a.conv.session.IsV2() {
-				sections = append(sections, "", Line{
-					S("ℹ ", SAgent),
-					S("Legacy read-only session — run ", SMuted),
-					S("/continue", SAccent.Bold(true)),
-					S(" to continue in a new v2 session", SMuted),
-				}.Paint(nil, 0))
-			}
+			rendered := renderExchange(a.conv, b.ex, tw, a.prefs.Work, a.frame, a.now, a.cancelRequestedOn)
+			sections = append(sections, rendered...)
+		}
+		// Auth Gate / legacy notices.
+		if a.conv.session.AuthRequired() {
+			sections = append(sections, "", Line{
+				S("⚠ ", SWarn.Bold(true)),
+				S("Sign-in required for "+harnessLabel(a.conv.session.HarnessID())+" — run ", SWarn),
+				S("/login", SAccent.Bold(true)),
+				S(" to authenticate and run queued prompts", SWarn),
+			}.Paint(nil, 0))
+		} else if !a.conv.session.IsV2() {
+			sections = append(sections, "", Line{
+				S("ℹ ", SAgent),
+				S("Legacy read-only session — run ", SMuted),
+				S("/continue", SAccent.Bold(true)),
+				S(" to continue in a new v2 session", SMuted),
+			}.Paint(nil, 0))
 		}
 	}
 	liveLines := len(sections)
@@ -1551,16 +1562,16 @@ func (a *app) transcriptWidth() int {
 	return max(a.w-2, 28)
 }
 
-const maxAutoBackfillPages = 4
+const maxAutoBackfillPages = 6
 
 // maybeAutoBackfill fetches older transcript pages before the initial primary
 // scrollback flush when a tool-heavy 128 KiB /sync page renders shorter than
-// two viewports with tools folded (matching app.barad.io's underflow fill).
+// three viewports with tools folded (matching app.barad.io's underflow fill).
 func (a *app) maybeAutoBackfill() tea.Cmd {
 	if a.conv == nil || !a.conv.initialized || !a.conv.hasOlder || a.conv.loadingOlder || a.conv.backfillPages >= maxAutoBackfillPages {
 		return nil
 	}
-	target := max(a.h*2, 80)
+	target := max(a.h*3, 120)
 	w := a.transcriptWidth()
 	total := 0
 	for _, b := range a.conv.blocks() {
@@ -1706,7 +1717,11 @@ func (a *app) attachSession(s wire.Session) tea.Cmd {
 		}
 	})
 	cmds := []tea.Cmd{a.syncConv(a.conv), a.emitStatus(), a.resume.emit(a.conv), a.chrome.sync(a.conv)}
-	if resetCmd := a.sb.scheduleReset(s.SessionID, a.inAltScreen()); resetCmd != nil {
+	if prevID == "" && !a.sb.headerPrinted && !a.inAltScreen() && !a.sb.wasAlt {
+		// Fresh direct launch (`barad <id>`): skip the premature clear + 35ms tick
+		// and let the initial writeScrollbackRaw perform one single atomic clear+write.
+		a.sb.needsClear = true
+	} else if resetCmd := a.sb.scheduleReset(s.SessionID, a.inAltScreen()); resetCmd != nil {
 		cmds = append(cmds, resetCmd)
 	}
 	return tea.Batch(cmds...)

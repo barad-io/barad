@@ -868,10 +868,10 @@ func TestDeferredFlushAfterTallLiveView(t *testing.T) {
 	if len(a.sb.pending) == 0 || a.sb.phase != sbShrinking {
 		t.Fatalf("expected settled turn to stage lines in sb.pending and enter sbShrinking (pending=%d phase=%v)", len(a.sb.pending), a.sb.phase)
 	}
-	// While sbShrinking, View() collapses to an empty inline frame so Bubble Tea
-	// parks the relative cursor at (0, 0) before raw CRLF scrollback writes.
-	if got := a.View().Content; got != "" {
-		t.Fatalf("expected empty inline View() during sbShrinking, got %q", got)
+	// While sbShrinking, View() collapses to a single-line status footer so
+	// Bubble Tea parks the relative cursor at y == 0 without flashing a blank void.
+	if got := a.View().Content; got == "" || strings.Contains(got, "\n") {
+		t.Fatalf("expected single-line footer View() during sbShrinking, got %q", got)
 	}
 	// flushPendingMsg drains sb.pending with raw CRLF (no CSI IL) and restores normal View().
 	_, drainCmd := a.Update(flushPendingMsg{gen: a.sb.gen})
@@ -881,6 +881,52 @@ func TestDeferredFlushAfterTallLiveView(t *testing.T) {
 	_ = a.View()
 	if a.sb.lastViewLines != a.sb.lastChromeLines {
 		t.Fatalf("expected idle View() == chrome (%d lines) after drain, got %d", a.sb.lastChromeLines, a.sb.lastViewLines)
+	}
+}
+
+func TestFreshLaunchAtomicFlushAndResetNoDoubleClear(t *testing.T) {
+	f := fakeapi.New(0)
+	t.Cleanup(f.Srv.Close)
+	c := f.SignIn(t, t.TempDir())
+	a := newApp(c, Options{SessionQuery: "checkout"})
+	a.w, a.h = 100, 32
+
+	// 1. Fresh direct launch: attachSession skips premature sbClearing and marks needsClear.
+	listMsg := a.list()().(sessionsMsg)
+	_, attachCmd := a.Update(listMsg)
+	if a.conv == nil {
+		t.Fatal("expected direct session attach")
+	}
+	if a.sb.isClearing() || !a.sb.needsClear {
+		t.Fatalf("expected fresh launch to defer clear to atomic flush (phase=%v needsClear=%v)", a.sb.phase, a.sb.needsClear)
+	}
+	// Loading view stays 1 line tall so cursor y == 0 and first flush streams immediately.
+	if got := a.View().Content; got == "" || strings.Contains(got, "\n") || a.sb.lastViewLines != 1 {
+		t.Fatalf("expected 1-line loading View() on fresh launch, got lines=%d content=%q", a.sb.lastViewLines, got)
+	}
+	// Running initial sync flushes immediately without entering sbShrinking and clears needsClear.
+	runCmd(a, attachCmd)
+	if a.sb.phase != sbReady || len(a.sb.pending) != 0 || a.sb.needsClear || !a.sb.headerPrinted {
+		t.Fatalf("expected immediate atomic flush on fresh launch (phase=%v pending=%d needsClear=%v header=%v)",
+			a.sb.phase, len(a.sb.pending), a.sb.needsClear, a.sb.headerPrinted)
+	}
+
+	// 2. Subsequent reset (e.g. Ctrl+T / resize reflow) clears once in scheduleReset and
+	// does NOT leave needsClear=true (avoiding a duplicate CSI 2J/3J on re-flush).
+	if cmd := a.sb.scheduleReset(a.conv.id, false); cmd == nil {
+		t.Fatal("expected scheduleReset cmd")
+	}
+	if !a.sb.isClearing() || a.sb.needsClear {
+		t.Fatalf("expected scheduleReset to enter sbClearing with needsClear=false (phase=%v needsClear=%v)", a.sb.phase, a.sb.needsClear)
+	}
+	// During sbClearing on an already-initialized session, View() shows single-line footer (not "Loading conversation…").
+	if got := ansi.Strip(a.View().Content); got == "" || strings.Contains(got, "\n") || strings.Contains(got, "Loading conversation") {
+		t.Fatalf("expected 1-line footer during in-place sbClearing, got %q", got)
+	}
+	_, flushCmd := a.Update(scrollbackClearedMsg{id: a.conv.id, gen: a.sb.gen})
+	if flushCmd == nil || a.sb.phase != sbReady || a.sb.needsClear {
+		t.Fatalf("expected immediate re-flush after scrollbackClearedMsg (cmd=%v phase=%v needsClear=%v)",
+			flushCmd != nil, a.sb.phase, a.sb.needsClear)
 	}
 }
 
