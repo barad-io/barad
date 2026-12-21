@@ -14,12 +14,12 @@ func TestReadUnreadAndArchived(t *testing.T) {
 	b := newBarad(t)
 	// The first look counts everything so far as read, as the app does.
 	out := b.ok("sessions")
-	contains(t, out, "Fix the flaky checkout test", "idle", "Upgrade the payments SDK", "failed")
+	contains(t, out, "Fix the flaky checkout test", "idle", "Upgrade the payments SDK", "error")
 	contains(t, b.ok("sessions", "--unread"), "Nothing unread.")
 
 	contains(t, b.ok("sessions", "unread", "checkout"), "Marked Fix the flaky checkout test unread")
 	out = b.ok("sessions", "--unread")
-	contains(t, out, "Fix the flaky checkout test", "ready")
+	contains(t, out, "Fix the flaky checkout test", "unread")
 	if strings.Contains(out, "Upgrade the payments SDK") {
 		t.Fatalf("a read session is listed as unread:\n%s", out)
 	}

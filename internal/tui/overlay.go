@@ -352,7 +352,7 @@ func (p *pickerOverlay) View(a *app, w, maxH int) []Line {
 	groupName := func(g api.Group) string {
 		switch g {
 		case api.NeedsYou:
-			return "NEEDS YOU · unread, sign-in, or failed"
+			return "NEEDS YOU · unread, sign-in, or error"
 		case api.Running:
 			return "RUNNING · active or waking"
 		default:
@@ -446,17 +446,7 @@ func (p *pickerOverlay) View(a *app, w, maxH int) []Line {
 			dot = S("◆ ", SOk)
 		}
 
-		statusSt := SFaint
-		switch standing.Word {
-		case "working", "waking":
-			statusSt = SAgent
-		case "sign-in required":
-			statusSt = SWarn.Bold(true)
-		case "failed":
-			statusSt = SDanger
-		case "ready":
-			statusSt = SAccent
-		}
+		statusSt := standingStyle(standing.Word, false)
 		if selected {
 			if statusSt.GetForeground() == TextFaint {
 				statusSt = SText.Bold(true)

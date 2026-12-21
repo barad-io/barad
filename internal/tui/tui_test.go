@@ -133,7 +133,7 @@ func TestPrimaryBufferInlineAndNoMouseCapture(t *testing.T) {
 		t.Fatalf("unexpected window title: %q", v.WindowTitle)
 	}
 	plain := ansi.Strip(v.Content)
-	if !strings.Contains(plain, "Fix the flaky checkout test") || !strings.Contains(plain, "claude/claude-opus-5/high") || !strings.Contains(plain, "ctx 30%") || !strings.Contains(plain, "awake") {
+	if !strings.Contains(plain, "Fix the flaky checkout test") || !strings.Contains(plain, "claude/claude-opus-5/high") || !strings.Contains(plain, "ctx 30%") || !strings.Contains(plain, "idle") {
 		t.Fatalf("footer missing expected metadata:\n%s", plain)
 	}
 	// Settled blocks should have been committed cleanly to primary scrollback.
@@ -287,7 +287,7 @@ func TestAuthGateBannerAndQueuedPrompt(t *testing.T) {
 	if !strings.Contains(plain, "Waiting for sign-in · will run automatically") {
 		t.Fatalf("expected queued prompt banner:\n%s", plain)
 	}
-	if !strings.Contains(plain, "sign-in required") {
+	if !strings.Contains(plain, "sign-in") {
 		t.Fatalf("expected footer sign-in required state:\n%s", plain)
 	}
 }
@@ -635,17 +635,17 @@ func TestBackgroundSessionNotifications(t *testing.T) {
 	}
 
 	// 2. Once toast fades, persistent unread badge remains on the right side of the status bar,
-	// while this session's state ("awake") sits on the left with the session metadata.
+	// while this session's state ("idle") sits on the left with the session metadata.
 	a.toast = ""
 	persistedFooter := ansi.Strip(a.renderFooter(110).Paint(nil, 0))
 	if !strings.Contains(persistedFooter, "1 unread") {
 		t.Fatalf("expected persistent unread badge in footer, got:\n%s", persistedFooter)
 	}
-	if !strings.HasPrefix(persistedFooter, "awake · ") {
-		t.Fatalf("expected VM/session state 'awake' at the leftmost edge of the status bar:\n%s", persistedFooter)
+	if !strings.HasPrefix(persistedFooter, "idle · ") {
+		t.Fatalf("expected VM/session state 'idle' at the leftmost edge of the status bar:\n%s", persistedFooter)
 	}
-	if strings.Index(persistedFooter, "awake") > strings.Index(persistedFooter, "1 unread") {
-		t.Fatalf("expected session state 'awake' on the left and Barad-wide '1 unread' on the right:\n%s", persistedFooter)
+	if strings.Index(persistedFooter, "idle") > strings.Index(persistedFooter, "1 unread") {
+		t.Fatalf("expected session state 'idle' on the left and Barad-wide '1 unread' on the right:\n%s", persistedFooter)
 	}
 	// Compact width still displays compact badge.
 	narrowFooter := ansi.Strip(a.renderFooter(48).Paint(nil, 0))
@@ -1196,7 +1196,7 @@ func TestUserPromptBeforeTurnStartsNeverSwallowsActiveTurn(t *testing.T) {
 		t.Fatal("active turn must not commit while still running")
 	}
 	view := ansi.Strip(a.View().Content)
-	for _, want := range []string{"grep openReviewWorkspaceFile", "working"} {
+	for _, want := range []string{"grep openReviewWorkspaceFile", "running"} {
 		if !strings.Contains(view, want) {
 			t.Fatalf("expected live View() to display active turn details (%q), got:\n%s", want, view)
 		}
@@ -1281,8 +1281,8 @@ func TestDuplexBackgroundTasksSteeringAutonomousAndRegate(t *testing.T) {
 		}
 	}
 	st := api.StandingOf(a.conv.session, "", false)
-	if st.Word != "working" || st.Group != api.Running {
-		t.Fatalf("expected StandingOf with active_background_tasks=2 to be working/Running, got %+v", st)
+	if st.Word != "running" || st.Group != api.Running {
+		t.Fatalf("expected StandingOf with active_background_tasks=2 to be running/Running, got %+v", st)
 	}
 	osc := a.status.compute(a.conv)
 	if osc.State != ansi.ProgramStateWorking || osc.Message != "2 background tasks running · Run integration tests, Research auth" {

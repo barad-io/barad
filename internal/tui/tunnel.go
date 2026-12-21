@@ -58,7 +58,7 @@ func (a *app) startTunnels(rawSpecs []string) tea.Cmd {
 		return nil
 	}
 	if s.MachineStatus != wire.MachineStatusHydrated {
-		a.flash("Workspace is sleeping — wake it first (/settings → Wake)", true)
+		a.flash("Workspace is asleep — wake it first (/settings → Wake)", true)
 		return nil
 	}
 	specs := make([]tunnel.Spec, 0, len(rawSpecs))

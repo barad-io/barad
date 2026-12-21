@@ -180,7 +180,7 @@ func TestStartingWorkingWithAndEndingSessions(t *testing.T) {
 		t.Fatalf("a blank name: %s", out)
 	}
 
-	contains(t, b.ok("sessions"), "NAME", "Fix the flaky checkout test", "idle", "Acme", "Move the billing cron to the queue", "working")
+	contains(t, b.ok("sessions"), "NAME", "Fix the flaky checkout test", "idle", "Acme", "Move the billing cron to the queue", "running")
 	contains(t, b.ok("send", "checkout", "Add", "a", "regression", "test"), "Sent to Fix the flaky checkout test")
 	b.ok("sessions", "edit", "payments", "--fast", "on", "--name", "SDK upgrade", "--project", "ops")
 	sdk := b.f.Find("ses_sdk").S

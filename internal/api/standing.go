@@ -13,7 +13,7 @@ const (
 
 // Standing is a session's state: one short phrase, and the group it files under.
 type Standing struct {
-	Word  string // failed, sign-in required, working, waking, ready, asleep, idle or archived
+	Word  string // error, sign-in, running, waking, unread, idle, saving, asleep or archived
 	Group Group
 }
 
@@ -21,17 +21,18 @@ type Standing struct {
 // you have seen; held is whether a message of yours waits for it.
 func StandingOf(s wire.Session, read string, held bool) Standing {
 	held = held || s.PendingTurn
-	asleep := s.MachineStatus == wire.MachineStatusDehydrated || s.MachineStatus == wire.MachineStatusDehydrating
+	saving := s.MachineStatus == wire.MachineStatusDehydrating
+	asleep := s.MachineStatus == wire.MachineStatusDehydrated || saving
 	archived := !s.ArchivedAt.IsZero() || s.MachineStatus == wire.MachineStatusArchived || s.MachineStatus == wire.MachineStatusArchiving
 	switch {
 	case archived:
 		return Standing{"archived", Resting}
 	case s.MachineStatus == wire.MachineStatusBroken:
-		return Standing{"failed", NeedsYou}
+		return Standing{"error", NeedsYou}
 	case s.CurrentTurnID != "" || s.HasBackgroundTasks():
-		return Standing{"working", Running}
+		return Standing{"running", Running}
 	case s.AuthRequired():
-		return Standing{"sign-in required", NeedsYou}
+		return Standing{"sign-in", NeedsYou}
 	case s.MachineStatus == wire.MachineStatusHydrating:
 		return Standing{"waking", Running}
 	case s.MachineStatus == wire.MachineStatusDehydrated && s.PendingTurn:
@@ -39,11 +40,13 @@ func StandingOf(s wire.Session, read string, held bool) Standing {
 	case held && asleep:
 		return Standing{"waking", Running}
 	case held:
-		return Standing{"working", Running}
+		return Standing{"running", Running}
 	case s.LatestTerminalTurnID != "" && s.LatestTerminalTurnStatus == wire.TurnStatusFailed:
-		return Standing{"failed", NeedsYou}
+		return Standing{"error", NeedsYou}
 	case Unread(s, read):
-		return Standing{"ready", NeedsYou}
+		return Standing{"unread", NeedsYou}
+	case saving:
+		return Standing{"saving", Resting}
 	case asleep:
 		return Standing{"asleep", Resting}
 	}

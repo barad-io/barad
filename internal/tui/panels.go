@@ -608,7 +608,7 @@ func (a *app) openFilesOverlay(dir string) tea.Cmd {
 		return nil
 	}
 	if a.conv.session.MachineStatus != wire.MachineStatusHydrated {
-		a.flash("Workspace is sleeping — wake it first (/settings → Wake)", true)
+		a.flash("Workspace is asleep — wake it first (/settings → Wake)", true)
 		return nil
 	}
 	absDir := workspaceAbsPath(dir)

@@ -603,25 +603,46 @@ func (a *app) renderFooter(w int) Line {
 	return left
 }
 
-func footerState(s wire.Session, c *conversation) (string, lipgloss.Style) {
-	switch {
-	case !s.ArchivedAt.IsZero() || s.MachineStatus == wire.MachineStatusArchived:
-		return "archived", SFaint
-	case s.MachineStatus == wire.MachineStatusBroken:
-		return "broken", SDanger.Bold(true)
-	case s.CurrentTurnID != "":
-		return "working", SAgent.Bold(true)
-	case s.HasBackgroundTasks():
-		return bgTaskShort(s.ActiveBackgroundTasks), SAgent.Bold(true)
-	case s.AuthRequired():
-		return "sign-in required", SWarn.Bold(true)
-	case s.MachineStatus == wire.MachineStatusHydrating:
-		return "waking", SAgent
-	case s.PendingTurn || (c != nil && len(c.pending) > 0):
-		return "queued", SAgent
-	case s.MachineStatus == wire.MachineStatusHydrated:
-		return "awake", SOk
+func standingStyle(word string, footer bool) lipgloss.Style {
+	switch word {
+	case "running":
+		if footer {
+			return SAgent.Bold(true)
+		}
+		return SAgent
+	case "waking", "queued":
+		return SAgent
+	case "sign-in":
+		return SWarn.Bold(true)
+	case "saving":
+		if footer {
+			return SWarn
+		}
+		return SWarn.Bold(true)
+	case "error":
+		if footer {
+			return SDanger.Bold(true)
+		}
+		return SDanger
+	case "unread":
+		return SAccent
+	case "idle":
+		if footer {
+			return SOk
+		}
+		return SFaint
 	default:
-		return "sleeping", SFaint
+		return SFaint
 	}
+}
+
+func footerState(s wire.Session, c *conversation) (string, lipgloss.Style) {
+	if s.CurrentTurnID == "" && s.HasBackgroundTasks() {
+		return bgTaskShort(s.ActiveBackgroundTasks), SAgent.Bold(true)
+	}
+	word := api.StandingOf(s, s.LatestTerminalTurnID, false).Word
+	if (word == "idle" || word == "asleep" || word == "saving" || word == "running") && s.CurrentTurnID == "" && !s.HasBackgroundTasks() && (s.PendingTurn || (c != nil && len(c.pending) > 0)) {
+		return "queued", standingStyle("queued", true)
+	}
+	return word, standingStyle(word, true)
 }

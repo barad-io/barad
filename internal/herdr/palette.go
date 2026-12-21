@@ -302,17 +302,23 @@ func sessionSortTime(s wire.Session) time.Time {
 }
 
 func sessionBadge(s wire.Session) string {
-	switch {
-	case s.CurrentTurnID != "" || s.HasBackgroundTasks():
-		return "● Working"
-	case s.AuthRequired():
+	switch api.StandingOf(s, s.LatestTerminalTurnID, false).Word {
+	case "running":
+		return "● Running"
+	case "sign-in":
 		return "◆ Sign-in"
-	case s.MachineStatus == wire.MachineStatusHydrated:
-		return "○ Awake"
-	case s.MachineStatus == wire.MachineStatusHydrating:
+	case "error":
+		return "✕ Error"
+	case "waking":
 		return "◐ Waking"
+	case "saving":
+		return "◐ Saving"
+	case "idle":
+		return "○ Idle"
+	case "archived":
+		return "◌ Archived"
 	default:
-		return "◌ Sleeping"
+		return "◌ Asleep"
 	}
 }
 
