@@ -34,6 +34,10 @@ func setupApp(t *testing.T, opts Options) (*app, *fakeapi.API) {
 		_, next := a.Update(scrollbackClearedMsg{id: a.conv.id, gen: a.sb.gen})
 		runCmd(a, next)
 	}
+	if a.sb.phase == sbShrinking {
+		_, next := a.Update(flushPendingMsg{gen: a.sb.gen})
+		runCmd(a, next)
+	}
 	runCmd(a, a.loadAgents())
 	runCmd(a, a.loadProjects())
 	return a, f
@@ -861,18 +865,22 @@ func TestDeferredFlushAfterTallLiveView(t *testing.T) {
 		TranscriptNextCursor: 91,
 	})
 	_ = a.flushCommitted()
-	if len(a.sb.pending) == 0 {
-		t.Fatal("expected settled turn after tall live View() to stage lines in sb.pending")
+	if len(a.sb.pending) == 0 || a.sb.phase != sbShrinking {
+		t.Fatalf("expected settled turn to stage lines in sb.pending and enter sbShrinking (pending=%d phase=%v)", len(a.sb.pending), a.sb.phase)
 	}
-	// Next View() has already shrunk back to idle chrome.
+	// While sbShrinking, View() collapses to an empty inline frame so Bubble Tea
+	// parks the relative cursor at (0, 0) before raw CRLF scrollback writes.
+	if got := a.View().Content; got != "" {
+		t.Fatalf("expected empty inline View() during sbShrinking, got %q", got)
+	}
+	// flushPendingMsg drains sb.pending with raw CRLF (no CSI IL) and restores normal View().
+	_, drainCmd := a.Update(flushPendingMsg{gen: a.sb.gen})
+	if len(a.sb.pending) != 0 || drainCmd == nil || a.sb.phase != sbReady {
+		t.Fatalf("expected flushPendingMsg to drain sb.pending and return to sbReady (rem=%d, cmd=%v, phase=%v)", len(a.sb.pending), drainCmd != nil, a.sb.phase)
+	}
 	_ = a.View()
 	if a.sb.lastViewLines != a.sb.lastChromeLines {
-		t.Fatalf("expected shrunk idle View() == chrome (%d lines) before Println, got %d", a.sb.lastChromeLines, a.sb.lastViewLines)
-	}
-	// flushPendingMsg drains sb.pending cleanly.
-	_, drainCmd := a.Update(flushPendingMsg{gen: a.sb.gen})
-	if len(a.sb.pending) != 0 || drainCmd == nil {
-		t.Fatalf("expected flushPendingMsg to drain sb.pending (rem=%d, cmd=%v)", len(a.sb.pending), drainCmd != nil)
+		t.Fatalf("expected idle View() == chrome (%d lines) after drain, got %d", a.sb.lastChromeLines, a.sb.lastViewLines)
 	}
 }
 
@@ -1178,6 +1186,9 @@ func TestUserPromptBeforeTurnStartsNeverSwallowsActiveTurn(t *testing.T) {
 	if !a.sb.committed["user:500"] {
 		t.Fatalf("expected immutable user prompt user:500 to commit cleanly, got %v", a.sb.committed)
 	}
+	if a.sb.phase == sbShrinking {
+		_, _ = a.Update(flushPendingMsg{gen: a.sb.gen})
+	}
 
 	// 2. Turn starts and streams reasoning + tool calls: because turns have their
 	//    own key ("turn:turn_web_links"), View() MUST render them live!
@@ -1430,6 +1441,9 @@ func TestSteeredTurnPreservesChronologicalUserAndAssistantOrder(t *testing.T) {
 	// Initial prompt commits immediately, while pre-steer segment, steers, and post-steer segment stay live in order.
 	if !a.sb.committed["user:900"] {
 		t.Fatal("expected initial user prompt user:900 to commit")
+	}
+	if a.sb.phase == sbShrinking {
+		_, _ = a.Update(flushPendingMsg{gen: a.sb.gen})
 	}
 	if a.sb.committed["turn:t_steer"] || a.sb.committed["user:902"] || a.sb.committed["user:903"] || a.sb.committed["turn:t_steer:904"] {
 		t.Fatalf("expected active steered turn segments to wait until settled, committed=%v", a.sb.committed)

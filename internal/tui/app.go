@@ -1445,6 +1445,15 @@ func (a *app) View() tea.View {
 		v.WindowTitle = a.windowTitle()
 		return v
 	}
+	if a.sb.phase == sbShrinking {
+		// Briefly collapse the inline frame so Bubble Tea erases the old bottom
+		// chrome and parks its relative cursor at (0, 0) before raw CRLF writes.
+		v := tea.NewView("")
+		v.AltScreen = false
+		v.MouseMode = tea.MouseModeNone
+		v.WindowTitle = a.windowTitle()
+		return v
+	}
 	var sections []string
 
 	// 1. Live active/unflushed exchange (streaming text, active tools, spinner).

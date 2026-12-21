@@ -122,10 +122,18 @@ func (sb *scrollbackState) onAltExited(msg altExitedMsg, currentSID string, term
 		sb.phase = sbReady
 		return false, nil
 	}
-	sb.phase = sbReady
 	if len(sb.pending) > 0 {
-		return false, sb.drain(termH)
+		sb.phase = sbShrinking
+		sb.gen++
+		gen := sb.gen
+		return false, tea.Sequence(
+			tea.ClearScreen,
+			tea.Tick(20*time.Millisecond, func(time.Time) tea.Msg {
+				return flushPendingMsg{gen: gen}
+			}),
+		)
 	}
+	sb.phase = sbReady
 	return true, nil
 }
 
@@ -137,24 +145,27 @@ func (sb *scrollbackState) onCleared(msg scrollbackClearedMsg, currentSID string
 	return currentSID != "" && currentSID == msg.id
 }
 
-// queuePrint emits lines to Bubble Tea's primary scrollback. When the previous
-// primary View() rendered live transcript lines above the bottom chrome, defer
-// by one FPS frame so Bubble Tea shrinks its cellbuf height before insertAbove.
+// queuePrint stages lines to emit directly into the terminal's primary
+// scrollback using plain CRLF writes (avoiding Bubble Tea v2's CSI IL
+// insertAbove, which breaks native scrollback in foot/Alacritty).
+//
+// While sb.phase == sbShrinking, View() returns an empty inline frame so
+// Bubble Tea erases the bottom composer cleanly and parks the cursor at (0, 0)
+// of the inline region before flushPendingMsg streams the lines out.
 func (sb *scrollbackState) queuePrint(lines []string, termH int) tea.Cmd {
 	if len(lines) == 0 {
 		return nil
 	}
-	hasLiveAboveChrome := sb.lastChromeLines > 0 && sb.lastViewLines > sb.lastChromeLines
-	if sb.phase == sbShrinking || len(sb.pending) > 0 || hasLiveAboveChrome {
-		sb.pending = append(sb.pending, lines...)
-		sb.phase = sbShrinking
-		sb.gen++
-		gen := sb.gen
-		return tea.Tick(25*time.Millisecond, func(time.Time) tea.Msg {
+	sb.pending = append(sb.pending, lines...)
+	sb.phase = sbShrinking
+	sb.gen++
+	gen := sb.gen
+	return tea.Sequence(
+		tea.ClearScreen,
+		tea.Tick(20*time.Millisecond, func(time.Time) tea.Msg {
 			return flushPendingMsg{gen: gen}
-		})
-	}
-	return printlnChunked(lines, termH)
+		}),
+	)
 }
 
 func (sb *scrollbackState) onFlushPending(msg flushPendingMsg, inAlt bool, termH int) tea.Cmd {
@@ -171,26 +182,28 @@ func (sb *scrollbackState) drain(termH int) tea.Cmd {
 	if len(lines) == 0 {
 		return nil
 	}
-	return printlnChunked(lines, termH)
+	return writeScrollbackRaw(lines)
 }
 
-// printlnChunked emits lines to Bubble Tea v2's primary scrollback in small
-// chunks so cursedRenderer.insertAbove never exceeds the viewport height and
-// always keeps the bottom composer + footer anchored cleanly in view.
-func printlnChunked(lines []string, termH int) tea.Cmd {
+// writeScrollbackRaw writes immutable lines straight to the primary terminal
+// buffer using plain CRLF inside synchronized output (DECSET 2026) with zero
+// CSI IL (InsertLine), so native scrollback and mouse wheel work identically
+// across foot, Alacritty, Ghostty, Kitty, iTerm2, Rex, and tmux.
+func writeScrollbackRaw(lines []string) tea.Cmd {
 	if len(lines) == 0 {
 		return nil
 	}
-	chunk := max(1, min(6, (termH-6)/2))
-	if len(lines) <= chunk {
-		return tea.Println(strings.Join(lines, "\n"))
+	var b strings.Builder
+	b.WriteString("\x1b[?2026h\r\x1b[J")
+	for _, line := range lines {
+		b.WriteString(line)
+		b.WriteString("\x1b[K\r\n")
 	}
-	cmds := make([]tea.Cmd, 0, (len(lines)+chunk-1)/chunk)
-	for i := 0; i < len(lines); i += chunk {
-		end := min(len(lines), i+chunk)
-		cmds = append(cmds, tea.Println(strings.Join(lines[i:end], "\n")))
-	}
-	return tea.Sequence(cmds...)
+	b.WriteString("\x1b[?2026l")
+	return tea.Sequence(
+		tea.Raw(b.String()),
+		tea.ClearScreen,
+	)
 }
 
 // clearTerminalScrollback erases both the visible screen (CSI 2 J) and the
