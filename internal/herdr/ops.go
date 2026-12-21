@@ -105,13 +105,11 @@ func ExtractSessionID(raw string) string {
 	if strings.Contains(s, "://") {
 		u, err := url.Parse(s)
 		if err == nil {
-			parts := strings.Split(strings.Trim(u.Path, "/"), "/")
-			for i, part := range parts {
-				if part == "sessions" && i+1 < len(parts) && parts[i+1] != "" {
-					return parts[i+1]
-				}
+			if sid := strings.TrimSpace(u.Query().Get("session")); sid != "" {
+				return sid
 			}
 			if u.Scheme == "barad" {
+				parts := strings.Split(strings.Trim(u.Path, "/"), "/")
 				if u.Host != "" && u.Host != "sessions" {
 					return u.Host
 				}

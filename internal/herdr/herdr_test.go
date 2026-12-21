@@ -14,8 +14,8 @@ import (
 
 func TestExtractSessionID(t *testing.T) {
 	cases := map[string]string{
-		"https://app.barad.io/sessions/session-0123456789abcdef0123456789abcdef":               "session-0123456789abcdef0123456789abcdef",
-		"https://app.barad.io/sessions/session-0123456789abcdef0123456789abcdef/files?path=/a": "session-0123456789abcdef0123456789abcdef",
+		"https://app.barad.io/?session=session-0123456789abcdef0123456789abcdef":            "session-0123456789abcdef0123456789abcdef",
+		"https://app.barad.io/?session=session-0123456789abcdef0123456789abcdef&tool=files": "session-0123456789abcdef0123456789abcdef",
 		"barad://sessions/ses_checkout": "ses_checkout",
 		"barad://ses_checkout":          "ses_checkout",
 		"session-abcdef":                "session-abcdef",
