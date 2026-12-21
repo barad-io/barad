@@ -14,6 +14,9 @@ jobs:
   release:
     runs-on: ubuntu-latest
     environment: release # holds RELEASE_SIGNING_KEY; only v* tags may deploy to it
+    outputs:
+      sha_x86_64: ${{ steps.build.outputs.sha_x86_64 }}
+      sha_aarch64: ${{ steps.build.outputs.sha_aarch64 }}
     permissions:
       contents: write     # create the release
       id-token: write     # sign the attestation
@@ -29,6 +32,7 @@ jobs:
       - name: Test
         run: go vet ./... && go test ./...
       - name: Build
+        id: build
         env:
           VERSION: ${{ github.ref_name }}
         run: |
@@ -42,6 +46,8 @@ jobs:
           sed "s/__VERSION__/$VERSION/" install.sh > dist/install.sh
           (cd dist && sha256sum -- * > SHA256SUMS)
           cat dist/SHA256SUMS
+          echo "sha_x86_64=$(awk '$2 == "barad-linux-amd64" {print $1}' dist/SHA256SUMS)" >> "$GITHUB_OUTPUT"
+          echo "sha_aarch64=$(awk '$2 == "barad-linux-arm64" {print $1}' dist/SHA256SUMS)" >> "$GITHUB_OUTPUT"
       - name: Sign the checksums
         env:
           RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
@@ -70,3 +76,98 @@ jobs:
           Update: \`barad update\`
 
           Verify a download: \`gh attestation verify barad-linux-amd64 --repo $GITHUB_REPOSITORY\`"
+
+  aur:
+    needs: release
+    if: ${{ !contains(github.ref_name, '-') }}
+    runs-on: ubuntu-latest
+    environment: release # holds AUR_SSH_PRIVATE_KEY; only v* tags may deploy to it
+    permissions: {}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Publish barad-bin to AUR
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+          VERSION: ${{ github.ref_name }}
+          SHA_X86_64: ${{ needs.release.outputs.sha_x86_64 }}
+          SHA_AARCH64: ${{ needs.release.outputs.sha_aarch64 }}
+        run: |
+          set -euo pipefail
+          [ -n "$AUR_SSH_PRIVATE_KEY" ] || { echo "AUR_SSH_PRIVATE_KEY secret is not set in the release environment" >&2; exit 1; }
+          [ -n "$SHA_X86_64" ] && [ -n "$SHA_AARCH64" ] || { echo "Missing Linux SHA256 checksums from release job" >&2; exit 1; }
+          PKGVER="${VERSION#v}"
+          SHA_LICENSE="$(sha256sum LICENSE | awk '{print $1}')"
+
+          ssh_dir=$(mktemp -d)
+          trap 'rm -rf "$ssh_dir" aur-repo' EXIT
+          chmod 700 "$ssh_dir"
+          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > "$ssh_dir/id_ed25519"
+          chmod 600 "$ssh_dir/id_ed25519"
+          printf '%s\n' 'aur.archlinux.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEuBKrPzbawxA/k2g6NcyV5jmqwJ2s+zpgZGZ7tpLIcN' > "$ssh_dir/known_hosts"
+          export GIT_SSH_COMMAND="ssh -i $ssh_dir/id_ed25519 -o UserKnownHostsFile=$ssh_dir/known_hosts -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes"
+
+          git clone ssh://aur@aur.archlinux.org/barad-bin.git aur-repo
+          cd aur-repo
+          git checkout -B master
+          git config user.name "Barad"
+          git config user.email "hello@barad.io"
+
+          cp ../LICENSE LICENSE
+
+          cat > PKGBUILD <<EOF
+          # Maintainer: Barad <hello@barad.io>
+          pkgname=barad-bin
+          pkgver=${PKGVER}
+          pkgrel=1
+          pkgdesc="Coding-agent TUI and CLI for Barad persistent cloud workspaces"
+          arch=('x86_64' 'aarch64')
+          url="https://github.com/barad-io/barad"
+          license=('MIT')
+          provides=('barad')
+          conflicts=('barad')
+          options=('!strip' '!debug')
+          source=('LICENSE')
+          source_x86_64=("barad-\${pkgver}-x86_64::https://github.com/barad-io/barad/releases/download/v\${pkgver}/barad-linux-amd64")
+          source_aarch64=("barad-\${pkgver}-aarch64::https://github.com/barad-io/barad/releases/download/v\${pkgver}/barad-linux-arm64")
+          sha256sums=('${SHA_LICENSE}')
+          sha256sums_x86_64=('${SHA_X86_64}')
+          sha256sums_aarch64=('${SHA_AARCH64}')
+
+          package() {
+              install -Dm755 "\${srcdir}/barad-\${pkgver}-\${CARCH}" "\${pkgdir}/usr/bin/barad"
+              install -Dm644 "\${srcdir}/LICENSE" "\${pkgdir}/usr/share/licenses/\${pkgname}/LICENSE"
+          }
+          EOF
+
+          {
+            printf 'pkgbase = barad-bin\n'
+            printf '\tpkgdesc = Coding-agent TUI and CLI for Barad persistent cloud workspaces\n'
+            printf '\tpkgver = %s\n' "$PKGVER"
+            printf '\tpkgrel = 1\n'
+            printf '\turl = https://github.com/barad-io/barad\n'
+            printf '\tarch = x86_64\n'
+            printf '\tarch = aarch64\n'
+            printf '\tlicense = MIT\n'
+            printf '\tprovides = barad\n'
+            printf '\tconflicts = barad\n'
+            printf '\toptions = !strip\n'
+            printf '\toptions = !debug\n'
+            printf '\tsource = LICENSE\n'
+            printf '\tsha256sums = %s\n' "$SHA_LICENSE"
+            printf '\tsource_x86_64 = barad-%s-x86_64::https://github.com/barad-io/barad/releases/download/v%s/barad-linux-amd64\n' "$PKGVER" "$PKGVER"
+            printf '\tsha256sums_x86_64 = %s\n' "$SHA_X86_64"
+            printf '\tsource_aarch64 = barad-%s-aarch64::https://github.com/barad-io/barad/releases/download/v%s/barad-linux-arm64\n' "$PKGVER" "$PKGVER"
+            printf '\tsha256sums_aarch64 = %s\n' "$SHA_AARCH64"
+            printf '\n'
+            printf 'pkgname = barad-bin\n'
+          } > .SRCINFO
+
+          git add PKGBUILD .SRCINFO LICENSE
+          if git diff --cached --quiet; then
+            echo "AUR barad-bin is already up to date for ${PKGVER}"
+            exit 0
+          fi
+          git commit -m "Update barad-bin to ${PKGVER}"
+          git push origin master

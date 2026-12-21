@@ -7,6 +7,12 @@ curl -fsSL https://github.com/barad-io/barad/releases/latest/download/install.sh
 barad
 ```
 
+On Arch Linux / Omarchy (AUR):
+
+```sh
+yay -S barad-bin
+```
+
 The script picks the binary for your computer from the same release, checks it against the release's `SHA256SUMS`, and, if the [GitHub CLI](https://cli.github.com) is signed in, verifies its build provenance. It installs to `~/.local/bin` (or `$BARAD_INSTALL_DIR`) and never runs as root. On Windows, download `barad-windows-amd64.exe` from the [latest release](https://github.com/barad-io/barad/releases/latest).
 
 Every release is built from its tag by [`release.yml`](.github/workflows/release.yml) and carries a signed [build provenance attestation](https://docs.github.com/actions/security-for-github-actions/using-artifact-attestations). To check a binary yourself:
