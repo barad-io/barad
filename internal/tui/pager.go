@@ -192,7 +192,7 @@ func (p *transcriptPager) View(a *app, w, h int) string {
 		headRight = append(headRight, S(" ·", SFaint))
 	}
 	if s.CurrentTurnID != "" {
-		headRight = append(headRight, S(" "+Spinner[a.frame%len(Spinner)]+" working ", SAccent))
+		headRight = append(headRight, S(" "+Spinner[a.frame%len(Spinner)]+" running ", SAccent))
 	} else if s.HasBackgroundTasks() {
 		headRight = append(headRight, S(" "+Spinner[a.frame%len(Spinner)]+" "+bgTaskShort(s.ActiveBackgroundTasks)+" ", SAgent))
 	} else {

@@ -463,7 +463,7 @@ var sessionsWake = sessionAction("sessions wake SESSION", "start a session's com
 var sessionsStop = sessionAction("sessions stop SESSION", "stop the agent after its current step", "", true,
 	func(c *call, s wire.Session) (string, error) {
 		if s.CurrentTurnID == "" {
-			return "", fmt.Errorf("%s is not working", sessionName(s))
+			return "", fmt.Errorf("%s is not running", sessionName(s))
 		}
 		return "Stopping " + sessionName(s) + " after this step.", c.api.Cancel(c.ctx, s.SessionID)
 	})

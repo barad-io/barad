@@ -192,7 +192,7 @@ func TestStartingWorkingWithAndEndingSessions(t *testing.T) {
 		t.Fatalf("repositories %v", got)
 	}
 	contains(t, b.ok("sessions", "show", "checkout"), "Fix the flaky checkout test", "ses_checkout", "repositories", "acme/api", "Acme")
-	b.fails("is not working", "sessions", "stop", "checkout")
+	b.fails("is not running", "sessions", "stop", "checkout")
 	contains(t, b.ok("sessions", "stop", "cron"), "Stopping")
 	contains(t, b.ok("sessions", "share", "checkout"), "/s/pub_1")
 	var shared map[string]string

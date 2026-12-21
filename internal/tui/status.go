@@ -75,7 +75,7 @@ func (st *statusTracker) compute(c *conversation) ansi.ProgramStatus {
 			Message: "Machine error",
 		}
 	case s.CurrentTurnID != "":
-		msg := "Working"
+		msg := "Running"
 		if t, ok := c.turns[s.CurrentTurnID]; ok {
 			if t.Status == wire.TurnStatusCompacting {
 				msg = "Compacting context"
