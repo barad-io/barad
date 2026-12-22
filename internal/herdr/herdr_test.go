@@ -82,15 +82,16 @@ func TestOpenSessionCreatesWorkspaceReusesTabFocusesAndMoves(t *testing.T) {
 		{ProjectID: "proj-core", Name: "Core"},
 	}
 
-	// 1. Fresh session in new workspace creates workspace and reuses its initial tab w1:t1.
+	// 1. Fresh session creates a dedicated cloud VM space "☁ Fix auth" and renames its tab to the harness.
 	s1 := wire.Session{SessionID: "session-1", Name: "Fix auth", ProjectID: "default", Agent: "codex"}
 	if err := OpenSession(context.Background(), hc, s1, projects, true); err != nil {
 		t.Fatalf("OpenSession 1: %v", err)
 	}
 	joined := joinCalls(calls)
 	for _, want := range []string{
-		"workspace create --label Default --no-focus",
-		"tab rename w1:t1 Fix auth",
+		"workspace create --label ☁  Fix auth --no-focus",
+		"workspace report-metadata w1 --source barad --token barad_session_id=session-1 --token barad_project_id=default",
+		"tab rename w1:t1 codex",
 		"pane report-metadata w1:p1 --source barad --token barad_session_id=session-1 --token barad_project_id=default",
 		"pane run w1:p1 barad --single 'session-1'",
 		"workspace focus w1",
@@ -101,40 +102,52 @@ func TestOpenSessionCreatesWorkspaceReusesTabFocusesAndMoves(t *testing.T) {
 		}
 	}
 
-	// 2. Re-opening session-1 focuses existing tab without creating a duplicate.
+	// 2. Re-opening session-1 focuses existing VM space without creating a duplicate.
 	calls = nil
 	snap = Snapshot{
-		Workspaces: []Workspace{{WorkspaceID: "w1", Label: "Default", Tokens: map[string]string{"barad_project_id": "default"}}},
-		Tabs:       []Tab{{TabID: "w1:t1", WorkspaceID: "w1", Label: "Fix auth"}},
+		Workspaces: []Workspace{{WorkspaceID: "w1", Label: "☁  Fix auth", Tokens: map[string]string{"barad_session_id": "session-1", "barad_project_id": "default"}}},
+		Tabs:       []Tab{{TabID: "w1:t1", WorkspaceID: "w1", Label: "codex"}},
 		Panes:      []Pane{{PaneID: "w1:p1", TabID: "w1:t1", WorkspaceID: "w1", Tokens: map[string]string{"barad_session_id": "session-1", "barad_project_id": "default"}}},
 	}
 	if err := OpenSession(context.Background(), hc, s1, projects, true); err != nil {
 		t.Fatalf("OpenSession 2: %v", err)
 	}
 	joined = joinCalls(calls)
-	if strings.Contains(joined, "tab create") || strings.Contains(joined, "pane run") {
-		t.Fatalf("step 2 duplicated existing tab:\n%s", joined)
+	if strings.Contains(joined, "workspace create") || strings.Contains(joined, "pane run") {
+		t.Fatalf("step 2 duplicated existing space:\n%s", joined)
 	}
-	if !strings.Contains(joined, "tab focus w1:t1") {
-		t.Fatalf("step 2 did not focus w1:t1:\n%s", joined)
+	if !strings.Contains(joined, "workspace focus w1") || !strings.Contains(joined, "tab focus w1:t1") {
+		t.Fatalf("step 2 did not focus w1 / w1:t1:\n%s", joined)
 	}
 
-	// 3. Moving session-1 to proj-core creates workspace Core (w2), moves w1:p1, closes unused w2:t1.
+	// 3. Reconciling a renamed/moved session updates workspace label and project token in place.
 	calls = nil
 	s1Moved := s1
+	s1Moved.Name = "Fix OAuth"
 	s1Moved.ProjectID = "proj-core"
 	if err := OpenSession(context.Background(), hc, s1Moved, projects, true); err != nil {
 		t.Fatalf("OpenSession 3: %v", err)
 	}
 	joined = joinCalls(calls)
 	for _, want := range []string{
-		"workspace create --label Core --no-focus",
-		"pane move w1:p1 --new-tab --workspace w2 --label Fix auth --focus",
-		"tab close w2:t1",
+		"workspace rename w1 ☁  Fix OAuth",
+		"workspace report-metadata w1 --source barad --token barad_session_id=session-1 --token barad_project_id=proj-core",
+		"pane report-metadata w1:p1 --source barad --token barad_session_id=session-1 --token barad_project_id=proj-core",
 	} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("step 3 missing %q in:\n%s", want, joined)
 		}
+	}
+
+	// 4. OpenShell launches a direct plugin-owned split pane (no intermediate local shell).
+	calls = nil
+	if err := OpenShell(context.Background(), hc, "w1:p1", "session-1", "right"); err != nil {
+		t.Fatalf("OpenShell: %v", err)
+	}
+	joined = joinCalls(calls)
+	wantShell := "plugin pane open --plugin barad.cloud --entrypoint shell --placement split --target-pane w1:p1 --direction right --focus --env BARAD_HERDR_SESSION=session-1"
+	if !strings.Contains(joined, wantShell) {
+		t.Fatalf("OpenShell = %q, want %q", joined, wantShell)
 	}
 }
 

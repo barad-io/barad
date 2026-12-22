@@ -126,7 +126,7 @@ func harnessMark(id string) (string, color.Color) {
 	case "claude":
 		return "✻", MarkClaude
 	case "codex", "openai", "chatgpt":
-		return "◍", MarkCodex
+		return "❖", MarkCodex
 	case "grok", "xai":
 		return "◇", MarkGrok
 	case "agy", "antigravity":

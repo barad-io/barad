@@ -15,18 +15,22 @@ import (
 // herdrState is the subset of pane + tab state pushed to Herdr when barad runs
 // inside a Herdr pane (HERDR_ENV=1 + HERDR_PANE_ID).
 type herdrState struct {
-	sessionID  string
-	projectID  string
-	title      string
-	agent      string
-	state      string // idle | working | blocked
-	message    string
-	resumeArgs []string
+	sessionID    string
+	projectID    string
+	spaceTitle   string
+	tabTitle     string
+	agent        string
+	displayAgent string
+	state        string // idle | working | blocked
+	message      string
+	resumeArgs   []string
 }
 
 func (a herdrState) equal(b herdrState) bool {
-	if a.sessionID != b.sessionID || a.projectID != b.projectID || a.title != b.title ||
-		a.agent != b.agent || a.state != b.state || a.message != b.message ||
+	if a.sessionID != b.sessionID || a.projectID != b.projectID ||
+		a.spaceTitle != b.spaceTitle || a.tabTitle != b.tabTitle ||
+		a.agent != b.agent || a.displayAgent != b.displayAgent ||
+		a.state != b.state || a.message != b.message ||
 		len(a.resumeArgs) != len(b.resumeArgs) {
 		return false
 	}
@@ -38,28 +42,32 @@ func (a herdrState) equal(b herdrState) bool {
 	return true
 }
 
-// herdrReporter reports live Barad pane status, metadata tokens, tab title, and
-// restart resume commands to Herdr using Herdr's native agent-reporting CLI.
-// Outside Herdr (HERDR_ENV != 1 or empty HERDR_PANE_ID) it is a zero-cost no-op.
+// herdrReporter reports live Barad pane status, cloud VM metadata, workspace
+// and tab labels, and restart resume commands to Herdr using Herdr's native
+// agent-reporting CLI. Outside Herdr (HERDR_ENV != 1 or empty HERDR_PANE_ID)
+// it is a zero-cost no-op.
 type herdrReporter struct {
 	enabled       bool
 	singleSession bool
+	workspaceID   string
 	paneID        string
 	tabID         string
 	run           func(ctx context.Context, args ...string) error
 
-	mu            sync.Mutex
-	seq           int64
-	hasLast       bool
-	last          herdrState
-	lastMetaSID   string
-	lastMetaPID   string
-	lastTabTitle  string
-	reportedAgent string
-	ch            chan herdrState
-	stopCh        chan struct{}
-	doneCh        chan struct{}
-	closed        bool
+	mu               sync.Mutex
+	seq              int64
+	hasLast          bool
+	last             herdrState
+	lastMetaSID      string
+	lastMetaPID      string
+	lastDisplayAgent string
+	lastSpaceTitle   string
+	lastTabTitle     string
+	reportedAgent    string
+	ch               chan herdrState
+	stopCh           chan struct{}
+	doneCh           chan struct{}
+	closed           bool
 }
 
 func newHerdrReporter(singleSession bool) *herdrReporter {
@@ -74,15 +82,22 @@ func newHerdrReporter(singleSession bool) *herdrReporter {
 	if bin == "" {
 		return &herdrReporter{}
 	}
-	return newHerdrReporterWithRunner(singleSession, paneID, strings.TrimSpace(os.Getenv("HERDR_TAB_ID")), func(ctx context.Context, args ...string) error {
-		return exec.CommandContext(ctx, bin, args...).Run()
-	})
+	return newHerdrReporterWithRunner(
+		singleSession,
+		strings.TrimSpace(os.Getenv("HERDR_WORKSPACE_ID")),
+		paneID,
+		strings.TrimSpace(os.Getenv("HERDR_TAB_ID")),
+		func(ctx context.Context, args ...string) error {
+			return exec.CommandContext(ctx, bin, args...).Run()
+		},
+	)
 }
 
-func newHerdrReporterWithRunner(singleSession bool, paneID, tabID string, run func(ctx context.Context, args ...string) error) *herdrReporter {
+func newHerdrReporterWithRunner(singleSession bool, workspaceID, paneID, tabID string, run func(ctx context.Context, args ...string) error) *herdrReporter {
 	r := &herdrReporter{
 		enabled:       true,
 		singleSession: singleSession,
+		workspaceID:   workspaceID,
 		paneID:        paneID,
 		tabID:         tabID,
 		run:           run,
@@ -120,17 +135,20 @@ func (r *herdrReporter) nextSeq() int64 {
 	return r.seq
 }
 
-// buildHerdrState maps Barad's conversation and computed OSC 7501 status into
+// buildState maps Barad's conversation and computed OSC 7501 status into
 // Herdr's pane agent lifecycle model (working | blocked | idle).
-func (r *herdrReporter) buildState(c *conversation, ps ansi.ProgramStatus) (herdrState, bool) {
+func (r *herdrReporter) buildState(c *conversation, projectName string, ps ansi.ProgramStatus) (herdrState, bool) {
 	if c == nil || strings.TrimSpace(c.session.SessionID) == "" {
 		return herdrState{}, false
 	}
 	sid := strings.TrimSpace(c.session.SessionID)
-	harness := strings.TrimSpace(c.session.HarnessID())
-	agentName := "barad"
-	if harness != "" {
-		agentName = "barad (" + harness + ")"
+	agentName := strings.TrimSpace(c.session.HarnessID())
+	if agentName == "" {
+		agentName = "barad"
+	}
+	displayAgent := "cloud VM"
+	if p := strings.TrimSpace(projectName); p != "" && !strings.EqualFold(p, "default") {
+		displayAgent = "cloud VM · " + sanitizeRexLabel(p)
 	}
 	state := "idle"
 	msg := ""
@@ -149,22 +167,24 @@ func (r *herdrReporter) buildState(c *conversation, ps ansi.ProgramStatus) (herd
 		resume = []string{"barad", "--single", sid}
 	}
 	return herdrState{
-		sessionID:  sid,
-		projectID:  projectOfSession(c.session),
-		title:      sanitizeRexLabel(sessionTitle(c.session)),
-		agent:      agentName,
-		state:      state,
-		message:    msg,
-		resumeArgs: resume,
+		sessionID:    sid,
+		projectID:    projectOfSession(c.session),
+		spaceTitle:   "☁  " + sanitizeRexLabel(sessionTitle(c.session)),
+		tabTitle:     sanitizeRexLabel(agentName),
+		agent:        agentName,
+		displayAgent: displayAgent,
+		state:        state,
+		message:      msg,
+		resumeArgs:   resume,
 	}, true
 }
 
 // sync queues the latest state for the background reporter without blocking the TUI.
-func (r *herdrReporter) sync(c *conversation, ps ansi.ProgramStatus) {
+func (r *herdrReporter) sync(c *conversation, projectName string, ps ansi.ProgramStatus) {
 	if r == nil || !r.enabled {
 		return
 	}
-	st, ok := r.buildState(c, ps)
+	st, ok := r.buildState(c, projectName, ps)
 	if !ok {
 		return
 	}
@@ -230,14 +250,16 @@ func (r *herdrReporter) deliver(st herdrState) {
 	}
 
 	r.mu.Lock()
-	needMeta := r.lastMetaSID != st.sessionID || r.lastMetaPID != st.projectID
-	needRename := r.singleSession && r.tabID != "" && st.title != "" && r.lastTabTitle != st.title
+	needMeta := r.lastMetaSID != st.sessionID || r.lastMetaPID != st.projectID || r.lastDisplayAgent != st.displayAgent
+	needSpaceRename := r.singleSession && r.workspaceID != "" && st.spaceTitle != "" && r.lastSpaceTitle != st.spaceTitle
+	needTabRename := r.singleSession && r.tabID != "" && st.tabTitle != "" && r.lastTabTitle != st.tabTitle
 	r.mu.Unlock()
 
 	if needMeta {
 		metaArgs := []string{
 			"pane", "report-metadata", r.paneID,
 			"--source", "barad",
+			"--display-agent", st.displayAgent,
 			"--token", "barad_session_id=" + st.sessionID,
 			"--token", "barad_project_id=" + st.projectID,
 			"--seq", strconv.FormatInt(r.nextSeq(), 10),
@@ -246,13 +268,21 @@ func (r *herdrReporter) deliver(st herdrState) {
 			r.mu.Lock()
 			r.lastMetaSID = st.sessionID
 			r.lastMetaPID = st.projectID
+			r.lastDisplayAgent = st.displayAgent
 			r.mu.Unlock()
 		}
 	}
-	if needRename {
-		if err := r.run(ctx, "tab", "rename", r.tabID, st.title); err == nil {
+	if needSpaceRename {
+		if err := r.run(ctx, "workspace", "rename", r.workspaceID, st.spaceTitle); err == nil {
 			r.mu.Lock()
-			r.lastTabTitle = st.title
+			r.lastSpaceTitle = st.spaceTitle
+			r.mu.Unlock()
+		}
+	}
+	if needTabRename {
+		if err := r.run(ctx, "tab", "rename", r.tabID, st.tabTitle); err == nil {
+			r.mu.Lock()
+			r.lastTabTitle = st.tabTitle
 			r.mu.Unlock()
 		}
 	}
@@ -266,11 +296,12 @@ func (r *herdrReporter) clear() {
 	}
 	r.mu.Lock()
 	agent := r.reportedAgent
-	hadMeta := r.lastMetaSID != "" || r.lastMetaPID != ""
+	hadMeta := r.lastMetaSID != "" || r.lastMetaPID != "" || r.lastDisplayAgent != ""
 	r.hasLast = false
 	r.last = herdrState{}
 	r.lastMetaSID = ""
 	r.lastMetaPID = ""
+	r.lastDisplayAgent = ""
 	r.reportedAgent = ""
 	r.mu.Unlock()
 
@@ -284,7 +315,7 @@ func (r *herdrReporter) clear() {
 			_ = r.run(ctx, "pane", "release-agent", r.paneID, "--source", "barad", "--agent", agent, "--seq", strconv.FormatInt(r.nextSeq(), 10))
 		}
 		if hadMeta {
-			_ = r.run(ctx, "pane", "report-metadata", r.paneID, "--source", "barad", "--clear-token", "barad_session_id", "--clear-token", "barad_project_id", "--seq", strconv.FormatInt(r.nextSeq(), 10))
+			_ = r.run(ctx, "pane", "report-metadata", r.paneID, "--source", "barad", "--clear-display-agent", "--clear-token", "barad_session_id", "--clear-token", "barad_project_id", "--seq", strconv.FormatInt(r.nextSeq(), 10))
 		}
 	}()
 }
@@ -308,10 +339,11 @@ func (r *herdrReporter) close() {
 
 	r.mu.Lock()
 	agent := r.reportedAgent
-	hadMeta := r.lastMetaSID != "" || r.lastMetaPID != ""
+	hadMeta := r.lastMetaSID != "" || r.lastMetaPID != "" || r.lastDisplayAgent != ""
 	r.reportedAgent = ""
 	r.lastMetaSID = ""
 	r.lastMetaPID = ""
+	r.lastDisplayAgent = ""
 	r.mu.Unlock()
 
 	if agent == "" && !hadMeta {
@@ -323,6 +355,6 @@ func (r *herdrReporter) close() {
 		_ = r.run(ctx, "pane", "release-agent", r.paneID, "--source", "barad", "--agent", agent, "--seq", strconv.FormatInt(r.nextSeq(), 10))
 	}
 	if hadMeta {
-		_ = r.run(ctx, "pane", "report-metadata", r.paneID, "--source", "barad", "--clear-token", "barad_session_id", "--clear-token", "barad_project_id", "--seq", strconv.FormatInt(r.nextSeq(), 10))
+		_ = r.run(ctx, "pane", "report-metadata", r.paneID, "--source", "barad", "--clear-display-agent", "--clear-token", "barad_session_id", "--clear-token", "barad_project_id", "--seq", strconv.FormatInt(r.nextSeq(), 10))
 	}
 }

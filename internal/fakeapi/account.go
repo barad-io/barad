@@ -335,7 +335,7 @@ func (f *API) relay(w http.ResponseWriter, r *http.Request) {
 	send := func(kind byte, data []byte) {
 		_ = conn.Write(ctx, websocket.MessageBinary, encodeTermFrame(kind, data))
 	}
-	send(termFrameOutput, []byte("you@workspace:~$ "))
+	send(termFrameOutput, []byte("barad@jinn:/workspace$ "))
 	var line []byte
 	for {
 		_, frame, err := conn.Read(ctx)
@@ -367,7 +367,7 @@ func (f *API) relay(w http.ResponseWriter, r *http.Request) {
 					send(termFrameExit, []byte{0, 0, 0, 0})
 					return
 				}
-				send(termFrameOutput, fmt.Appendf(nil, "\r\nyou said %s\r\nyou@workspace:~$ ", line))
+				send(termFrameOutput, fmt.Appendf(nil, "\r\nyou said %s\r\nbarad@jinn:/workspace$ ", line))
 				line = line[:0]
 			}
 		}

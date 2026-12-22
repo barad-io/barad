@@ -184,18 +184,15 @@ func sanitizeLabel(raw, fallback string) string {
 	return strings.TrimSpace(clean[:n])
 }
 
-func findProjectWorkspace(snap Snapshot, projectID, projectName string) (Workspace, bool) {
-	for _, w := range snap.Workspaces {
-		if strings.TrimSpace(w.Tokens["barad_project_id"]) == projectID {
-			return w, true
-		}
+func spaceLabel(s wire.Session) string {
+	return "☁  " + sessionLabel(s)
+}
+
+func tabLabel(s wire.Session) string {
+	if h := strings.TrimSpace(s.HarnessID()); h != "" {
+		return sanitizeLabel(h, "barad")
 	}
-	for _, w := range snap.Workspaces {
-		if strings.EqualFold(strings.TrimSpace(w.Label), projectName) {
-			return w, true
-		}
-	}
-	return Workspace{}, false
+	return "barad"
 }
 
 func findSessionPane(snap Snapshot, sessionID string) (Pane, bool) {
@@ -207,45 +204,25 @@ func findSessionPane(snap Snapshot, sessionID string) (Pane, bool) {
 	return Pane{}, false
 }
 
-// OpenSession focuses an already-open Barad session pane in Herdr (reconciling
-// its tab label and project workspace if changed), or creates a tab in the
-// session's project workspace and runs `barad --single <sessionID>`.
+// OpenSession maps each Barad cloud VM session 1:1 to its own Herdr workspace
+// (space), mirroring Herdr's per-worktree isolation model. If the session is
+// already open, it reconciles the space/tab labels and focuses it; otherwise
+// it creates a dedicated space labeled "☁ <session>" and runs `barad --single`.
 func OpenSession(ctx context.Context, hc *Client, sess wire.Session, projects []wire.Project, focus bool) error {
 	snap, err := hc.Snapshot(ctx)
 	if err != nil {
 		return err
 	}
 	pid := projectIDOf(sess)
-	pname := projectNameOf(pid, projects)
-	title := sessionLabel(sess)
+	wsLabel := spaceLabel(sess)
+	tLabel := tabLabel(sess)
 
-	// 1. Existing open pane for this session -> focus + reconcile label/project.
+	// 1. Existing open pane for this session -> reconcile labels & focus.
 	if existing, ok := findSessionPane(snap, sess.SessionID); ok {
-		ws, hasTarget := findProjectWorkspace(snap, pid, pname)
-		if !hasTarget {
-			created, err := hc.CreateWorkspace(ctx, pname, pid)
-			if err != nil {
-				return err
-			}
-			ws = created.Workspace
-			// Close the unused initial tab once we move the existing pane into this workspace.
-			if err := hc.MovePaneToNewTab(ctx, existing.PaneID, ws.WorkspaceID, title, focus); err != nil {
-				return err
-			}
-			if created.Tab.TabID != "" {
-				_ = hc.CloseTab(ctx, created.Tab.TabID)
-			}
-			_ = hc.TagPane(ctx, existing.PaneID, sess.SessionID, pid)
-			return nil
-		}
-		if ws.WorkspaceID != existing.WorkspaceID {
-			if err := hc.MovePaneToNewTab(ctx, existing.PaneID, ws.WorkspaceID, title, focus); err != nil {
-				return err
-			}
-			_ = hc.TagPane(ctx, existing.PaneID, sess.SessionID, pid)
-			return nil
-		}
-		_ = hc.RenameTab(ctx, existing.TabID, title)
+		_ = hc.RenameWorkspace(ctx, existing.WorkspaceID, wsLabel)
+		_ = hc.TagWorkspace(ctx, existing.WorkspaceID, sess.SessionID, pid)
+		_ = hc.RenameTab(ctx, existing.TabID, tLabel)
+		_ = hc.TagPane(ctx, existing.PaneID, sess.SessionID, pid)
 		if focus {
 			if err := hc.FocusWorkspace(ctx, existing.WorkspaceID); err != nil {
 				return err
@@ -255,33 +232,18 @@ func OpenSession(ctx context.Context, hc *Client, sess wire.Session, projects []
 		return nil
 	}
 
-	// 2. Not open yet -> reuse or create project workspace, launch `barad --single <id>`.
-	var targetWS, targetTab, targetPane string
-	if ws, ok := findProjectWorkspace(snap, pid, pname); ok {
-		targetWS = ws.WorkspaceID
-		if strings.TrimSpace(ws.Tokens["barad_project_id"]) != pid {
-			_ = hc.TagWorkspace(ctx, ws.WorkspaceID, pid)
-		}
-		created, err := hc.CreateTab(ctx, targetWS, title)
-		if err != nil {
-			return err
-		}
-		targetTab = created.Tab.TabID
-		targetPane = created.RootPane.PaneID
-	} else {
-		created, err := hc.CreateWorkspace(ctx, pname, pid)
-		if err != nil {
-			return err
-		}
-		targetWS = created.Workspace.WorkspaceID
-		targetTab = created.Tab.TabID
-		targetPane = created.RootPane.PaneID
-		_ = hc.RenameTab(ctx, targetTab, title)
+	// 2. Not open yet -> create a dedicated cloud VM space and launch `barad --single <id>`.
+	created, err := hc.CreateWorkspace(ctx, wsLabel, sess.SessionID, pid)
+	if err != nil {
+		return err
 	}
-
+	targetWS := created.Workspace.WorkspaceID
+	targetTab := created.Tab.TabID
+	targetPane := created.RootPane.PaneID
 	if targetPane == "" {
 		return fmt.Errorf("herdr did not return a pane id for %s", sess.SessionID)
 	}
+	_ = hc.RenameTab(ctx, targetTab, tLabel)
 	_ = hc.TagPane(ctx, targetPane, sess.SessionID, pid)
 	cmd := fmt.Sprintf("barad --single %s", shellQuote(sess.SessionID))
 	if err := hc.RunInPane(ctx, targetPane, cmd); err != nil {
@@ -296,14 +258,10 @@ func OpenSession(ctx context.Context, hc *Client, sess wire.Session, projects []
 	return nil
 }
 
-// OpenShell splits the target pane right and launches `barad shell <sessionID>`.
+// OpenShell opens a direct plugin-owned split pane running `barad herdr run-shell`
+// (no intermediate local shell process), scoped to the target session's cloud VM.
 func OpenShell(ctx context.Context, hc *Client, paneID, sessionID, direction string) error {
-	splitPane, err := hc.SplitPane(ctx, paneID, direction)
-	if err != nil {
-		return err
-	}
-	cmd := fmt.Sprintf("barad shell %s", shellQuote(sessionID))
-	return hc.RunInPane(ctx, splitPane.PaneID, cmd)
+	return hc.OpenSplitPluginPane(ctx, "barad.cloud", "shell", paneID, direction, []string{"BARAD_HERDR_SESSION=" + sessionID})
 }
 
 // OpenAgentLogin splits the target pane right and runs `barad login-agent <sessionID>`.

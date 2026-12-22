@@ -466,7 +466,17 @@ func (a *app) Init() tea.Cmd {
 
 func (a *app) emitStatus() tea.Cmd {
 	ps := a.status.compute(a.conv)
-	a.herdr.sync(a.conv, ps)
+	projName := ""
+	if a.conv != nil {
+		pid := projectOfSession(a.conv.session)
+		for _, p := range a.projects {
+			if p.ProjectID == pid {
+				projName = p.Name
+				break
+			}
+		}
+	}
+	a.herdr.sync(a.conv, projName, ps)
 	return a.status.emitStatus(ps)
 }
 
@@ -932,6 +942,7 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if lo, ok := a.ov.(*listOverlay); ok && lo.title == "Projects" {
 				a.ov = a.buildProjectsOverlay()
 			}
+			return a, a.emitStatus()
 		}
 		return a, nil
 
@@ -1110,13 +1121,27 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		var cmds []tea.Cmd
 		cmds = append(cmds, a.list())
 		if a.conv != nil {
+			// tea.Exec stops/closes the inline renderer (leaving the prior composer
+			// in primary scrollback and resetting virtual y=0), so redraw cleanly.
+			if resetCmd := a.sb.scheduleReset(a.conv.id, a.inAltScreen()); resetCmd != nil {
+				cmds = append(cmds, resetCmd)
+			}
 			cmds = append(cmds, a.syncConv(a.conv))
 		}
 		return a, tea.Batch(cmds...)
 
 	case editorDoneMsg:
 		a.applyEditorResult(msg)
-		return a, a.maybeFetchAtDir()
+		var cmds []tea.Cmd
+		if a.conv != nil {
+			if resetCmd := a.sb.scheduleReset(a.conv.id, a.inAltScreen()); resetCmd != nil {
+				cmds = append(cmds, resetCmd)
+			}
+		}
+		if dirCmd := a.maybeFetchAtDir(); dirCmd != nil {
+			cmds = append(cmds, dirCmd)
+		}
+		return a, tea.Batch(cmds...)
 
 	case pendingCancelledMsg:
 		return a, a.applyPendingCancelled(msg)

@@ -16,7 +16,7 @@ func TestHerdrReporterLifecycleAndResumeArgs(t *testing.T) {
 	var calls [][]string
 	gotCall := make(chan struct{}, 16)
 
-	r := newHerdrReporterWithRunner(true, "w1:p1", "w1:t1", func(_ context.Context, args ...string) error {
+	r := newHerdrReporterWithRunner(true, "w1", "w1:p1", "w1:t1", func(_ context.Context, args ...string) error {
 		mu.Lock()
 		calls = append(calls, slices.Clone(args))
 		mu.Unlock()
@@ -57,33 +57,33 @@ func TestHerdrReporterLifecycleAndResumeArgs(t *testing.T) {
 		CurrentTurnID:  "turn-1",
 	})
 
-	r.sync(conv, st.compute(conv))
-	waitCalls(3) // report-agent + report-metadata + tab rename
+	r.sync(conv, "Core", st.compute(conv))
+	waitCalls(4) // report-agent + report-metadata + workspace rename + tab rename
 
 	// Duplicate sync is a no-op.
-	r.sync(conv, st.compute(conv))
+	r.sync(conv, "Core", st.compute(conv))
 	time.Sleep(30 * time.Millisecond)
 
-	// Transition to auth blocked updates report-agent only (metadata & tab title unchanged).
+	// Transition to auth blocked updates report-agent only (metadata & titles unchanged).
 	authed := false
 	conv.session.CurrentTurnID = ""
 	conv.session.AgentAuthenticated = &authed
-	r.sync(conv, st.compute(conv))
-	waitCalls(4)
+	r.sync(conv, "Core", st.compute(conv))
+	waitCalls(5)
 
 	// Close synchronously releases agent and clears metadata tokens.
 	r.close()
 
 	mu.Lock()
 	defer mu.Unlock()
-	if len(calls) != 6 {
-		t.Fatalf("expected 6 herdr CLI calls, got %d: %v", len(calls), calls)
+	if len(calls) != 7 {
+		t.Fatalf("expected 7 herdr CLI calls, got %d: %v", len(calls), calls)
 	}
 	c0 := strings.Join(calls[0], " ")
 	for _, want := range []string{
 		"pane report-agent w1:p1",
 		"--source barad",
-		"--agent barad (codex)",
+		"--agent codex",
 		"--state working",
 		"--agent-session-id session-abc123",
 		"-- barad --single session-abc123",
@@ -93,22 +93,25 @@ func TestHerdrReporterLifecycleAndResumeArgs(t *testing.T) {
 		}
 	}
 	c1 := strings.Join(calls[1], " ")
-	if !strings.Contains(c1, "pane report-metadata w1:p1") || !strings.Contains(c1, "barad_session_id=session-abc123") || !strings.Contains(c1, "barad_project_id=proj-core") {
+	if !strings.Contains(c1, "pane report-metadata w1:p1") || !strings.Contains(c1, "--display-agent cloud VM · Core") || !strings.Contains(c1, "barad_session_id=session-abc123") || !strings.Contains(c1, "barad_project_id=proj-core") {
 		t.Fatalf("unexpected metadata call: %q", c1)
 	}
-	if strings.Join(calls[2], " ") != "tab rename w1:t1 Fix auth" {
-		t.Fatalf("unexpected tab rename call: %v", calls[2])
+	if strings.Join(calls[2], " ") != "workspace rename w1 ☁  Fix auth" {
+		t.Fatalf("unexpected workspace rename call: %v", calls[2])
 	}
-	c3 := strings.Join(calls[3], " ")
-	if !strings.Contains(c3, "--state blocked") || !strings.Contains(c3, "Sign-in required") {
-		t.Fatalf("unexpected blocked call: %q", c3)
+	if strings.Join(calls[3], " ") != "tab rename w1:t1 codex" {
+		t.Fatalf("unexpected tab rename call: %v", calls[3])
 	}
 	c4 := strings.Join(calls[4], " ")
-	if !strings.Contains(c4, "pane release-agent w1:p1") || !strings.Contains(c4, "--source barad") {
-		t.Fatalf("unexpected release call: %q", c4)
+	if !strings.Contains(c4, "--state blocked") || !strings.Contains(c4, "Sign-in required") {
+		t.Fatalf("unexpected blocked call: %q", c4)
 	}
 	c5 := strings.Join(calls[5], " ")
-	if !strings.Contains(c5, "--clear-token barad_session_id") || !strings.Contains(c5, "--clear-token barad_project_id") {
-		t.Fatalf("unexpected metadata clear call: %q", c5)
+	if !strings.Contains(c5, "pane release-agent w1:p1") || !strings.Contains(c5, "--source barad") {
+		t.Fatalf("unexpected release call: %q", c5)
+	}
+	c6 := strings.Join(calls[6], " ")
+	if !strings.Contains(c6, "--clear-display-agent") || !strings.Contains(c6, "--clear-token barad_session_id") || !strings.Contains(c6, "--clear-token barad_project_id") {
+		t.Fatalf("unexpected metadata clear call: %q", c6)
 	}
 }

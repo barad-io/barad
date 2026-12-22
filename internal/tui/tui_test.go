@@ -928,6 +928,14 @@ func TestFreshLaunchAtomicFlushAndResetNoDoubleClear(t *testing.T) {
 		t.Fatalf("expected immediate re-flush after scrollbackClearedMsg (cmd=%v phase=%v needsClear=%v)",
 			flushCmd != nil, a.sb.phase, a.sb.needsClear)
 	}
+
+	// 3. Returning from /shell (execDoneMsg) schedules a clean scrollback redraw so
+	// Bubble Tea's closed inline composer is never duplicated above the resumed view.
+	_, execCmd := a.Update(execDoneMsg{kind: "shell"})
+	if execCmd == nil || !a.sb.isClearing() || len(a.sb.committed) != 0 {
+		t.Fatalf("expected execDoneMsg to schedule clean scrollback reset (cmd=%v phase=%v committed=%d)",
+			execCmd != nil, a.sb.phase, len(a.sb.committed))
+	}
 }
 
 func TestActiveTurnCollapsesParallelToolsAndCommitsOnce(t *testing.T) {

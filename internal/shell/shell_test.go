@@ -52,7 +52,7 @@ func TestAShellInASessionsComputer(t *testing.T) {
 			time.Sleep(10 * time.Millisecond)
 		}
 	}
-	waitFor("you@workspace:~$ ")
+	waitFor("barad@jinn:/workspace$ ")
 	activity := func() []string {
 		f.Mu.Lock()
 		defer f.Mu.Unlock()

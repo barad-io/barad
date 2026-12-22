@@ -145,7 +145,7 @@ func (c *Client) Snapshot(ctx context.Context) (Snapshot, error) {
 	return env.Result.Snapshot, nil
 }
 
-func (c *Client) CreateWorkspace(ctx context.Context, label, projectID string) (WorkspaceCreated, error) {
+func (c *Client) CreateWorkspace(ctx context.Context, label, sessionID, projectID string) (WorkspaceCreated, error) {
 	raw, err := c.run(ctx, "workspace", "create", "--label", label, "--no-focus")
 	if err != nil {
 		return WorkspaceCreated{}, err
@@ -156,29 +156,33 @@ func (c *Client) CreateWorkspace(ctx context.Context, label, projectID string) (
 	if err := json.Unmarshal(raw, &env); err != nil {
 		return WorkspaceCreated{}, fmt.Errorf("parse herdr workspace create: %w", err)
 	}
-	if env.Result.Workspace.WorkspaceID != "" && projectID != "" {
-		_ = c.TagWorkspace(ctx, env.Result.Workspace.WorkspaceID, projectID)
+	if env.Result.Workspace.WorkspaceID != "" && (sessionID != "" || projectID != "") {
+		_ = c.TagWorkspace(ctx, env.Result.Workspace.WorkspaceID, sessionID, projectID)
 	}
 	return env.Result, nil
 }
 
-func (c *Client) TagWorkspace(ctx context.Context, wsID, projectID string) error {
-	_, err := c.run(ctx, "workspace", "report-metadata", wsID, "--source", "barad", "--token", "barad_project_id="+projectID, "--seq", c.nextSeq())
+func (c *Client) TagWorkspace(ctx context.Context, wsID, sessionID, projectID string) error {
+	args := []string{"workspace", "report-metadata", wsID, "--source", "barad"}
+	if sessionID != "" {
+		args = append(args, "--token", "barad_session_id="+sessionID)
+	}
+	if projectID != "" {
+		args = append(args, "--token", "barad_project_id="+projectID)
+	}
+	args = append(args, "--seq", c.nextSeq())
+	_, err := c.run(ctx, args...)
 	return err
 }
 
-func (c *Client) CreateTab(ctx context.Context, wsID, label string) (TabCreated, error) {
-	raw, err := c.run(ctx, "tab", "create", "--workspace", wsID, "--label", label, "--no-focus")
-	if err != nil {
-		return TabCreated{}, err
-	}
-	var env struct {
-		Result TabCreated `json:"result"`
-	}
-	if err := json.Unmarshal(raw, &env); err != nil {
-		return TabCreated{}, fmt.Errorf("parse herdr tab create: %w", err)
-	}
-	return env.Result, nil
+func (c *Client) RenameWorkspace(ctx context.Context, wsID, label string) error {
+	_, err := c.run(ctx, "workspace", "rename", wsID, label)
+	return err
+}
+
+func (c *Client) CloseWorkspace(ctx context.Context, wsID string) error {
+	_, err := c.run(ctx, "workspace", "close", wsID)
+	return err
 }
 
 func (c *Client) RenameTab(ctx context.Context, tabID, label string) error {
@@ -193,22 +197,6 @@ func (c *Client) FocusWorkspace(ctx context.Context, wsID string) error {
 
 func (c *Client) FocusTab(ctx context.Context, tabID string) error {
 	_, err := c.run(ctx, "tab", "focus", tabID)
-	return err
-}
-
-func (c *Client) CloseTab(ctx context.Context, tabID string) error {
-	_, err := c.run(ctx, "tab", "close", tabID)
-	return err
-}
-
-func (c *Client) MovePaneToNewTab(ctx context.Context, paneID, wsID, label string, focus bool) error {
-	args := []string{"pane", "move", paneID, "--new-tab", "--workspace", wsID, "--label", label}
-	if focus {
-		args = append(args, "--focus")
-	} else {
-		args = append(args, "--no-focus")
-	}
-	_, err := c.run(ctx, args...)
 	return err
 }
 
@@ -255,5 +243,25 @@ func (c *Client) Notify(ctx context.Context, title, body string) error {
 
 func (c *Client) OpenPluginPane(ctx context.Context, pluginID, entrypoint string) error {
 	_, err := c.run(ctx, "plugin", "pane", "open", "--plugin", pluginID, "--entrypoint", entrypoint)
+	return err
+}
+
+func (c *Client) OpenSplitPluginPane(ctx context.Context, pluginID, entrypoint, targetPane, direction string, env []string) error {
+	if direction == "" {
+		direction = "right"
+	}
+	args := []string{
+		"plugin", "pane", "open",
+		"--plugin", pluginID,
+		"--entrypoint", entrypoint,
+		"--placement", "split",
+		"--target-pane", targetPane,
+		"--direction", direction,
+		"--focus",
+	}
+	for _, kv := range env {
+		args = append(args, "--env", kv)
+	}
+	_, err := c.run(ctx, args...)
 	return err
 }

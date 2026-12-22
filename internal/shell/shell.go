@@ -352,12 +352,17 @@ func (c *Command) Run() error {
 	if !ok {
 		in = os.Stdin
 	}
+	// Run interactive TUI `/shell` on the alternate screen so it gets a clean
+	// full-screen terminal and never leaves a stranded composer or shell output
+	// mixed into the conversation's primary scrollback.
+	_, _ = io.WriteString(c.out, "\x1b[?1049h\x1b[2J\x1b[H")
+	defer io.WriteString(c.out, "\x1b[?1049l")
 	ctx := context.Background()
 	name := c.Session.Name
 	if name == "" {
 		name = c.Session.SessionID
 	}
-	fmt.Fprintf(c.out, "\r\n%s — interactive shell. Type exit to return to barad.\r\n\r\n", name)
+	fmt.Fprintf(c.out, "%s — interactive shell. Type exit to return to barad.\r\n\r\n", name)
 	if err := Wake(ctx, c.Client, c.Session, c.out); err != nil {
 		return err
 	}
@@ -385,6 +390,8 @@ func (c *LoginCommand) Run() error {
 	if !ok {
 		in = os.Stdin
 	}
+	_, _ = io.WriteString(c.out, "\x1b[?1049h\x1b[2J\x1b[H")
+	defer io.WriteString(c.out, "\x1b[?1049l")
 	ctx := context.Background()
 	agentID := c.AgentID
 	if agentID == "" {
@@ -398,7 +405,7 @@ func (c *LoginCommand) Run() error {
 	if name == "" {
 		name = c.Session.SessionID
 	}
-	fmt.Fprintf(c.out, "\r\nSigning in to %s for %s…\r\n\r\n", agentID, name)
+	fmt.Fprintf(c.out, "Signing in to %s for %s…\r\n\r\n", agentID, name)
 	if err := Wake(ctx, c.Client, c.Session, c.out); err != nil {
 		return err
 	}
