@@ -1,6 +1,6 @@
 # barad
 
-The coding-agent TUI and CLI for Barad: persistent cloud workspaces, seven native harnesses (`claude`, `codex`, `grok`, `agy`, `copilot`, `opencode`, `muse`), full web-app parity, and first-class terminal multiplexer citizenship (Herdr, Rex, Ghostty, tmux).
+The coding-agent TUI and CLI for [Barad](https://barad.io) — persistent cloud Linux VMs (4 vCPU, 8 GiB RAM, 160 GiB disk, <5s wake, $0/hr while asleep), seven unmodified harnesses (`claude`, `codex`, `agy`, `grok`, `copilot`, `opencode`, `muse`), full web-app parity, and first-class terminal multiplexer citizenship (Herdr, Rex, Ghostty, tmux). New accounts include $10 in early-adopter credits at [barad.io](https://barad.io).
 
 ![Barad CLI demo](assets/demo.gif)
 
@@ -25,12 +25,13 @@ gh attestation verify "$(command -v barad)" --repo barad-io/barad \
 ## Using it
 
 ```sh
-barad                # open fuzzy session picker (signs in on first run)
-barad -r             # resume the last session directly
-barad <session>      # attach straight into a session's TUI
-barad login          # sign in: approve this computer in your browser
-barad logout         # sign out on this computer
-barad update         # replace barad with its newest release
+barad                    # open fuzzy session picker (signs in on first run)
+barad -r                 # resume the last session directly
+barad <session>          # attach straight into a session's TUI
+barad --single <session> # attach locked to one session (for embedded tabs)
+barad login              # sign in: approve this computer in your browser
+barad logout             # sign out on this computer
+barad update             # replace barad with its newest release
 barad version
 ```
 
@@ -53,6 +54,7 @@ Signing in never asks for your password. `barad login` prints a short code such 
 | `/model` | Switch model (catalog or custom ID), reasoning effort, and Codex `fast_mode` (fenced while a turn is active) |
 | `/login` | Sign in to the session's native harness CLI (`claude`, `codex`, `grok`, `agy`, `copilot`, `opencode`, `muse`) directly in your terminal and report auth |
 | `/shell` | Drop into an interactive login shell inside the session's workspace VM (`exit` returns to the TUI) |
+| `/tunnel` | Forward workspace loopback ports locally (`/tunnel 3000`, `/tunnel 3001:3000`, `/tunnel stop`) |
 | `/settings` | Rename, move project, Git repos, env & secret vars, wake VM, publish share link, archive/delete |
 | `/files` | Browse `/workspace`, preview files, insert `@path` (`i`) into the composer |
 | `/tools` | Inspect full diffs/outputs of tool calls and load older transcript history (`o`) |
@@ -62,6 +64,8 @@ Signing in never asks for your password. `barad login` prints a short code such 
 | `/account` | Account info, GitHub status, git identity, theme (`auto` / `night` / `paper`), composer Enter mode |
 | `/continue` | Continue a legacy read-only session into a new v2 session |
 | `/open` | Open the latest screenshot or attached image URL in your browser |
+| `/edit` (`Ctrl+G`) | Draft or edit the current prompt in `$EDITOR` |
+| `/queue` / `/pop` (`Alt+↑`) | Inspect queued prompts or pop the latest queued prompt back into the composer |
 | `/stop` | Gracefully stop the active turn |
 | `/quit` (`Ctrl+D`) | Exit barad |
 
@@ -76,16 +80,17 @@ barad sessions --unread
 barad sessions show stripe
 barad sessions log stripe --last
 barad sessions new "Upgrade stripe-go to v86" --agent codex --effort high --fast --repo acme/web@release --wait
-barad sessions edit stripe --model gpt-5.5 --effort medium --fast on
+barad sessions edit stripe --model gpt-5.4 --effort medium --fast on
 barad sessions continue legacy-id --agent claude
 barad sessions share stripe                              # publish read-only transcript URL
 git diff | barad send stripe "Review this" --wait
 barad send stripe "What does this show?" --file shot.png
 barad login-agent stripe                                 # interactive native harness login in VM
 
-# Workspace shell & files
+# Workspace shell, port tunnels & files
 barad shell stripe                                       # interactive login shell (wakes VM if asleep)
 barad shell stripe -- uname -a                           # run a command non-interactively and forward its exit code
+barad tunnel stripe 3001:3000                            # forward VM localhost:3000 to local 127.0.0.1:3001
 barad files stripe web/src
 barad files cat stripe web/README.md
 barad files get stripe web/dist/report.html --to ~/Downloads
@@ -129,3 +134,14 @@ XDG_CONFIG_HOME=/tmp/fake BARAD_API_URL=$(cat /tmp/fake/url) go run ./cmd/barad
 ```
 
 `wire` holds the API's JSON shapes; the Barad backend's `internal/clicontract` test verifies every field remains compatible.
+
+## Integrations
+
+- **[Barad for Rex](https://github.com/barad-io/barad-rex)** — native Lua plugin for [Rex](https://www.superlogical.com/rex) (sidebar project grouping, `Cmd+D` VM shell splits, OSC 7501 status badges, restart resume).
+- **[Barad for Herdr](https://github.com/barad-io/barad-herdr)** — official [Herdr](https://herdr.dev) plugin (one cloud VM per space, floating palette, direct VM shell splits, Ctrl+click link opener).
+- **[Barad for Omarchy](https://github.com/barad-io/barad-omarchy)** — native Omarchy bar widget with live session groups, terminal attach, VM shells, port tunnels, and desktop notifications.
+- **[Barad Web Workbench](https://app.barad.io)** — full web & mobile UI sharing the exact same live sessions.
+
+## License
+
+[MIT](LICENSE)
