@@ -153,10 +153,15 @@ func parse(fs *flag.FlagSet, args []string) ([]string, error) {
 // Help prints the commands of one noun, or of them all, each under its noun.
 func Help(out io.Writer, noun string) error {
 	heading := ""
+	seen := map[*command]bool{}
 	for _, v := range verbs {
 		if noun != "" && v.noun != noun {
 			continue
 		}
+		if noun == "" && seen[v.cmd] {
+			continue
+		}
+		seen[v.cmd] = true
 		if v.noun != heading && v.verb != "" {
 			heading = v.noun
 			fmt.Fprintf(out, "\n%s\n", strings.ToUpper(heading))

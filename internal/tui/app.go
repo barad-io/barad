@@ -21,6 +21,7 @@ import (
 	"github.com/barad-io/barad/internal/api"
 	"github.com/barad-io/barad/internal/prefs"
 	"github.com/barad-io/barad/internal/shell"
+	"github.com/barad-io/barad/internal/update"
 	"github.com/barad-io/barad/wire"
 )
 
@@ -103,9 +104,10 @@ type app struct {
 	ov          overlay
 	transcript  *transcriptPager
 
-	toast    string
-	toastBad bool
-	toastAt  time.Time
+	toast         string
+	toastBad      bool
+	toastAt       time.Time
+	updateVersion string
 
 	tunnels map[string]*activeTunnel
 }
@@ -332,6 +334,11 @@ type (
 	shareMsg struct {
 		url string
 	}
+	updateCheckedMsg struct {
+		latest string
+		at     time.Time
+		cached bool
+	}
 	publicationsLoadedMsg struct {
 		sessionID string
 		pubs      []api.Publication
@@ -460,8 +467,33 @@ func (a *app) Init() tea.Cmd {
 		a.list(),
 		a.loadAgents(),
 		a.loadProjects(),
+		a.checkUpdate(),
 		tea.RequestBackgroundColor,
 	)
+}
+
+func (a *app) checkUpdate() tea.Cmd {
+	if !update.Released(a.opts.Version) {
+		return nil
+	}
+	if !a.prefs.LatestCheckedAt.IsZero() && time.Since(a.prefs.LatestCheckedAt) < 24*time.Hour {
+		if update.Newer(a.prefs.Latest, a.opts.Version) {
+			latest := a.prefs.Latest
+			return func() tea.Msg {
+				return updateCheckedMsg{latest: latest, cached: true}
+			}
+		}
+		return nil
+	}
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		latest, err := update.Latest(ctx)
+		if err != nil || latest == "" {
+			return nil
+		}
+		return updateCheckedMsg{latest: latest, at: time.Now()}
+	}
 }
 
 func (a *app) emitStatus() tea.Cmd {
@@ -615,6 +647,19 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if a.sb.onCleared(msg, sid) {
 			return a, a.flushCommitted()
+		}
+		return a, nil
+
+	case updateCheckedMsg:
+		if !msg.cached && msg.latest != "" {
+			a.updatePrefs(func(p *prefs.Prefs) {
+				p.Latest = msg.latest
+				p.LatestCheckedAt = msg.at
+			})
+		}
+		if update.Newer(msg.latest, a.opts.Version) {
+			a.updateVersion = msg.latest
+			a.flash(fmt.Sprintf("barad %s available — run `barad update`", msg.latest), false)
 		}
 		return a, nil
 

@@ -1070,7 +1070,11 @@ func (a *app) buildAccountOverlay() *listOverlay {
 			if email == "" {
 				email = "(signed in)"
 			}
-			return []Line{{S("  Signed in as ", SMuted), S(email, SText.Bold(true)), S("  ·  barad "+a.opts.Version, SFaint)}}
+			line := Line{S("  Signed in as ", SMuted), S(email, SText.Bold(true)), S("  ·  barad "+a.opts.Version, SFaint)}
+			if a.updateVersion != "" {
+				line = append(line, S("  ("+a.updateVersion+" available — run `barad update`)", SWarn))
+			}
+			return []Line{line}
 		},
 		items: []listItem{
 			{label: "Theme", value: a.prefs.Theme + " (" + activeTheme + ")", run: func(a *app) tea.Cmd {

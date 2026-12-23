@@ -516,6 +516,8 @@ func (a *app) renderFooter(w int) Line {
 			word = "connecting…"
 		}
 		right = append(right, S(word, SWarn))
+	} else if a.updateVersion != "" && len(right) == 0 && w >= 96 {
+		right = append(right, S("↑ "+a.updateVersion+" · barad update", SWarn))
 	}
 	if a.conv == nil {
 		hint := "/sessions · /new · /quit"

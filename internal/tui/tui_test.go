@@ -2045,3 +2045,49 @@ func TestScrollbackAutoBackfillAndPagerSync(t *testing.T) {
 		t.Fatal("expected olderMsg loaded inside PgUp pager to schedule primary-scrollback redraw on exit")
 	}
 }
+
+func TestUpdateAvailableNotice(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	f := fakeapi.New(0)
+	t.Cleanup(f.Srv.Close)
+	c := f.SignIn(t, t.TempDir())
+
+	// Dev builds never ping or show an update banner.
+	devApp := newApp(c, Options{Version: "dev"})
+	if cmd := devApp.checkUpdate(); cmd != nil {
+		t.Fatal("expected dev build to skip update check")
+	}
+
+	// Released build with recent cached newer version notifies immediately without network I/O.
+	a := newApp(c, Options{Version: "v0.9.0"})
+	a.online = true
+	a.prefs.Latest = "v0.9.1"
+	a.prefs.LatestCheckedAt = time.Now()
+	cmd := a.checkUpdate()
+	if cmd == nil {
+		t.Fatal("expected cached newer version to emit updateCheckedMsg")
+	}
+	msg := cmd()
+	_, _ = a.Update(msg)
+	if a.updateVersion != "v0.9.1" {
+		t.Fatalf("updateVersion = %q, want v0.9.1", a.updateVersion)
+	}
+	if !strings.Contains(a.toast, "barad v0.9.1 available") || !strings.Contains(a.toast, "barad update") {
+		t.Fatalf("toast = %q, want update notice", a.toast)
+	}
+
+	// Once toast expires, footer shows subtle right-side update hint when idle and wide enough.
+	a.toast = ""
+	footer := ansi.Strip(a.renderFooter(110).Paint(nil, 0))
+	if !strings.Contains(footer, "↑ v0.9.1 · barad update") {
+		t.Fatalf("footer = %q, want subtle update hint", footer)
+	}
+
+	// Already up-to-date cached check returns nil.
+	upToDate := newApp(c, Options{Version: "v0.9.1"})
+	upToDate.prefs.Latest = "v0.9.1"
+	upToDate.prefs.LatestCheckedAt = time.Now()
+	if cmd := upToDate.checkUpdate(); cmd != nil {
+		t.Fatal("expected up-to-date cached version to return nil")
+	}
+}
