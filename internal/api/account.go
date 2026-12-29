@@ -163,30 +163,39 @@ func (c *Client) ChangePassword(ctx context.Context, previous, proposed string) 
 	return err
 }
 
-// TerminalTicket is where a session's terminal waits: the address of Jinn's relay, with a
-// single-use ticket for the session's computer and the window's size.
+// TerminalTicket is a single-use ticket for an E2E encrypted shell over Jinn's blind /pipe relay.
 type TerminalTicket struct {
-	URL string `json:"url"`
+	Ticket        string `json:"ticket"`
+	RelayURL      string `json:"relay_url"`
+	HostPublicKey string `json:"host_pubkey"`
+	Run           string `json:"run"`
 }
 
-// OpenTerminal asks for a login shell in an awake session's computer, for a window of
-// rows×cols. Connect to its URL within a minute: the ticket expires, and opens one shell.
-func (c *Client) OpenTerminal(ctx context.Context, sessionID string, rows, cols int) (*TerminalTicket, error) {
+// OpenTerminal asks for an E2E encrypted login shell in an awake session's computer.
+func (c *Client) OpenTerminal(ctx context.Context, sessionID string, rows, cols int, clientPubKey string) (*TerminalTicket, error) {
 	var out TerminalTicket
-	err := c.Do(ctx, http.MethodPost, "/sessions/"+escape(sessionID)+"/terminal", map[string]any{"rows": rows, "cols": cols}, &out)
+	err := c.Do(ctx, http.MethodPost, "/sessions/"+escape(sessionID)+"/terminal", map[string]any{
+		"rows":          rows,
+		"cols":          cols,
+		"client_pubkey": clientPubKey,
+	}, &out)
 	return &out, err
 }
 
-// TunnelTicket is a single-use WebSocket URL for forwarding loopback TCP ports
-// from a hydrated session's workspace VM.
+// TunnelTicket is a single-use ticket for E2E encrypted loopback TCP port forwarding.
 type TunnelTicket struct {
-	URL string `json:"url"`
+	Ticket        string `json:"ticket"`
+	RelayURL      string `json:"relay_url"`
+	HostPublicKey string `json:"host_pubkey"`
+	Run           string `json:"run"`
 }
 
-// OpenTunnel mints a single-use tunnel ticket for an awake session.
-func (c *Client) OpenTunnel(ctx context.Context, sessionID string) (*TunnelTicket, error) {
+// OpenTunnel mints a single-use E2E tunnel ticket for an awake session.
+func (c *Client) OpenTunnel(ctx context.Context, sessionID, clientPubKey string) (*TunnelTicket, error) {
 	var out TunnelTicket
-	err := c.Do(ctx, http.MethodPost, "/sessions/"+escape(sessionID)+"/tunnel", map[string]any{}, &out)
+	err := c.Do(ctx, http.MethodPost, "/sessions/"+escape(sessionID)+"/tunnel", map[string]any{
+		"client_pubkey": clientPubKey,
+	}, &out)
 	return &out, err
 }
 

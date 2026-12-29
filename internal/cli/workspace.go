@@ -15,6 +15,7 @@ import (
 	"github.com/barad-io/barad/internal/shell"
 	"github.com/barad-io/barad/internal/tunnel"
 	"github.com/barad-io/barad/wire"
+	jinn "usejinn.com/go"
 )
 
 // A session's computer, directly: a shell in it, and its files, as the
@@ -89,11 +90,20 @@ var tunnelCommand = command{
 		if err := shell.Wake(c.ctx, c.api, s, wakeOut); err != nil {
 			return err
 		}
-		ticket, err := c.api.OpenTunnel(c.ctx, s.SessionID)
+		priv, pub, err := jinn.NewE2EKeyPair()
 		if err != nil {
 			return err
 		}
-		sess, err := tunnel.Dial(c.ctx, ticket.URL, tunnel.Options{
+		ticket, err := c.api.OpenTunnel(c.ctx, s.SessionID, pub)
+		if err != nil {
+			return err
+		}
+		sess, err := tunnel.Dial(c.ctx, tunnel.Ticket{
+			Ticket:        ticket.Ticket,
+			RelayURL:      ticket.RelayURL,
+			HostPublicKey: ticket.HostPublicKey,
+			Run:           ticket.Run,
+		}, priv, tunnel.Options{
 			OnStreamError: func(port uint16, err error) {
 				if !c.asJSON {
 					fmt.Fprintf(os.Stderr, "tunnel :%d: %v\n", port, err)

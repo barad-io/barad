@@ -3,31 +3,224 @@ package api
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
-	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/barad-io/barad/wire"
+	jinn "usejinn.com/go"
 )
 
-// Direct workspace file access over Jinn's SFTP relay: mint a single-use ticket
-// via POST /sessions/{id}/files, exchange it for a bearer session token on the
-// relay, and reuse that session across concurrent file operations.
+// End-to-end encrypted workspace file access over Jinn's blind /pipe relay:
+// mint a single-use ticket via POST /sessions/{id}/files with an ephemeral P-256
+// client_pubkey, verify the VM's Ed25519 ServerHello, and multiplex AES-256-GCM
+// file RPC frames over one persistent pipe per session.
 
-type filesSession struct {
-	mu       sync.Mutex
-	relayURL string
-	token    string
+type filePending struct {
+	respCh chan jinn.FileRPCResponse
+	pipeW  *io.PipeWriter
+	stream bool
 }
 
-// OpenFiles mints a single-use ticket for a hydrated session's direct files relay.
-func (c *Client) OpenFiles(ctx context.Context, sessionID string) (*wire.FilesTicket, error) {
+type filesConn struct {
+	pipe   *jinn.E2EPipe
+	nextID atomic.Uint32
+
+	mu      sync.Mutex
+	pending map[uint32]*filePending
+	closed  bool
+	err     error
+}
+
+func newFilesConn(pipe *jinn.E2EPipe) *filesConn {
+	fc := &filesConn{pipe: pipe, pending: map[uint32]*filePending{}}
+	go fc.readLoop()
+	return fc
+}
+
+func (fc *filesConn) readLoop() {
+	for {
+		kind, payload, err := fc.pipe.Recv()
+		if err != nil {
+			fc.failAll(err)
+			return
+		}
+		if len(payload) < 4 {
+			continue
+		}
+		reqID := binary.BigEndian.Uint32(payload[0:4])
+		body := payload[4:]
+		switch kind {
+		case jinn.FileFrameResp:
+			var resp jinn.FileRPCResponse
+			if json.Unmarshal(body, &resp) != nil {
+				continue
+			}
+			fc.mu.Lock()
+			p := fc.pending[reqID]
+			if p != nil && (!p.stream || !resp.OK) {
+				delete(fc.pending, reqID)
+			}
+			fc.mu.Unlock()
+			if p != nil {
+				select {
+				case p.respCh <- resp:
+				default:
+				}
+				if p.stream && !resp.OK && p.pipeW != nil {
+					_ = p.pipeW.CloseWithError(fileRPCError(resp))
+				}
+			}
+		case jinn.FileFrameData:
+			if len(body) < 1 {
+				continue
+			}
+			flags := body[0]
+			chunk := body[1:]
+			fc.mu.Lock()
+			p := fc.pending[reqID]
+			if p != nil && (flags&jinn.FileDataFlagEOF) != 0 {
+				delete(fc.pending, reqID)
+			}
+			fc.mu.Unlock()
+			if p == nil || p.pipeW == nil {
+				continue
+			}
+			if len(chunk) > 0 {
+				if _, werr := p.pipeW.Write(chunk); werr != nil {
+					fc.mu.Lock()
+					delete(fc.pending, reqID)
+					fc.mu.Unlock()
+					continue
+				}
+			}
+			if (flags & jinn.FileDataFlagEOF) != 0 {
+				_ = p.pipeW.Close()
+			}
+		}
+	}
+}
+
+func (fc *filesConn) failAll(err error) {
+	if err == nil {
+		err = io.EOF
+	}
+	fc.mu.Lock()
+	if fc.closed {
+		fc.mu.Unlock()
+		return
+	}
+	fc.closed = true
+	fc.err = err
+	all := fc.pending
+	fc.pending = map[uint32]*filePending{}
+	fc.mu.Unlock()
+	for _, p := range all {
+		close(p.respCh)
+		if p.pipeW != nil {
+			_ = p.pipeW.CloseWithError(err)
+		}
+	}
+}
+
+func (fc *filesConn) isClosed() bool {
+	fc.mu.Lock()
+	defer fc.mu.Unlock()
+	return fc.closed
+}
+
+func (fc *filesConn) close() {
+	fc.failAll(errors.New("files session closed"))
+	_ = fc.pipe.Close()
+}
+
+func (fc *filesConn) startReq(req jinn.FileRPCRequest, stream bool) (uint32, *filePending, *io.PipeReader, error) {
+	id := fc.nextID.Add(1)
+	var pr *io.PipeReader
+	var pw *io.PipeWriter
+	if stream {
+		pr, pw = io.Pipe()
+	}
+	p := &filePending{respCh: make(chan jinn.FileRPCResponse, 1), pipeW: pw, stream: stream}
+	fc.mu.Lock()
+	if fc.closed {
+		err := fc.err
+		fc.mu.Unlock()
+		if pr != nil {
+			_ = pr.Close()
+			_ = pw.Close()
+		}
+		return 0, nil, nil, err
+	}
+	fc.pending[id] = p
+	fc.mu.Unlock()
+
+	raw, err := json.Marshal(req)
+	if err != nil {
+		fc.removePending(id)
+		return 0, nil, nil, err
+	}
+	frame := make([]byte, 4+len(raw))
+	binary.BigEndian.PutUint32(frame[0:4], id)
+	copy(frame[4:], raw)
+	if err := fc.pipe.Send(jinn.FileFrameReq, frame); err != nil {
+		fc.removePending(id)
+		fc.failAll(err)
+		if pr != nil {
+			_ = pr.Close()
+		}
+		return 0, nil, nil, err
+	}
+	return id, p, pr, nil
+}
+
+func (fc *filesConn) removePending(id uint32) {
+	fc.mu.Lock()
+	delete(fc.pending, id)
+	fc.mu.Unlock()
+}
+
+func (fc *filesConn) sendData(reqID uint32, eof bool, chunk []byte) error {
+	frame := make([]byte, 5+len(chunk))
+	binary.BigEndian.PutUint32(frame[0:4], reqID)
+	if eof {
+		frame[4] = jinn.FileDataFlagEOF
+	}
+	copy(frame[5:], chunk)
+	return fc.pipe.Send(jinn.FileFrameData, frame)
+}
+
+func fileRPCError(resp jinn.FileRPCResponse) error {
+	status := resp.Status
+	if status == 0 {
+		status = http.StatusInternalServerError
+	}
+	msg := resp.Error
+	if msg == "" {
+		msg = resp.Code
+	}
+	if msg == "" {
+		msg = fmt.Sprintf("HTTP %d", status)
+	}
+	return &Error{Status: status, Code: resp.Code, Message: msg}
+}
+
+type filesSession struct {
+	mu   sync.Mutex
+	conn *filesConn
+}
+
+// OpenFiles mints a single-use E2E ticket for a hydrated session's files pipe.
+func (c *Client) OpenFiles(ctx context.Context, sessionID, clientPubKey string) (*wire.FilesTicket, error) {
 	var out wire.FilesTicket
-	err := c.Do(ctx, http.MethodPost, "/sessions/"+escape(sessionID)+"/files", map[string]any{}, &out)
+	err := c.Do(ctx, http.MethodPost, "/sessions/"+escape(sessionID)+"/files", map[string]any{
+		"client_pubkey": clientPubKey,
+	}, &out)
 	return &out, err
 }
 
@@ -45,234 +238,238 @@ func (c *Client) filesSessionFor(sessionID string) *filesSession {
 	return s
 }
 
-func (c *Client) ensureFilesSession(ctx context.Context, sessionID, staleToken string) (string, string, error) {
+func (c *Client) ensureFilesConn(ctx context.Context, sessionID string, stale *filesConn) (*filesConn, error) {
 	s := c.filesSessionFor(sessionID)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.token != "" && s.token != staleToken {
-		return s.relayURL, s.token, nil
+	if s.conn != nil && s.conn != stale && !s.conn.isClosed() {
+		return s.conn, nil
 	}
-	ticket, err := c.OpenFiles(ctx, sessionID)
+	if s.conn != nil {
+		s.conn.close()
+		s.conn = nil
+	}
+	priv, pub, err := jinn.NewE2EKeyPair()
 	if err != nil {
-		return "", "", err
+		return nil, err
 	}
-	base := strings.TrimRight(ticket.RelayURL, "/")
-	body, _ := json.Marshal(map[string]string{"ticket": ticket.Ticket})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/sessions", bytes.NewReader(body))
+	ticket, err := c.OpenFiles(ctx, sessionID, pub)
 	if err != nil {
-		return "", "", err
+		return nil, err
 	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := c.HTTP.Do(req)
+	pipe, err := jinn.DialE2E(ctx, ticket.RelayURL, "files", ticket.Run, ticket.Ticket, ticket.HostPublicKey, priv)
 	if err != nil {
-		return "", "", err
+		return nil, err
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 300 {
-		return "", "", parseRelayError(resp)
-	}
-	var out struct {
-		Token string `json:"token"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return "", "", err
-	}
-	if out.Token == "" {
-		return "", "", fmt.Errorf("files relay returned no session token")
-	}
-	s.relayURL = base
-	s.token = out.Token
-	return s.relayURL, s.token, nil
+	s.conn = newFilesConn(pipe)
+	return s.conn, nil
 }
 
-// CloseFiles closes any cached files relay session for sessionID, releasing the VM lease.
-func (c *Client) CloseFiles(ctx context.Context, sessionID string) {
+// CloseFiles closes any cached E2E files pipe for sessionID, releasing the VM lease.
+func (c *Client) CloseFiles(_ context.Context, sessionID string) {
 	c.filesMu.Lock()
 	s := c.files[sessionID]
 	c.filesMu.Unlock()
 	if s == nil {
 		return
 	}
-	c.closeFilesSession(ctx, s)
+	s.mu.Lock()
+	conn := s.conn
+	s.conn = nil
+	s.mu.Unlock()
+	if conn != nil {
+		conn.close()
+	}
 }
 
-// CloseAllFiles closes all cached files relay sessions.
+// CloseAllFiles closes all cached E2E files pipes.
 func (c *Client) CloseAllFiles(ctx context.Context) {
 	c.filesMu.Lock()
-	sessions := make([]*filesSession, 0, len(c.files))
-	for _, s := range c.files {
-		sessions = append(sessions, s)
+	ids := make([]string, 0, len(c.files))
+	for id := range c.files {
+		ids = append(ids, id)
 	}
 	c.filesMu.Unlock()
-	for _, s := range sessions {
-		c.closeFilesSession(ctx, s)
-	}
-}
-
-func (c *Client) closeFilesSession(ctx context.Context, s *filesSession) {
-	s.mu.Lock()
-	base, token := s.relayURL, s.token
-	s.relayURL, s.token = "", ""
-	s.mu.Unlock()
-	if base == "" || token == "" {
-		return
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, base+"/sessions", nil)
-	if err != nil {
-		return
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	resp, err := c.HTTP.Do(req)
-	if err == nil {
-		_, _ = io.Copy(io.Discard, resp.Body)
-		resp.Body.Close()
+	for _, id := range ids {
+		c.CloseFiles(ctx, id)
 	}
 }
 
 // ListFiles lists one page of entries in absDir on the session's VM.
 func (c *Client) ListFiles(ctx context.Context, sessionID, absDir, cursor string) (*wire.FileList, error) {
-	q := url.Values{"path": {absDir}}
-	if cursor != "" {
-		q.Set("cursor", cursor)
-	}
-	var stale string
+	var stale *filesConn
 	for attempt := range 2 {
-		base, token, err := c.ensureFilesSession(ctx, sessionID, stale)
+		fc, err := c.ensureFilesConn(ctx, sessionID, stale)
 		if err != nil {
 			return nil, err
 		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/list?"+q.Encode(), nil)
+		id, p, _, err := fc.startReq(jinn.FileRPCRequest{Op: "list", Path: absDir, Cursor: cursor}, false)
 		if err != nil {
+			if attempt == 0 {
+				stale = fc
+				continue
+			}
 			return nil, err
 		}
-		req.Header.Set("Authorization", "Bearer "+token)
-		resp, err := c.HTTP.Do(req)
-		if err != nil {
-			return nil, err
+		select {
+		case resp, ok := <-p.respCh:
+			if !ok {
+				if attempt == 0 {
+					stale = fc
+					continue
+				}
+				return nil, errors.New("files pipe closed")
+			}
+			if !resp.OK {
+				return nil, fileRPCError(resp)
+			}
+			entries := make([]wire.FileEntry, len(resp.Entries))
+			for i, e := range resp.Entries {
+				entries[i] = wire.FileEntry{Name: e.Name, Type: e.Type, Size: e.Size, Target: e.Target}
+			}
+			return &wire.FileList{Entries: entries, NextCursor: resp.NextCursor}, nil
+		case <-ctx.Done():
+			fc.removePending(id)
+			return nil, ctx.Err()
 		}
-		if resp.StatusCode == http.StatusUnauthorized && attempt == 0 {
-			_, _ = io.Copy(io.Discard, resp.Body)
-			resp.Body.Close()
-			stale = token
-			continue
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode >= 300 {
-			return nil, parseRelayError(resp)
-		}
-		var out wire.FileList
-		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-			return nil, err
-		}
-		return &out, nil
 	}
-	return nil, &Error{Status: http.StatusUnauthorized, Code: "session_expired", Message: "files session expired"}
+	return nil, errors.New("files pipe closed")
 }
 
-// ReadFile opens a stream for absPath on the session's VM. If maxBytes > 0, at
-// most maxBytes are requested via HTTP Range.
+// ReadFile opens an E2E decrypted stream for absPath on the session's VM.
 func (c *Client) ReadFile(ctx context.Context, sessionID, absPath string, maxBytes int64) (io.ReadCloser, error) {
-	q := url.Values{"path": {absPath}}
-	client := &http.Client{} // no timeout: a file may be large; ctx ends it
-	var stale string
+	var stale *filesConn
 	for attempt := range 2 {
-		base, token, err := c.ensureFilesSession(ctx, sessionID, stale)
+		fc, err := c.ensureFilesConn(ctx, sessionID, stale)
 		if err != nil {
 			return nil, err
 		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/raw?"+q.Encode(), nil)
+		id, p, pr, err := fc.startReq(jinn.FileRPCRequest{Op: "read", Path: absPath, Length: maxBytes}, true)
 		if err != nil {
+			if attempt == 0 {
+				stale = fc
+				continue
+			}
 			return nil, err
 		}
-		req.Header.Set("Authorization", "Bearer "+token)
-		if maxBytes > 0 {
-			req.Header.Set("Range", fmt.Sprintf("bytes=0-%d", maxBytes-1))
+		select {
+		case resp, ok := <-p.respCh:
+			if !ok {
+				_ = pr.Close()
+				if attempt == 0 {
+					stale = fc
+					continue
+				}
+				return nil, errors.New("files pipe closed")
+			}
+			if !resp.OK {
+				_ = pr.Close()
+				if resp.Status == http.StatusRequestedRangeNotSatisfiable && maxBytes > 0 {
+					return io.NopCloser(bytes.NewReader(nil)), nil
+				}
+				return nil, fileRPCError(resp)
+			}
+			return pr, nil
+		case <-ctx.Done():
+			fc.removePending(id)
+			_ = pr.Close()
+			return nil, ctx.Err()
 		}
-		resp, err := client.Do(req)
-		if err != nil {
-			return nil, err
-		}
-		if resp.StatusCode == http.StatusUnauthorized && attempt == 0 {
-			_, _ = io.Copy(io.Discard, resp.Body)
-			resp.Body.Close()
-			stale = token
-			continue
-		}
-		if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable && maxBytes > 0 {
-			_, _ = io.Copy(io.Discard, resp.Body)
-			resp.Body.Close()
-			return io.NopCloser(bytes.NewReader(nil)), nil
-		}
-		if resp.StatusCode >= 300 {
-			err := parseRelayError(resp)
-			resp.Body.Close()
-			return nil, err
-		}
-		return resp.Body, nil
 	}
-	return nil, &Error{Status: http.StatusUnauthorized, Code: "session_expired", Message: "files session expired"}
+	return nil, errors.New("files pipe closed")
 }
 
-// WriteFile streams size bytes from body to absPath on the session's VM.
-func (c *Client) WriteFile(ctx context.Context, sessionID, absPath string, body io.ReadSeeker, size int64, overwrite bool) error {
-	q := url.Values{"path": {absPath}}
-	if overwrite {
-		q.Set("overwrite", "1")
-	}
-	client := &http.Client{} // no timeout: a file may be large; ctx ends it
-	var stale string
+// WriteFile streams size bytes from body to absPath on the session's VM over E2E /pipe.
+func (c *Client) WriteFile(ctx context.Context, sessionID, absPath string, body io.ReadSeeker, _ int64, overwrite bool) error {
+	var stale *filesConn
 	for attempt := range 2 {
 		if attempt > 0 {
 			if _, err := body.Seek(0, io.SeekStart); err != nil {
 				return err
 			}
 		}
-		base, token, err := c.ensureFilesSession(ctx, sessionID, stale)
+		fc, err := c.ensureFilesConn(ctx, sessionID, stale)
 		if err != nil {
 			return err
 		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodPut, base+"/raw?"+q.Encode(), body)
+		id, p, _, err := fc.startReq(jinn.FileRPCRequest{Op: "write", Path: absPath, Overwrite: overwrite}, false)
 		if err != nil {
+			if attempt == 0 {
+				stale = fc
+				continue
+			}
 			return err
 		}
-		req.ContentLength = size
-		req.Header.Set("Authorization", "Bearer "+token)
-		resp, err := client.Do(req)
-		if err != nil {
-			return err
+		buf := make([]byte, 32<<10)
+		var sendErr error
+		earlyResp := false
+		for {
+			select {
+			case resp, ok := <-p.respCh:
+				earlyResp = true
+				if !ok {
+					sendErr = errors.New("files pipe closed")
+				} else if !resp.OK {
+					return fileRPCError(resp)
+				} else {
+					return nil
+				}
+			case <-ctx.Done():
+				fc.removePending(id)
+				return ctx.Err()
+			default:
+			}
+			if earlyResp {
+				break
+			}
+			n, rerr := body.Read(buf)
+			if n > 0 {
+				eof := errors.Is(rerr, io.EOF)
+				if serr := fc.sendData(id, eof, buf[:n]); serr != nil {
+					sendErr = serr
+					fc.failAll(serr)
+					break
+				}
+				if eof {
+					break
+				}
+			}
+			if rerr != nil {
+				if errors.Is(rerr, io.EOF) {
+					if serr := fc.sendData(id, true, nil); serr != nil {
+						sendErr = serr
+						fc.failAll(serr)
+					}
+					break
+				}
+				fc.removePending(id)
+				return rerr
+			}
 		}
-		if resp.StatusCode == http.StatusUnauthorized && attempt == 0 {
-			_, _ = io.Copy(io.Discard, resp.Body)
-			resp.Body.Close()
-			stale = token
-			continue
+		if sendErr != nil {
+			if attempt == 0 {
+				stale = fc
+				continue
+			}
+			return sendErr
 		}
-		if resp.StatusCode >= 300 {
-			err := parseRelayError(resp)
-			resp.Body.Close()
-			return err
+		select {
+		case resp, ok := <-p.respCh:
+			if !ok {
+				if attempt == 0 {
+					stale = fc
+					continue
+				}
+				return errors.New("files pipe closed")
+			}
+			if !resp.OK {
+				return fileRPCError(resp)
+			}
+			return nil
+		case <-ctx.Done():
+			fc.removePending(id)
+			return ctx.Err()
 		}
-		_, _ = io.Copy(io.Discard, resp.Body)
-		resp.Body.Close()
-		return nil
 	}
-	return &Error{Status: http.StatusUnauthorized, Code: "session_expired", Message: "files session expired"}
-}
-
-func parseRelayError(resp *http.Response) error {
-	var e struct {
-		Error struct {
-			Code    string `json:"code"`
-			Message string `json:"message"`
-		} `json:"error"`
-	}
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-	if json.Unmarshal(raw, &e) == nil && (e.Error.Code != "" || e.Error.Message != "") {
-		return &Error{Status: resp.StatusCode, Code: e.Error.Code, Message: e.Error.Message}
-	}
-	msg := strings.TrimSpace(string(raw))
-	if msg == "" {
-		msg = fmt.Sprintf("HTTP %d", resp.StatusCode)
-	}
-	return &Error{Status: resp.StatusCode, Message: msg}
+	return errors.New("files pipe closed")
 }

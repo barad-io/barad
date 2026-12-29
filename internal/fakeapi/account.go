@@ -2,12 +2,12 @@ package fakeapi
 
 import (
 	"bytes"
+	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
-	"net/url"
 	"path"
 	"slices"
 	"sort"
@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	jinn "usejinn.com/go"
 
 	"github.com/barad-io/barad/wire"
 )
@@ -26,35 +27,28 @@ const (
 	termFrameExit   byte = 4
 )
 
-func encodeTermFrame(kind byte, data []byte) []byte {
-	out := make([]byte, 1+len(data))
-	out[0] = kind
-	copy(out[1:], data)
-	return out
-}
-
-func decodeTermFrame(frame []byte) (byte, []byte, error) {
-	if len(frame) == 0 {
-		return 0, nil, fmt.Errorf("empty frame")
-	}
-	return frame[0], frame[1:], nil
+type fakePipeTicket struct {
+	purpose   string
+	sessionID string
+	runID     string
+	clientPub string
 }
 
 // The account's routes, as the fake keeps them: provider connections,
-// source control, billing, and a session's files and terminal.
+// source control, billing, and a session's E2E files, terminal, and tunnel.
 
 type account struct {
-	Sources      []wire.AccountResource
-	GitHub       wire.GitHubAccount
-	Git          wire.GitSettings
-	Billing      wire.BillingAccount
-	History      []wire.BillingEntry
-	Bought       []int64           // cents, at each checkout
-	Password     string            // the account's password, for ChangePassword
-	Activity     []string          // the sessions activity was reported for, in order
-	fileTickets  map[string]string // unused files relay tickets -> session ID
-	fileSessions map[string]string // active files relay bearer tokens -> session ID
-	tickets      map[string]bool   // unused terminal tickets
+	Sources     []wire.AccountResource
+	GitHub      wire.GitHubAccount
+	Git         wire.GitSettings
+	Billing     wire.BillingAccount
+	History     []wire.BillingEntry
+	Bought      []int64                   // cents, at each checkout
+	Password    string                    // the account's password, for ChangePassword
+	Activity    []string                  // the sessions activity was reported for, in order
+	vmHostPriv  ed25519.PrivateKey        // fake VM Ed25519 host key
+	vmHostPub   string                    // "ssh-ed25519 AAAA..."
+	pipeTickets map[string]fakePipeTicket // unused single-use E2E /pipe tickets
 }
 
 func (f *API) seedAccount() {
@@ -72,7 +66,22 @@ func (f *API) seedAccount() {
 		{OperationID: "op_1", Kind: "account_initialized", AmountUSDNanos: 0, EffectiveAt: Start.Add(-30 * 24 * time.Hour)},
 	}
 	f.Password = "correct horse"
-	f.fileTickets, f.fileSessions, f.tickets = map[string]string{}, map[string]string{}, map[string]bool{}
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	f.vmHostPriv = priv
+	f.vmHostPub, _ = jinn.FormatEd25519HostPublicKey(pub)
+	f.pipeTickets = map[string]fakePipeTicket{}
+}
+
+func (f *API) issuePipeTicket(purpose, sessionID, clientPub string) map[string]string {
+	tkt := fmt.Sprintf("tkt_%024d", len(f.pipeTickets)+1)
+	runID := "run_0123456789abcdef01234567"
+	f.pipeTickets[tkt] = fakePipeTicket{purpose: purpose, sessionID: sessionID, runID: runID, clientPub: clientPub}
+	return map[string]string{
+		"ticket":      tkt,
+		"relay_url":   "ws" + strings.TrimPrefix(f.Srv.URL, "http") + "/pipe",
+		"host_pubkey": f.vmHostPub,
+		"run":         runID,
+	}
 }
 
 // serveAccount answers the account's routes and a session's files and
@@ -107,7 +116,7 @@ func (f *API) serveAccount(w http.ResponseWriter, r *http.Request, parts []strin
 		f.GitHub = wire.GitHubAccount{Login: f.GitHub.Login, Installations: []wire.GitHubInstallation{}}
 		w.WriteHeader(http.StatusNoContent)
 	case p == "account/github/sign-in":
-		f.GitHub.SignedIn = true // as if you finished on GitHub at once
+		f.GitHub.SignedIn = true
 		reply(201, wire.GitHubLink{URL: f.Srv.URL + "/github/sign-in", ExpiresAt: time.Now().Add(10 * time.Minute)})
 	case p == "account/git-sources/github/install":
 		reply(201, wire.GitHubLink{URL: f.Srv.URL + "/github/install", ExpiresAt: time.Now().Add(10 * time.Minute)})
@@ -139,7 +148,7 @@ func (f *API) serveAccount(w http.ResponseWriter, r *http.Request, parts []strin
 		}
 		cents, _ := body["amount_usd_cents"].(float64)
 		f.Bought = append(f.Bought, int64(cents))
-		f.Billing.BalanceUSDNanos += int64(cents) * 10_000_000 // as if you paid at once
+		f.Billing.BalanceUSDNanos += int64(cents) * 10_000_000
 		reply(201, wire.Checkout{PurchaseID: "pur_1", URL: f.Srv.URL + "/pay/pur_1"})
 	case p == "account/billing/history":
 		reply(200, wire.BillingHistory{Entries: f.History})
@@ -153,19 +162,28 @@ func (f *API) serveAccount(w http.ResponseWriter, r *http.Request, parts []strin
 			fail(409, "files_unavailable", "files access requires an already hydrated session")
 			return true
 		}
-		ticket := fmt.Sprintf("ftkt_%d", len(f.fileTickets)+1)
-		f.fileTickets[ticket] = s.S.SessionID
-		reply(201, wire.FilesTicket{Ticket: ticket, RelayURL: f.Srv.URL + "/files-relay"})
+		cpub := str("client_pubkey")
+		if _, err := jinn.DecodeE2EPublicKey(cpub); err != nil {
+			fail(400, "invalid_arguments", err.Error())
+			return true
+		}
+		reply(201, f.issuePipeTicket("files", s.S.SessionID, cpub))
 	case len(parts) == 3 && parts[0] == "sessions" && parts[2] == "terminal":
 		s := f.Find(parts[1])
+		if s == nil {
+			fail(404, "not_found", "no such session")
+			return true
+		}
 		if s.S.MachineStatus != wire.MachineStatusHydrated {
 			fail(409, "terminal_unavailable", "terminal access requires an already hydrated session")
 			return true
 		}
-		ticket := fmt.Sprintf("tkt_%d", len(f.tickets))
-		f.tickets[ticket] = true
-		q := url.Values{"ticket": {ticket}, "rows": {fmt.Sprint(body["rows"])}, "cols": {fmt.Sprint(body["cols"])}}
-		reply(201, map[string]any{"url": "ws" + strings.TrimPrefix(f.Srv.URL, "http") + "/relay?" + q.Encode()})
+		cpub := str("client_pubkey")
+		if _, err := jinn.DecodeE2EPublicKey(cpub); err != nil {
+			fail(400, "invalid_arguments", err.Error())
+			return true
+		}
+		reply(201, f.issuePipeTicket("terminal", s.S.SessionID, cpub))
 	case len(parts) == 3 && parts[0] == "sessions" && parts[2] == "activity":
 		f.Activity = append(f.Activity, parts[1])
 		reply(200, map[string]string{"status": "ok"})
@@ -175,155 +193,21 @@ func (f *API) serveAccount(w http.ResponseWriter, r *http.Request, parts []strin
 	return true
 }
 
-// filesRelay emulates Jinn's direct SFTP files relay (/files-relay/{sessions,list,raw}).
-func (f *API) filesRelay(w http.ResponseWriter, r *http.Request) {
-	reply := func(status int, v any) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(status)
-		_ = json.NewEncoder(w).Encode(v)
-	}
-	fail := func(status int, code, msg string) {
-		reply(status, map[string]any{"error": map[string]string{"code": code, "message": msg}})
-	}
-	sub := strings.TrimPrefix(r.URL.Path, "/files-relay/")
-	if sub == "sessions" && r.Method == http.MethodPost {
-		var in struct {
-			Ticket string `json:"ticket"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&in)
-		f.Mu.Lock()
-		sid, ok := f.fileTickets[in.Ticket]
-		delete(f.fileTickets, in.Ticket)
-		var token string
-		if ok {
-			token = fmt.Sprintf("fs_%d", len(f.fileSessions)+1)
-			f.fileSessions[token] = sid
-		}
-		f.Mu.Unlock()
-		if !ok {
-			fail(401, "invalid_ticket", "invalid or used files ticket")
-			return
-		}
-		reply(201, map[string]any{"token": token, "idle_seconds": 300})
-		return
-	}
-	token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-	if token == "" || token == r.Header.Get("Authorization") {
-		fail(401, "session_expired", "files session expired")
-		return
-	}
+// pipe serves Jinn's unified E2E encrypted /pipe WebSocket for terminal, files, and tunnel.
+func (f *API) pipe(w http.ResponseWriter, r *http.Request) {
+	tktID := r.URL.Query().Get("ticket")
 	f.Mu.Lock()
-	sid, ok := f.fileSessions[token]
-	if sub == "sessions" && r.Method == http.MethodDelete {
-		delete(f.fileSessions, token)
-		f.Mu.Unlock()
-		w.WriteHeader(http.StatusNoContent)
-		return
-	}
-	if !ok {
-		f.Mu.Unlock()
-		fail(401, "session_expired", "files session expired")
-		return
-	}
-	s := f.Find(sid)
-	if s == nil {
-		f.Mu.Unlock()
-		fail(404, "not_found", "no such session")
-		return
-	}
-	if s.Files == nil {
-		s.Files = map[string][]byte{}
-	}
-	relKey := func(p string) string {
-		p = path.Clean("/" + strings.TrimSpace(p))
-		p = strings.TrimPrefix(p, "/workspace")
-		return strings.TrimPrefix(p, "/")
-	}
-	switch {
-	case sub == "list" && r.Method == http.MethodGet:
-		rawPath := r.URL.Query().Get("path")
-		dir := relKey(rawPath)
-		seen := map[string]wire.FileEntry{}
-		for name, data := range s.Files {
-			rel := name
-			if dir != "" {
-				if !strings.HasPrefix(name, dir+"/") {
-					continue
-				}
-				rel = strings.TrimPrefix(name, dir+"/")
-			}
-			first, _, nested := strings.Cut(rel, "/")
-			if nested {
-				seen[first] = wire.FileEntry{Name: first, Type: "directory"}
-			} else {
-				seen[first] = wire.FileEntry{Name: first, Type: "file", Size: int64(len(data))}
-			}
-		}
-		f.Mu.Unlock()
-		if len(seen) == 0 && dir != "" {
-			fail(404, "not_found", rawPath+": no such directory")
-			return
-		}
-		var list wire.FileList
-		for _, e := range seen {
-			list.Entries = append(list.Entries, e)
-		}
-		sort.Slice(list.Entries, func(i, j int) bool { return list.Entries[i].Name < list.Entries[j].Name })
-		reply(200, list)
-	case sub == "raw" && r.Method == http.MethodGet:
-		rawPath := r.URL.Query().Get("path")
-		data, exists := s.Files[relKey(rawPath)]
-		var buf []byte
-		if exists {
-			buf = slices.Clone(data)
-		}
-		f.Mu.Unlock()
-		if !exists {
-			fail(404, "not_found", rawPath+": no such file")
-			return
-		}
-		http.ServeContent(w, r, path.Base(rawPath), time.Time{}, bytes.NewReader(buf))
-	case sub == "raw" && r.Method == http.MethodPut:
-		rawPath := r.URL.Query().Get("path")
-		key := relKey(rawPath)
-		overwrite := r.URL.Query().Get("overwrite") == "1"
-		_, exists := s.Files[key]
-		if exists && !overwrite {
-			f.Mu.Unlock()
-			fail(409, "already_exists", path.Base(rawPath)+" exists")
-			return
-		}
-		f.Mu.Unlock()
-		data, err := io.ReadAll(r.Body)
-		if err != nil {
-			fail(500, "io_error", err.Error())
-			return
-		}
-		f.Mu.Lock()
-		if _, exists := s.Files[key]; exists && !overwrite {
-			f.Mu.Unlock()
-			fail(409, "already_exists", path.Base(rawPath)+" exists")
-			return
-		}
-		s.Files[key] = data
-		f.Mu.Unlock()
-		w.WriteHeader(http.StatusNoContent)
-	default:
-		f.Mu.Unlock()
-		fail(404, "not_found", "no route "+r.URL.Path)
-	}
-}
-
-// relay is Jinn's relay and the run's shell in one: it redeems a ticket once, and the shell
-// says where it is, echoes each line, and exits on "exit".
-func (f *API) relay(w http.ResponseWriter, r *http.Request) {
-	ticket := r.URL.Query().Get("ticket")
-	f.Mu.Lock()
-	ok := f.tickets[ticket]
-	delete(f.tickets, ticket)
+	tkt, ok := f.pipeTickets[tktID]
+	delete(f.pipeTickets, tktID)
+	priv := f.vmHostPriv
 	f.Mu.Unlock()
 	if !ok {
 		http.Error(w, "invalid or used ticket", http.StatusUnauthorized)
+		return
+	}
+	cPub, err := jinn.DecodeE2EPublicKey(tkt.clientPub)
+	if err != nil {
+		http.Error(w, "invalid client_pubkey", http.StatusBadRequest)
 		return
 	}
 	conn, err := websocket.Accept(w, r, nil)
@@ -331,45 +215,247 @@ func (f *API) relay(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer conn.CloseNow()
+	conn.SetReadLimit(128 << 10)
 	ctx := r.Context()
-	send := func(kind byte, data []byte) {
-		_ = conn.Write(ctx, websocket.MessageBinary, encodeTermFrame(kind, data))
+
+	hello, ch, err := jinn.GuestE2EHandshake(priv, tkt.purpose, tkt.runID, tktID, cPub)
+	if err != nil {
+		return
 	}
-	send(termFrameOutput, []byte("barad@jinn:/workspace$ "))
+	if err := conn.Write(ctx, websocket.MessageBinary, hello); err != nil {
+		return
+	}
+	send := func(kind byte, plain []byte) error {
+		wire, err := ch.Seal(kind, plain)
+		if err != nil {
+			return err
+		}
+		return conn.Write(ctx, websocket.MessageBinary, wire)
+	}
+	recv := func() (byte, []byte, error) {
+		_, wire, err := conn.Read(ctx)
+		if err != nil {
+			return 0, nil, err
+		}
+		return ch.Open(wire)
+	}
+
+	switch tkt.purpose {
+	case "terminal":
+		f.servePipeTerminal(send, recv)
+	case "files":
+		f.servePipeFiles(tkt.sessionID, send, recv)
+	case "tunnel":
+		f.servePipeTunnel(send, recv)
+	}
+}
+
+func (f *API) servePipeTerminal(send func(byte, []byte) error, recv func() (byte, []byte, error)) {
+	_ = send(termFrameOutput, []byte("barad@jinn:/workspace$ "))
 	var line []byte
 	for {
-		_, frame, err := conn.Read(ctx)
-		if err != nil {
-			return
-		}
-		kind, data, err := decodeTermFrame(frame)
+		kind, data, err := recv()
 		if err != nil {
 			return
 		}
 		switch kind {
 		case termFrameResize:
-			send(termFrameOutput, fmt.Appendf(nil, "[%dx%d]", binary.BigEndian.Uint16(data[2:]), binary.BigEndian.Uint16(data)))
+			if len(data) >= 4 {
+				_ = send(termFrameOutput, fmt.Appendf(nil, "[%dx%d]", binary.BigEndian.Uint16(data[2:]), binary.BigEndian.Uint16(data)))
+			}
 		case termFrameInput:
 			for _, c := range data {
 				if c != '\r' && c != '\n' {
 					line = append(line, c)
-					send(termFrameOutput, []byte{c})
+					_ = send(termFrameOutput, []byte{c})
 					continue
 				}
 				cmd := string(line)
 				if cmd == "exit" || strings.Contains(cmd, "; exit ") || strings.HasSuffix(cmd, "; exit") {
 					if strings.Contains(cmd, "__BARAD_BEGIN_") {
-						// Support non-interactive RunCommand in tests.
-						send(termFrameOutput, []byte("\r\nfake-cmd-output\r\n"))
+						_ = send(termFrameOutput, []byte("\r\nfake-cmd-output\r\n"))
 					} else {
-						send(termFrameOutput, []byte("\r\nlogout\r\n"))
+						_ = send(termFrameOutput, []byte("\r\nlogout\r\n"))
 					}
-					send(termFrameExit, []byte{0, 0, 0, 0})
+					_ = send(termFrameExit, []byte{0, 0, 0, 0})
 					return
 				}
-				send(termFrameOutput, fmt.Appendf(nil, "\r\nyou said %s\r\nbarad@jinn:/workspace$ ", line))
+				_ = send(termFrameOutput, fmt.Appendf(nil, "\r\nyou said %s\r\nbarad@jinn:/workspace$ ", line))
 				line = line[:0]
 			}
+		}
+	}
+}
+
+func (f *API) servePipeFiles(sessionID string, send func(byte, []byte) error, recv func() (byte, []byte, error)) {
+	sendResp := func(reqID uint32, resp jinn.FileRPCResponse) {
+		b, _ := json.Marshal(resp)
+		p := make([]byte, 4+len(b))
+		binary.BigEndian.PutUint32(p[0:4], reqID)
+		copy(p[4:], b)
+		_ = send(jinn.FileFrameResp, p)
+	}
+	sendData := func(reqID uint32, eof bool, data []byte) {
+		p := make([]byte, 5+len(data))
+		binary.BigEndian.PutUint32(p[0:4], reqID)
+		if eof {
+			p[4] = jinn.FileDataFlagEOF
+		}
+		copy(p[5:], data)
+		_ = send(jinn.FileFrameData, p)
+	}
+	relKey := func(p string) string {
+		p = path.Clean("/" + strings.TrimSpace(p))
+		p = strings.TrimPrefix(p, "/workspace")
+		return strings.TrimPrefix(p, "/")
+	}
+	pendingWrites := map[uint32]*struct {
+		key       string
+		overwrite bool
+		buf       bytes.Buffer
+	}{}
+
+	for {
+		kind, payload, err := recv()
+		if err != nil {
+			return
+		}
+		if len(payload) < 4 {
+			continue
+		}
+		reqID := binary.BigEndian.Uint32(payload[0:4])
+		body := payload[4:]
+
+		if kind == jinn.FileFrameReq {
+			var req jinn.FileRPCRequest
+			if json.Unmarshal(body, &req) != nil {
+				sendResp(reqID, jinn.FileRPCResponse{Status: 400, Code: "invalid_request", Error: "invalid JSON"})
+				continue
+			}
+			f.Mu.Lock()
+			s := f.Find(sessionID)
+			if s == nil {
+				f.Mu.Unlock()
+				sendResp(reqID, jinn.FileRPCResponse{Status: 404, Code: "not_found", Error: "no such session"})
+				continue
+			}
+			if s.Files == nil {
+				s.Files = map[string][]byte{}
+			}
+			switch req.Op {
+			case "list":
+				dir := relKey(req.Path)
+				seen := map[string]jinn.RemoteFileEntry{}
+				for name, data := range s.Files {
+					rel := name
+					if dir != "" {
+						if !strings.HasPrefix(name, dir+"/") {
+							continue
+						}
+						rel = strings.TrimPrefix(name, dir+"/")
+					}
+					first, _, nested := strings.Cut(rel, "/")
+					if nested {
+						seen[first] = jinn.RemoteFileEntry{Name: first, Type: "directory"}
+					} else {
+						seen[first] = jinn.RemoteFileEntry{Name: first, Type: "file", Size: int64(len(data))}
+					}
+				}
+				f.Mu.Unlock()
+				if len(seen) == 0 && dir != "" {
+					sendResp(reqID, jinn.FileRPCResponse{Status: 404, Code: "not_found", Error: req.Path + ": no such directory"})
+					continue
+				}
+				var entries []jinn.RemoteFileEntry
+				for _, e := range seen {
+					entries = append(entries, e)
+				}
+				sort.Slice(entries, func(i, j int) bool { return entries[i].Name < entries[j].Name })
+				sendResp(reqID, jinn.FileRPCResponse{OK: true, Entries: entries})
+
+			case "read":
+				data, exists := s.Files[relKey(req.Path)]
+				buf := slices.Clone(data)
+				f.Mu.Unlock()
+				if !exists {
+					sendResp(reqID, jinn.FileRPCResponse{Status: 404, Code: "not_found", Error: req.Path + ": no such file"})
+					continue
+				}
+				off := req.Offset
+				if off > int64(len(buf)) || (off == int64(len(buf)) && len(buf) > 0 && req.Length > 0) {
+					sendResp(reqID, jinn.FileRPCResponse{Status: 416, Code: "range_not_satisfiable", Error: "eof"})
+					continue
+				}
+				end := int64(len(buf))
+				if req.Length > 0 && off+req.Length < end {
+					end = off + req.Length
+				}
+				sendResp(reqID, jinn.FileRPCResponse{OK: true, Size: int64(len(buf)), Offset: off, Length: end - off})
+				sendData(reqID, true, buf[off:end])
+
+			case "write":
+				key := relKey(req.Path)
+				_, exists := s.Files[key]
+				f.Mu.Unlock()
+				if exists && !req.Overwrite {
+					sendResp(reqID, jinn.FileRPCResponse{Status: 409, Code: "already_exists", Error: path.Base(req.Path) + " exists"})
+					continue
+				}
+				pendingWrites[reqID] = &struct {
+					key       string
+					overwrite bool
+					buf       bytes.Buffer
+				}{key: key, overwrite: req.Overwrite}
+
+			default:
+				f.Mu.Unlock()
+				sendResp(reqID, jinn.FileRPCResponse{Status: 400, Code: "invalid_op", Error: "unsupported op"})
+			}
+		} else if kind == jinn.FileFrameData && len(body) >= 1 {
+			pw := pendingWrites[reqID]
+			if pw == nil {
+				continue
+			}
+			pw.buf.Write(body[1:])
+			if body[0]&jinn.FileDataFlagEOF != 0 {
+				delete(pendingWrites, reqID)
+				f.Mu.Lock()
+				s := f.Find(sessionID)
+				if s != nil {
+					if s.Files == nil {
+						s.Files = map[string][]byte{}
+					}
+					if _, exists := s.Files[pw.key]; exists && !pw.overwrite {
+						f.Mu.Unlock()
+						sendResp(reqID, jinn.FileRPCResponse{Status: 409, Code: "already_exists", Error: "exists"})
+						continue
+					}
+					s.Files[pw.key] = append([]byte(nil), pw.buf.Bytes()...)
+				}
+				f.Mu.Unlock()
+				sendResp(reqID, jinn.FileRPCResponse{OK: true, Bytes: int64(pw.buf.Len())})
+			}
+		}
+	}
+}
+
+func (f *API) servePipeTunnel(send func(byte, []byte) error, recv func() (byte, []byte, error)) {
+	for {
+		kind, body, err := recv()
+		if err != nil {
+			return
+		}
+		sid, payload, err := jinn.DecodeTunnelPayload(body)
+		if err != nil {
+			return
+		}
+		switch kind {
+		case jinn.TunnelOpen:
+			_ = send(jinn.TunnelOpenOK, jinn.EncodeTunnelPayload(sid, nil))
+		case jinn.TunnelData:
+			_ = send(jinn.TunnelData, jinn.EncodeTunnelPayload(sid, payload))
+		case jinn.TunnelCloseWrite:
+			_ = send(jinn.TunnelCloseWrite, jinn.EncodeTunnelPayload(sid, nil))
 		}
 	}
 }

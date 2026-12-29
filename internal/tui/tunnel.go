@@ -11,6 +11,7 @@ import (
 
 	"github.com/barad-io/barad/internal/tunnel"
 	"github.com/barad-io/barad/wire"
+	jinn "usejinn.com/go"
 )
 
 type activeTunnel struct {
@@ -92,11 +93,20 @@ func (a *app) startTunnels(rawSpecs []string) tea.Cmd {
 	apiClient := a.api
 	return func() tea.Msg {
 		ctx := context.Background()
-		tkt, err := apiClient.OpenTunnel(ctx, sid)
+		priv, pub, err := jinn.NewE2EKeyPair()
 		if err != nil {
 			return tunnelOpenedMsg{sessionID: sid, sessionName: name, specs: specs, err: err}
 		}
-		sess, err := tunnel.Dial(ctx, tkt.URL, tunnel.Options{})
+		tkt, err := apiClient.OpenTunnel(ctx, sid, pub)
+		if err != nil {
+			return tunnelOpenedMsg{sessionID: sid, sessionName: name, specs: specs, err: err}
+		}
+		sess, err := tunnel.Dial(ctx, tunnel.Ticket{
+			Ticket:        tkt.Ticket,
+			RelayURL:      tkt.RelayURL,
+			HostPublicKey: tkt.HostPublicKey,
+			Run:           tkt.Run,
+		}, priv, tunnel.Options{})
 		if err != nil {
 			return tunnelOpenedMsg{sessionID: sid, sessionName: name, specs: specs, err: err}
 		}

@@ -23,8 +23,8 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/barad-io/barad/internal/api"
-	"github.com/barad-io/barad/internal/tunnel"
 	"github.com/barad-io/barad/wire"
+	jinn "usejinn.com/go"
 )
 
 // API is a Barad API in memory, with the routes the app uses and an
@@ -344,14 +344,8 @@ func (f *API) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		reply(200, map[string]any{"AuthenticationResult": map[string]any{"AccessToken": "fake", "IdToken": "fake", "RefreshToken": "fake", "ExpiresIn": 3600}})
 		return
-	case strings.HasPrefix(path, "/files-relay/"):
-		f.filesRelay(w, r)
-		return
-	case path == "/relay":
-		f.relay(w, r)
-		return
-	case path == "/tunnel-relay":
-		f.tunnelRelay(w, r)
+	case path == "/pipe":
+		f.pipe(w, r)
 		return
 	case path == "/updates":
 		f.socket(w, r)
@@ -738,7 +732,12 @@ func (f *API) serve(w http.ResponseWriter, r *http.Request) {
 				fail(409, "tunnel_unavailable", "tunnel access requires an already hydrated session")
 				return
 			}
-			reply(201, map[string]any{"url": "ws" + strings.TrimPrefix(f.Srv.URL, "http") + "/tunnel-relay?session=" + fs.S.SessionID})
+			cpub, _ := body["client_pubkey"].(string)
+			if _, err := jinn.DecodeE2EPublicKey(cpub); err != nil {
+				fail(400, "invalid_arguments", err.Error())
+				return
+			}
+			reply(201, f.issuePipeTicket("tunnel", fs.S.SessionID, cpub))
 		case parts[2] == "publications" && len(parts) == 3 && r.Method == http.MethodGet:
 			reply(200, map[string]any{"publications": fs.Publications})
 		case parts[2] == "shares" || (len(parts) == 4 && parts[2] == "publications" && parts[3] == "transcript" && r.Method == http.MethodPost):
@@ -941,32 +940,4 @@ func hash(x, y int) float64 {
 	h := uint32(x*374761393 + y*668265263)
 	h = (h ^ (h >> 13)) * 1274126177
 	return float64(h^(h>>16)) / float64(1<<32)
-}
-
-func (f *API) tunnelRelay(w http.ResponseWriter, r *http.Request) {
-	conn, err := websocket.Accept(w, r, nil)
-	if err != nil {
-		return
-	}
-	defer conn.CloseNow()
-	conn.SetReadLimit(64 << 10)
-	ctx := r.Context()
-	for {
-		_, msg, err := conn.Read(ctx)
-		if err != nil {
-			return
-		}
-		kind, sid, payload, err := tunnel.DecodeFrame(msg)
-		if err != nil {
-			return
-		}
-		switch kind {
-		case tunnel.FrameOpen:
-			_ = conn.Write(ctx, websocket.MessageBinary, tunnel.EncodeFrame(tunnel.FrameOpenOK, sid, nil))
-		case tunnel.FrameData:
-			_ = conn.Write(ctx, websocket.MessageBinary, tunnel.EncodeFrame(tunnel.FrameData, sid, payload))
-		case tunnel.FrameCloseWrite:
-			_ = conn.Write(ctx, websocket.MessageBinary, tunnel.EncodeFrame(tunnel.FrameCloseWrite, sid, nil))
-		}
-	}
 }

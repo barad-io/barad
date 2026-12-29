@@ -5,6 +5,7 @@ package tunnel
 import (
 	"bytes"
 	"context"
+	"crypto/ecdh"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -17,7 +18,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/coder/websocket"
+	jinn "usejinn.com/go"
 )
 
 // Binary tunnel frame kinds ([kind:1][streamID:4 big-endian][payload...]).
@@ -169,16 +170,15 @@ type Options struct {
 	OnStreamError func(remotePort uint16, err error)
 }
 
-// Session owns one tunnel WebSocket and any number of local TCP port forwards
+// Session owns one E2E encrypted tunnel pipe and any number of local TCP port forwards
 // multiplexed across it.
 type Session struct {
 	ctx    context.Context
 	cancel context.CancelFunc
-	ws     *websocket.Conn
+	pipe   *jinn.E2EPipe
 	opts   Options
 
-	writeMu sync.Mutex
-	nextID  atomic.Uint32
+	nextID atomic.Uint32
 
 	mu       sync.Mutex
 	forwards map[int]*boundForward // keyed by LocalPort
@@ -195,20 +195,28 @@ type boundForward struct {
 	active atomic.Int32
 }
 
-// Dial connects to a single-use tunnel WebSocket URL and starts its multiplex loop.
-func Dial(ctx context.Context, wsURL string, opts Options) (*Session, error) {
+// Ticket holds the single-use E2E tunnel ticket returned by POST /sessions/{id}/tunnel.
+type Ticket struct {
+	Ticket        string
+	RelayURL      string
+	HostPublicKey string
+	Run           string
+}
+
+// Dial connects to Jinn's blind /pipe relay, verifies the VM's Ed25519 host key,
+// and starts its encrypted multiplex loop.
+func Dial(ctx context.Context, ticket Ticket, priv *ecdh.PrivateKey, opts Options) (*Session, error) {
 	dialCtx, cancelDial := context.WithTimeout(ctx, 15*time.Second)
-	ws, _, err := websocket.Dial(dialCtx, wsURL, nil)
+	pipe, err := jinn.DialE2E(dialCtx, ticket.RelayURL, "tunnel", ticket.Run, ticket.Ticket, ticket.HostPublicKey, priv)
 	cancelDial()
 	if err != nil {
 		return nil, fmt.Errorf("could not reach the tunnel relay: %w", err)
 	}
-	ws.SetReadLimit(64 << 10)
 	sctx, cancel := context.WithCancel(context.Background())
 	s := &Session{
 		ctx:      sctx,
 		cancel:   cancel,
-		ws:       ws,
+		pipe:     pipe,
 		opts:     opts,
 		forwards: map[int]*boundForward{},
 		streams:  map[uint32]*stream{},
@@ -363,13 +371,19 @@ func (s *Session) shutdown(disconnectErr error) {
 	for _, st := range streams {
 		st.closeLocal()
 	}
-	_ = s.ws.Close(websocket.StatusNormalClosure, "closed")
+	_ = s.pipe.Close()
 }
 
-func (s *Session) send(frame []byte) error {
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-	return s.ws.Write(s.ctx, websocket.MessageBinary, frame)
+func (s *Session) send(kind byte, streamID uint32, data []byte) error {
+	return s.pipe.Send(kind, jinn.EncodeTunnelPayload(streamID, data))
+}
+
+func (s *Session) sendOpen(streamID uint32, remotePort uint16) error {
+	return s.pipe.Send(FrameOpen, jinn.EncodeTunnelOpenPayload(streamID, remotePort))
+}
+
+func (s *Session) sendWindow(streamID uint32, delta uint32) error {
+	return s.pipe.Send(FrameWindow, jinn.EncodeTunnelWindowPayload(streamID, delta))
 }
 
 func (s *Session) readLoop() {
@@ -379,14 +393,14 @@ func (s *Session) readLoop() {
 		close(s.done)
 	}()
 	for {
-		_, msg, err := s.ws.Read(s.ctx)
+		kind, body, err := s.pipe.Recv()
 		if err != nil {
 			if s.ctx.Err() == nil {
 				s.shutdown(errors.New("tunnel disconnected"))
 			}
 			return
 		}
-		kind, id, payload, err := DecodeFrame(msg)
+		id, payload, err := jinn.DecodeTunnelPayload(body)
 		if err != nil || id == 0 {
 			continue
 		}
@@ -452,7 +466,7 @@ func (s *Session) handleLocalConn(conn net.Conn, bf *boundForward) {
 		s.wg.Done()
 	}()
 
-	if err := s.send(EncodeOpen(id, bf.spec.RemotePort)); err != nil {
+	if err := s.sendOpen(id, bf.spec.RemotePort); err != nil {
 		s.removeStream(id, st)
 		return
 	}
@@ -507,7 +521,7 @@ func (s *Session) abortStream(id uint32, st *stream, notifyPeer bool) {
 	}
 	s.mu.Unlock()
 	if notifyPeer && !was {
-		_ = s.send(EncodeFrame(FrameClose, id, nil))
+		_ = s.send(FrameClose, id, nil)
 	}
 }
 
@@ -624,7 +638,7 @@ func (st *stream) pumpToLocal() {
 		}
 		pendingCredit += uint32(n)
 		if pendingCredit >= WindowStep {
-			if err := st.sess.send(EncodeWindow(st.id, pendingCredit)); err != nil {
+			if err := st.sess.sendWindow(st.id, pendingCredit); err != nil {
 				st.sess.abortStream(st.id, st, false)
 				return
 			}
@@ -644,7 +658,7 @@ func (st *stream) pumpFromLocal() {
 				if !ok {
 					return
 				}
-				if werr := st.sess.send(EncodeFrame(FrameData, st.id, data[:allowed])); werr != nil {
+				if werr := st.sess.send(FrameData, st.id, data[:allowed]); werr != nil {
 					st.sess.abortStream(st.id, st, false)
 					return
 				}
@@ -653,7 +667,7 @@ func (st *stream) pumpFromLocal() {
 		}
 		if err != nil {
 			if errors.Is(err, io.EOF) {
-				_ = st.sess.send(EncodeFrame(FrameCloseWrite, st.id, nil))
+				_ = st.sess.send(FrameCloseWrite, st.id, nil)
 			} else {
 				st.sess.abortStream(st.id, st, true)
 			}

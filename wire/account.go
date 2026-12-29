@@ -102,12 +102,14 @@ type Checkout struct {
 	URL        string `json:"url"`
 }
 
-// Direct workspace files via Jinn's SFTP relay.
+// End-to-end encrypted workspace files via Jinn's blind /pipe relay.
 
-// FilesTicket is a single-use ticket for a session's direct files relay.
+// FilesTicket is a single-use ticket for a session's E2E encrypted files pipe.
 type FilesTicket struct {
-	Ticket   string `json:"ticket"`
-	RelayURL string `json:"relay_url"`
+	Ticket        string `json:"ticket"`
+	RelayURL      string `json:"relay_url"`
+	HostPublicKey string `json:"host_pubkey"`
+	Run           string `json:"run"`
 }
 
 // FileEntry is a name in a workspace directory.

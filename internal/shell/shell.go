@@ -19,9 +19,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/coder/websocket"
 	"github.com/muesli/cancelreader"
 	"golang.org/x/term"
+	jinn "usejinn.com/go"
 
 	"github.com/barad-io/barad/internal/api"
 	"github.com/barad-io/barad/wire"
@@ -108,18 +108,21 @@ func RunInit(ctx context.Context, client *api.Client, sessionID string, in *os.F
 	if err != nil {
 		cols, rows = 80, 24
 	}
-	ticket, err := client.OpenTerminal(ctx, sessionID, rows, cols)
+	priv, pub, err := jinn.NewE2EKeyPair()
 	if err != nil {
 		return 0, err
 	}
-	dial, cancelDial := context.WithTimeout(ctx, 10*time.Second)
-	conn, _, err := websocket.Dial(dial, ticket.URL, nil)
+	ticket, err := client.OpenTerminal(ctx, sessionID, rows, cols, pub)
+	if err != nil {
+		return 0, err
+	}
+	dial, cancelDial := context.WithTimeout(ctx, 15*time.Second)
+	pipe, err := jinn.DialE2E(dial, ticket.RelayURL, "terminal", ticket.Run, ticket.Ticket, ticket.HostPublicKey, priv)
 	cancelDial()
 	if err != nil {
 		return 0, fmt.Errorf("could not reach the terminal relay: %w", err)
 	}
-	defer conn.CloseNow()
-	conn.SetReadLimit(64 << 10)
+	defer pipe.Close()
 
 	if term.IsTerminal(fd) {
 		state, err := term.MakeRaw(fd)
@@ -138,7 +141,7 @@ func RunInit(ctx context.Context, client *api.Client, sessionID string, in *os.F
 		defer mu.Unlock()
 		for first := true; first || len(data) > 0; first = false {
 			n := min(len(data), maxFrameData)
-			if err := conn.Write(ctx, websocket.MessageBinary, EncodeFrame(kind, data[:n])); err != nil {
+			if err := pipe.Send(kind, data[:n]); err != nil {
 				return err
 			}
 			data = data[n:]
@@ -193,13 +196,9 @@ func RunInit(ctx context.Context, client *api.Client, sessionID string, in *os.F
 
 	initSent := initCmd == ""
 	for {
-		_, frame, err := conn.Read(ctx)
+		kind, data, err := pipe.Recv()
 		if err != nil {
 			return 0, errors.New("the terminal disconnected")
-		}
-		kind, data, err := DecodeFrame(frame)
-		if err != nil {
-			return 0, err
 		}
 		switch kind {
 		case FrameOutput:
@@ -216,7 +215,7 @@ func RunInit(ctx context.Context, client *api.Client, sessionID string, in *os.F
 			if len(data) >= 4 {
 				status = int(int32(binary.BigEndian.Uint32(data)))
 			}
-			conn.Close(websocket.StatusNormalClosure, "")
+			_ = pipe.Close()
 			return status, nil
 		default:
 			return 0, fmt.Errorf("the terminal sent a frame of kind %d", kind)
@@ -225,24 +224,27 @@ func RunInit(ctx context.Context, client *api.Client, sessionID string, in *os.F
 }
 
 // RunCommand executes cmdArgs non-interactively inside an awake session's
-// machine over Barad's terminal relay, writing clean command output to out and
+// machine over Barad's E2E encrypted terminal pipe, writing clean command output to out and
 // returning the command's exit status. Works in scripts and pipes without a TTY.
 func RunCommand(ctx context.Context, client *api.Client, sessionID string, cmdArgs []string, out io.Writer) (int, error) {
 	if len(cmdArgs) == 0 {
 		return 0, errors.New("missing command")
 	}
-	ticket, err := client.OpenTerminal(ctx, sessionID, 24, 240)
+	priv, pub, err := jinn.NewE2EKeyPair()
 	if err != nil {
 		return 0, err
 	}
-	dial, cancelDial := context.WithTimeout(ctx, 10*time.Second)
-	conn, _, err := websocket.Dial(dial, ticket.URL, nil)
+	ticket, err := client.OpenTerminal(ctx, sessionID, 24, 240, pub)
+	if err != nil {
+		return 0, err
+	}
+	dial, cancelDial := context.WithTimeout(ctx, 15*time.Second)
+	pipe, err := jinn.DialE2E(dial, ticket.RelayURL, "terminal", ticket.Run, ticket.Ticket, ticket.HostPublicKey, priv)
 	cancelDial()
 	if err != nil {
 		return 0, fmt.Errorf("could not reach the terminal relay: %w", err)
 	}
-	defer conn.CloseNow()
-	conn.SetReadLimit(64 << 10)
+	defer pipe.Close()
 
 	var tokBytes [6]byte
 	_, _ = rand.Read(tokBytes[:])
@@ -264,19 +266,15 @@ func RunCommand(ctx context.Context, client *api.Client, sessionID string, cmdAr
 			return nil
 		}
 		sent = true
-		return conn.Write(ctx, websocket.MessageBinary, EncodeFrame(FrameInput, []byte(script)))
+		return pipe.Send(FrameInput, []byte(script))
 	}
 
 	var buf bytes.Buffer
 	exitCode := 0
 	for {
-		_, frame, err := conn.Read(ctx)
+		kind, data, err := pipe.Recv()
 		if err != nil {
 			break
-		}
-		kind, data, err := DecodeFrame(frame)
-		if err != nil {
-			return 0, err
 		}
 		switch kind {
 		case FrameOutput:
@@ -290,7 +288,7 @@ func RunCommand(ctx context.Context, client *api.Client, sessionID string, cmdAr
 			if len(data) >= 4 {
 				exitCode = int(int32(binary.BigEndian.Uint32(data)))
 			}
-			conn.Close(websocket.StatusNormalClosure, "")
+			_ = pipe.Close()
 			goto done
 		}
 	}
