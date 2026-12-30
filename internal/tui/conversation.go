@@ -309,14 +309,29 @@ type part struct {
 	working bool
 }
 
+type subagentStep struct {
+	ID        string    `json:"id,omitempty"`
+	Kind      string    `json:"kind"`
+	Tool      string    `json:"tool,omitempty"`
+	Summary   string    `json:"summary,omitempty"`
+	Status    string    `json:"status,omitempty"`
+	Error     string    `json:"error,omitempty"`
+	StartedAt time.Time `json:"started_at,omitempty"`
+	EndedAt   time.Time `json:"ended_at,omitempty"`
+}
+
 type step struct {
-	kind      string
-	call      *wire.TranscriptItem
-	result    *wire.TranscriptItem
-	args      map[string]any
-	arrayArgs []any // for v2 tool calls whose arguments are a JSON array (e.g. file_change)
-	think     string
-	live      bool
+	kind         string
+	call         *wire.TranscriptItem
+	result       *wire.TranscriptItem
+	args         map[string]any
+	arrayArgs    []any // for v2 tool calls whose arguments are a JSON array (e.g. file_change)
+	subSteps     []subagentStep
+	subStepCount int
+	subOmitted   int
+	subLastAt    time.Time
+	think        string
+	live         bool
 }
 
 // scrollBlock is one independently committable primary-scrollback unit keyed by
@@ -427,7 +442,16 @@ func (c *conversation) deriveBlocks() []scrollBlock {
 				run.steps = append(run.steps, &step{kind: "reasoning", call: it, think: r.text, live: live})
 			}
 		case wire.ItemKindToolCall:
-			s := &step{kind: r.kind, call: it, args: r.args, arrayArgs: r.arrayArgs}
+			s := &step{
+				kind:         r.kind,
+				call:         it,
+				args:         r.args,
+				arrayArgs:    r.arrayArgs,
+				subSteps:     r.subSteps,
+				subStepCount: r.subStepCount,
+				subOmitted:   r.subOmitted,
+				subLastAt:    r.subLastAt,
+			}
 			if it.ToolCallID != "" {
 				calls[it.ToolCallID] = s
 			}
@@ -615,11 +639,15 @@ func (c *conversation) pictures() []picRef {
 // ---------------------------------------------------------------- payload decoding
 
 type readItem struct {
-	text      string
-	media     []wire.PromptMediaRef
-	kind      string
-	args      map[string]any
-	arrayArgs []any
+	text         string
+	media        []wire.PromptMediaRef
+	kind         string
+	args         map[string]any
+	arrayArgs    []any
+	subSteps     []subagentStep
+	subStepCount int
+	subOmitted   int
+	subLastAt    time.Time
 }
 
 func readPayload(it wire.TranscriptItem) readItem {
@@ -636,12 +664,26 @@ func readPayload(it wire.TranscriptItem) readItem {
 		r.text = reasoningSummary(it.Payload)
 	case wire.ItemKindToolCall:
 		var p struct {
-			Kind         string          `json:"kind"`
-			Name         string          `json:"name"`
-			Arguments    json.RawMessage `json:"arguments"`
-			RawArguments string          `json:"raw_arguments"`
+			Kind                   string          `json:"kind"`
+			Name                   string          `json:"name"`
+			Arguments              json.RawMessage `json:"arguments"`
+			RawArguments           string          `json:"raw_arguments"`
+			SubagentSteps          []subagentStep  `json:"subagent_steps"`
+			SubagentStepCount      int             `json:"subagent_step_count"`
+			SubagentOmittedSteps   int             `json:"subagent_omitted_steps"`
+			SubagentLastActivityAt string          `json:"subagent_last_activity_at"`
 		}
 		_ = json.Unmarshal(it.Payload, &p)
+		if len(p.SubagentSteps) > 0 || p.SubagentStepCount > 0 {
+			r.subSteps = p.SubagentSteps
+			r.subStepCount = max(p.SubagentStepCount, len(p.SubagentSteps))
+			r.subOmitted = p.SubagentOmittedSteps
+			if ts := strings.TrimSpace(p.SubagentLastActivityAt); ts != "" {
+				if parsed, err := time.Parse(time.RFC3339Nano, ts); err == nil {
+					r.subLastAt = parsed
+				}
+			}
+		}
 		if len(p.Arguments) > 0 {
 			if json.Unmarshal(p.Arguments, &r.args) != nil {
 				if json.Unmarshal(p.Arguments, &r.arrayArgs) != nil {

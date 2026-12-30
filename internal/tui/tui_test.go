@@ -2091,3 +2091,85 @@ func TestUpdateAvailableNotice(t *testing.T) {
 		t.Fatal("expected up-to-date cached version to return nil")
 	}
 }
+
+func TestSubagentStepsRenderLiveAndExpanded(t *testing.T) {
+	now := time.Date(2026, 12, 30, 17, 10, 0, 0, time.UTC)
+	c := newConversation(wire.Session{
+		SessionID:     "sess-sub",
+		CurrentTurnID: "turn-1",
+		MachineStatus: wire.MachineStatusHydrated,
+	})
+	c.turns["turn-1"] = wire.Turn{TurnID: "turn-1", Status: wire.TurnStatusActive, CreatedAt: now.Add(-15 * time.Second)}
+	c.merge([]wire.TranscriptItem{
+		{
+			Sequence:   10,
+			TurnID:     "turn-1",
+			Kind:       wire.ItemKindToolCall,
+			ToolCallID: "toolu_agent_1",
+			Streaming:  true,
+			CreatedAt:  now.Add(-12 * time.Second),
+			Payload: json.RawMessage(`{
+				"kind":"agent",
+				"name":"Agent",
+				"arguments":{"description":"Finish offer: Voyage Charter"},
+				"subagent_step_count":3,
+				"subagent_last_activity_at":"2026-12-30T17:09:58Z",
+				"subagent_steps":[
+					{"id":"c1","kind":"tool","tool":"read","summary":"voyage/heavy.sh","status":"completed","started_at":"2026-12-30T17:09:49Z","ended_at":"2026-12-30T17:09:50Z"},
+					{"id":"c2","kind":"tool","tool":"bash","summary":"bash heavy.sh","status":"failed","error":"exit status 1","started_at":"2026-12-30T17:09:51Z","ended_at":"2026-12-30T17:09:53Z"},
+					{"id":"c3","kind":"tool","tool":"bash","summary":"bash heavy.sh --headless","status":"running","started_at":"2026-12-30T17:09:58Z"}
+				]
+			}`),
+		},
+	})
+	c.changed()
+
+	exchanges := c.exchanges()
+	if len(exchanges) != 1 {
+		t.Fatalf("got %d exchanges, want 1", len(exchanges))
+	}
+
+	folded := strings.Join(renderExchange(c, exchanges[0], 110, prefs.WorkFolded, 0, now, ""), "\n")
+	plainFolded := ansi.Strip(folded)
+	if !strings.Contains(plainFolded, "3 steps") || !strings.Contains(plainFolded, "heavy.sh --headless") {
+		t.Fatalf("folded live view missing subagent progress:\n%s", plainFolded)
+	}
+	if !strings.Contains(plainFolded, "Running agent (3 steps)") {
+		t.Fatalf("working line missing subagent step count:\n%s", plainFolded)
+	}
+
+	shown := strings.Join(renderExchange(c, exchanges[0], 110, prefs.WorkShown, 0, now, ""), "\n")
+	plainShown := ansi.Strip(shown)
+	for _, want := range []string{"voyage/heavy.sh", "exit status 1", "bash heavy.sh --headless"} {
+		if !strings.Contains(plainShown, want) {
+			t.Fatalf("expanded view missing %q:\n%s", want, plainShown)
+		}
+	}
+
+	// Parallel running agents collapse cleanly into a single live line with total step count.
+	c.merge([]wire.TranscriptItem{
+		{
+			Sequence:   11,
+			TurnID:     "turn-1",
+			Kind:       wire.ItemKindToolCall,
+			ToolCallID: "toolu_agent_2",
+			Streaming:  true,
+			CreatedAt:  now.Add(-11 * time.Second),
+			Payload: json.RawMessage(`{
+				"kind":"agent",
+				"name":"Agent",
+				"arguments":{"description":"Finish offer: Bunkering"},
+				"subagent_step_count":5,
+				"subagent_last_activity_at":"2026-12-30T17:09:59Z",
+				"subagent_steps":[
+					{"id":"b1","kind":"tool","tool":"grep","summary":"bunkering in offers/","status":"running","started_at":"2026-12-30T17:09:59Z"}
+				]
+			}`),
+		},
+	})
+	c.changed()
+	parallelFolded := ansi.Strip(strings.Join(renderExchange(c, c.exchanges()[0], 110, prefs.WorkFolded, 0, now, ""), "\n"))
+	if !strings.Contains(parallelFolded, "8 steps") || !strings.Contains(parallelFolded, "+1 more running") || !strings.Contains(parallelFolded, "bunkering in offers/") {
+		t.Fatalf("parallel folded summary missing aggregate subagent progress:\n%s", parallelFolded)
+	}
+}

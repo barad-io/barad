@@ -220,22 +220,149 @@ func renderRun(c *conversation, p part, last bool, w int, work prefs.Work, frame
 // a single line so live viewport height stays rock-steady during parallel bursts.
 func renderActiveToolSummary(active []*step, w, frame int) Line {
 	cur := active[len(active)-1]
+	totalSubSteps := 0
+	for _, s := range active {
+		totalSubSteps += s.subStepCount
+		if !s.subLastAt.IsZero() && s.subLastAt.After(cur.subLastAt) {
+			cur = s
+		}
+	}
 	dot := S(Spinner[frame%len(Spinner)]+" ", SAgent.Bold(true))
 	kindName := cur.kind
 	target := strings.TrimSpace(toolSummary(cur))
 	if nl := strings.IndexByte(target, '\n'); nl >= 0 {
 		target = target[:nl] + " …"
 	}
+	if latest := latestSubagentStep(cur.subSteps); latest != nil {
+		if hl := subagentStepHeadline(latest); hl != "" {
+			if target != "" {
+				target = target + " · " + hl
+			} else {
+				target = hl
+			}
+		}
+	}
 	if len(kindName) > 18 {
 		kindName = ansi.Truncate(kindName, 18, "…")
 	}
-	meta := Line{S(fmt.Sprintf("+%d more running", len(active)-1), SAgent)}
+	var meta Line
+	if totalSubSteps > 0 {
+		meta = append(meta, S(fmt.Sprintf("%d %s · ", totalSubSteps, plural(totalSubSteps, "step", "steps")), SFaint))
+	}
+	meta = append(meta, S(fmt.Sprintf("+%d more running", len(active)-1), SAgent))
 	left := Line{dot, S(kindName, SSec.Bold(true))}
 	if target != "" {
 		avail := max(8, w-left.Width()-meta.Width()-3)
 		left = append(left, S(" "+ansi.Truncate(target, avail, "…"), SMuted))
 	}
 	return spread(left, meta, w)
+}
+
+func latestSubagentStep(steps []subagentStep) *subagentStep {
+	if len(steps) == 0 {
+		return nil
+	}
+	for i := len(steps) - 1; i >= 0; i-- {
+		if steps[i].Status == "running" {
+			return &steps[i]
+		}
+	}
+	return &steps[len(steps)-1]
+}
+
+func subagentStepBadge(st subagentStep) string {
+	switch st.Kind {
+	case "tool":
+		if st.Tool != "" {
+			return strings.ReplaceAll(st.Tool, "_", " ")
+		}
+		return "tool"
+	case "text":
+		return "note"
+	case "error":
+		return "error"
+	case "status":
+		if st.Tool != "" {
+			return strings.ReplaceAll(st.Tool, "_", " ")
+		}
+		return "status"
+	default:
+		if st.Kind != "" {
+			return st.Kind
+		}
+		return "step"
+	}
+}
+
+func subagentStepSummary(st subagentStep) string {
+	if st.Summary != "" && st.Error != "" && st.Error != st.Summary {
+		return st.Summary + " — " + st.Error
+	}
+	if st.Summary != "" {
+		return st.Summary
+	}
+	return st.Error
+}
+
+func subagentStepHeadline(st *subagentStep) string {
+	if st == nil {
+		return ""
+	}
+	badge := subagentStepBadge(*st)
+	text := subagentStepSummary(*st)
+	if text == "" {
+		return badge
+	}
+	if st.Kind == "text" {
+		return text
+	}
+	return badge + ": " + text
+}
+
+func renderSubagentStepLine(st subagentStep, parentRunning bool, bodyW, frame int) Line {
+	running := parentRunning && st.Status == "running"
+	failed := st.Status == "failed" || st.Kind == "error"
+	dot := S("● ", SOk)
+	switch {
+	case running:
+		dot = S(Spinner[frame%len(Spinner)]+" ", SAgent)
+	case failed:
+		dot = S("✕ ", SDanger)
+	case st.Kind == "text", st.Kind == "status":
+		dot = S("· ", SFaint)
+	}
+	badge := subagentStepBadge(st)
+	badgeStyle := SFaint.Bold(true)
+	if running {
+		badgeStyle = SAgent.Bold(true)
+	} else if failed {
+		badgeStyle = SDanger.Bold(true)
+	}
+	var right Line
+	if running {
+		right = Line{S("running", SAgent)}
+	} else if !st.StartedAt.IsZero() && !st.EndedAt.IsZero() && !st.EndedAt.Before(st.StartedAt) {
+		d := st.EndedAt.Sub(st.StartedAt)
+		if d > 0 || st.Kind == "tool" {
+			right = Line{S(dur(d), SFaint)}
+		}
+	}
+	left := Line{dot, S(badge, badgeStyle)}
+	text := subagentStepSummary(st)
+	if text != "" {
+		avail := max(8, bodyW-left.Width()-right.Width()-2)
+		textStyle := SMuted
+		if st.Kind == "text" {
+			textStyle = SFaint.Italic(true)
+		} else if failed {
+			textStyle = SDanger
+		}
+		left = append(left, S(" "+ansi.Truncate(strings.ReplaceAll(text, "\t", "  "), avail, "…"), textStyle))
+	}
+	if len(right) == 0 {
+		return left
+	}
+	return spread(left, right, bodyW)
 }
 
 func renderStep(s *step, running bool, w int, work prefs.Work, frame int) []Line {
@@ -302,6 +429,9 @@ func renderStep(s *step, running bool, w int, work prefs.Work, frame int) []Line
 	}
 
 	var meta Line
+	if s.subStepCount > 0 {
+		meta = append(meta, S(fmt.Sprintf("%d %s · ", s.subStepCount, plural(s.subStepCount, "step", "steps")), SFaint))
+	}
 	if s.call != nil && s.result != nil {
 		d := s.result.CreatedAt.Sub(s.call.CreatedAt).Truncate(100 * time.Millisecond)
 		if d > 0 {
@@ -335,16 +465,38 @@ func renderStep(s *step, running bool, w int, work prefs.Work, frame int) []Line
 	}
 	out := []Line{spread(leftPrefix, meta, w)}
 
-	if (work == prefs.WorkFolded && !running) || s.result == nil || r.cancelled {
-		return out
-	}
-
 	bodyW := max(12, w-4)
 	clip := func(o string) string { return ansi.Truncate(strings.ReplaceAll(o, "\t", "  "), bodyW, "…") }
 	under := func(ls ...Line) {
 		for _, l := range ls {
 			out = append(out, append(Line{S("  ▏ ", Fg(BorderSubtle))}, l...))
 		}
+	}
+
+	if len(s.subSteps) > 0 {
+		switch {
+		case work == prefs.WorkFolded && running:
+			if latest := latestSubagentStep(s.subSteps); latest != nil {
+				under(renderSubagentStepLine(*latest, true, bodyW, frame))
+			}
+		case work != prefs.WorkFolded:
+			steps := s.subSteps
+			skipped := s.subOmitted
+			if work == prefs.WorkShown && len(steps) > 8 {
+				skipped += len(steps) - 8
+				steps = steps[len(steps)-8:]
+			}
+			if skipped > 0 {
+				under(Line{S(fmt.Sprintf("… %d earlier %s", skipped, plural(skipped, "step", "steps")), SFaint)})
+			}
+			for _, st := range steps {
+				under(renderSubagentStepLine(st, running, bodyW, frame))
+			}
+		}
+	}
+
+	if (work == prefs.WorkFolded && !running) || s.result == nil || r.cancelled {
+		return out
 	}
 
 	text := strings.TrimRight(r.output(), "\n")
@@ -543,9 +695,21 @@ func renderWorkingLine(c *conversation, ex exchange, p part, frame int, now time
 	case hasTurn && t.Status == wire.TurnStatusCompacting:
 		word = "Compacting context"
 	case len(activeTools) == 1:
-		word = "Running " + activeTools[0].kind
+		if activeTools[0].subStepCount > 0 {
+			word = fmt.Sprintf("Running %s (%d %s)", activeTools[0].kind, activeTools[0].subStepCount, plural(activeTools[0].subStepCount, "step", "steps"))
+		} else {
+			word = "Running " + activeTools[0].kind
+		}
 	case len(activeTools) > 1:
-		word = fmt.Sprintf("Running %d tools", len(activeTools))
+		subTotal := 0
+		for _, at := range activeTools {
+			subTotal += at.subStepCount
+		}
+		if subTotal > 0 {
+			word = fmt.Sprintf("Running %d tools (%d subagent %s)", len(activeTools), subTotal, plural(subTotal, "step", "steps"))
+		} else {
+			word = fmt.Sprintf("Running %d tools", len(activeTools))
+		}
 	case writing:
 		word = "Writing response"
 	}
