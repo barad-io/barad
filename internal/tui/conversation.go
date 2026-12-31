@@ -33,11 +33,9 @@ type conversation struct {
 	backfillPages   int
 	syncing, resync bool
 
-	// Legacy v1 event-streamed text + v2 retry notice.
-	liveTurn, liveSID string
-	liveText          string
-	retryNotice       string
-	retryTurnID       string
+	// v2 retry notice.
+	retryNotice string
+	retryTurnID string
 
 	blks       []scrollBlock
 	derived    bool
@@ -82,9 +80,6 @@ func (c *conversation) merge(items []wire.TranscriptItem) {
 // applySync applies a /sync response. Returns true if another page follows.
 func (c *conversation) applySync(d *api.Sync) bool {
 	nextSession := wire.NewerSession(c.session, d.Session)
-	if c.liveTurn != "" && c.liveTurn != nextSession.CurrentTurnID {
-		c.liveTurn, c.liveSID, c.liveText = "", "", ""
-	}
 	if c.retryTurnID != "" && c.retryTurnID != nextSession.CurrentTurnID {
 		c.retryTurnID, c.retryNotice = "", ""
 	}
@@ -111,16 +106,7 @@ func (c *conversation) applySync(d *api.Sync) bool {
 		}
 	}
 	c.sending = still
-	committed := false
-	for _, it := range c.items {
-		if it.TurnID == c.liveTurn && it.StreamID == c.liveSID && c.liveSID != "" && !it.Streaming {
-			committed = true
-		}
-	}
-	if c.session.CurrentTurnID == "" || committed || c.liveTurn != c.session.CurrentTurnID {
-		c.liveTurn, c.liveSID, c.liveText = "", "", ""
-	}
-	// Clear retry notice once new text/tools arrive after it or turn ends.
+	// Clear retry notice once turn ends.
 	if c.session.CurrentTurnID == "" {
 		c.retryTurnID, c.retryNotice = "", ""
 	}
@@ -202,45 +188,24 @@ func (c *conversation) applyEvents(events []wire.Event) {
 		if e.Sequence <= c.afterEvent {
 			continue
 		}
-		switch e.Kind {
-		case wire.EventKindModelDelta:
-			var p struct {
-				Delta *string `json:"delta"`
-			}
-			if json.Unmarshal(e.Payload, &p) != nil || p.Delta == nil {
-				continue
-			}
-			if c.liveTurn != e.TurnID || c.liveSID != e.StreamID {
-				c.liveTurn, c.liveSID, c.liveText = e.TurnID, e.StreamID, ""
-			}
-			c.liveText += *p.Delta
-		case wire.EventKindStatus:
-			var p struct {
-				Type        string `json:"type"`
-				Message     string `json:"message"`
-				Code        string `json:"code"`
-				HTTPStatus  int    `json:"http_status"`
-				Attempt     int    `json:"attempt"`
-				MaxAttempts int    `json:"max_attempts"`
-				RetryInMS   int64  `json:"retry_in_ms"`
-			}
-			if json.Unmarshal(e.Payload, &p) != nil {
-				continue
-			}
-			if p.Type == "provider_retry" {
-				c.retryTurnID = e.TurnID
-				c.retryNotice = formatRetry(p.Message, p.Code, p.HTTPStatus, p.Attempt, p.MaxAttempts, p.RetryInMS)
-			}
-			if c.liveTurn == e.TurnID && c.liveSID != "" && c.liveSID != e.StreamID {
-				c.liveTurn, c.liveSID, c.liveText = "", "", ""
-				continue
-			}
-			switch p.Type {
-			case "response.failed", "response.incomplete", "response.error", "error", "provider_error", "provider_retry":
-				if c.liveTurn == e.TurnID && c.liveSID == e.StreamID {
-					c.liveTurn, c.liveSID, c.liveText = "", "", ""
-				}
-			}
+		if e.Kind != wire.EventKindStatus {
+			continue
+		}
+		var p struct {
+			Type        string `json:"type"`
+			Message     string `json:"message"`
+			Code        string `json:"code"`
+			HTTPStatus  int    `json:"http_status"`
+			Attempt     int    `json:"attempt"`
+			MaxAttempts int    `json:"max_attempts"`
+			RetryInMS   int64  `json:"retry_in_ms"`
+		}
+		if json.Unmarshal(e.Payload, &p) != nil {
+			continue
+		}
+		if p.Type == "provider_retry" {
+			c.retryTurnID = e.TurnID
+			c.retryNotice = formatRetry(p.Message, p.Code, p.HTTPStatus, p.Attempt, p.MaxAttempts, p.RetryInMS)
 		}
 	}
 }
@@ -553,11 +518,8 @@ func (c *conversation) deriveBlocks() []scrollBlock {
 		n := len(b.ex.parts)
 		if n > 0 && b.ex.parts[n-1].kind == partRun && b.ex.parts[n-1].turnID == cur {
 			b.ex.parts[n-1].working = true
-		} else if c.liveText == "" && !hasStreamingText {
+		} else if !hasStreamingText {
 			b.ex.parts = append(b.ex.parts, part{kind: partRun, turnID: cur, working: true})
-		}
-		if c.liveText != "" && c.liveTurn == cur && !hasStreamingText {
-			b.ex.parts = append(b.ex.parts, part{kind: partText, turnID: cur, text: c.liveText, live: true})
 		}
 		b.ex.moving = true
 	}
