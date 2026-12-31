@@ -497,7 +497,36 @@ func (a *app) popQueuedPrompt(reqID string) tea.Cmd {
 		if res != nil && res.Text != "" {
 			text = res.Text
 		}
-		return pendingCancelledMsg{sessionID: sid, requestID: rid, text: text, err: err}
+		return effectMsg(func(a *app) tea.Cmd {
+			if err != nil {
+				a.flash("Could not cancel queued prompt: "+err.Error(), true)
+				if a.conv != nil && a.conv.id == sid {
+					return a.syncConv(a.conv)
+				}
+				return nil
+			}
+			if a.conv != nil && a.conv.id == sid {
+				a.conv.pending = slices.DeleteFunc(a.conv.pending, func(p api.PendingMessage) bool {
+					return p.RequestID == rid
+				})
+				a.conv.changed()
+				if trimmed := strings.TrimSpace(text); trimmed != "" {
+					cur := a.comp.Value()
+					if strings.TrimSpace(cur) == "" {
+						a.comp.Set(trimmed)
+					} else {
+						a.comp.Set(trimmed + "\n" + cur)
+					}
+					a.resetHistory()
+					a.saveCurrentDraft()
+					a.flash("Pulled queued prompt back into composer", false)
+				} else {
+					a.flash("Cancelled queued prompt", false)
+				}
+				return a.syncConv(a.conv)
+			}
+			return nil
+		})
 	})
 }
 
@@ -539,36 +568,5 @@ func (a *app) openQueueOverlay() tea.Cmd {
 		})
 	}
 	a.ov = ov
-	return nil
-}
-
-func (a *app) applyPendingCancelled(msg pendingCancelledMsg) tea.Cmd {
-	if msg.err != nil {
-		a.flash("Could not cancel queued prompt: "+msg.err.Error(), true)
-		if a.conv != nil && a.conv.id == msg.sessionID {
-			return a.syncConv(a.conv)
-		}
-		return nil
-	}
-	if a.conv != nil && a.conv.id == msg.sessionID {
-		a.conv.pending = slices.DeleteFunc(a.conv.pending, func(p api.PendingMessage) bool {
-			return p.RequestID == msg.requestID
-		})
-		a.conv.changed()
-		if text := strings.TrimSpace(msg.text); text != "" {
-			cur := a.comp.Value()
-			if strings.TrimSpace(cur) == "" {
-				a.comp.Set(text)
-			} else {
-				a.comp.Set(text + "\n" + cur)
-			}
-			a.resetHistory()
-			a.saveCurrentDraft()
-			a.flash("Pulled queued prompt back into composer", false)
-		} else {
-			a.flash("Cancelled queued prompt", false)
-		}
-		return a.syncConv(a.conv)
-	}
 	return nil
 }

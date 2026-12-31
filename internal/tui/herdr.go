@@ -3,8 +3,6 @@ package tui
 import (
 	"context"
 	"os"
-	"os/exec"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -51,19 +49,17 @@ type herdrCmd struct {
 }
 
 // herdrReporter reports live Barad pane status, cloud VM metadata, workspace
-// and tab labels, and restart resume commands to Herdr using Herdr's native
-// agent-reporting CLI. Outside Herdr (HERDR_ENV != 1 or empty HERDR_PANE_ID)
-// it is a zero-cost no-op.
+// and tab labels, and restart resume commands to Herdr via herdr.Client.
+// Outside Herdr (HERDR_ENV != 1 or empty HERDR_PANE_ID) it is a zero-cost no-op.
 type herdrReporter struct {
 	enabled       bool
 	singleSession bool
 	workspaceID   string
 	paneID        string
 	tabID         string
-	run           func(ctx context.Context, args ...string) error
+	client        *herdr.Client
 
 	mu               sync.Mutex
-	seq              int64
 	hasLast          bool
 	last             herdrState
 	lastMetaSID      string
@@ -86,48 +82,39 @@ func newHerdrReporter(singleSession bool) *herdrReporter {
 	if paneID == "" {
 		return &herdrReporter{}
 	}
-	bin := herdr.FindBinary()
-	if bin == "" {
+	hc, err := herdr.NewClient()
+	if err != nil {
 		return &herdrReporter{}
 	}
-	return newHerdrReporterWithRunner(
+	return newHerdrReporterWithClient(
 		singleSession,
 		strings.TrimSpace(os.Getenv("HERDR_WORKSPACE_ID")),
 		paneID,
 		strings.TrimSpace(os.Getenv("HERDR_TAB_ID")),
-		func(ctx context.Context, args ...string) error {
-			return exec.CommandContext(ctx, bin, args...).Run()
-		},
+		hc,
 	)
 }
 
 func newHerdrReporterWithRunner(singleSession bool, workspaceID, paneID, tabID string, run func(ctx context.Context, args ...string) error) *herdrReporter {
+	return newHerdrReporterWithClient(singleSession, workspaceID, paneID, tabID, herdr.NewClientWithRunner(func(ctx context.Context, args ...string) ([]byte, error) {
+		return nil, run(ctx, args...)
+	}))
+}
+
+func newHerdrReporterWithClient(singleSession bool, workspaceID, paneID, tabID string, client *herdr.Client) *herdrReporter {
 	r := &herdrReporter{
 		enabled:       true,
 		singleSession: singleSession,
 		workspaceID:   workspaceID,
 		paneID:        paneID,
 		tabID:         tabID,
-		run:           run,
-		seq:           time.Now().UnixMicro(),
+		client:        client,
 		ch:            make(chan herdrCmd, 1),
 		stopCh:        make(chan struct{}),
 		doneCh:        make(chan struct{}),
 	}
 	go r.loop()
 	return r
-}
-
-func (r *herdrReporter) nextSeq() int64 {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	now := time.Now().UnixMicro()
-	if now <= r.seq {
-		r.seq++
-	} else {
-		r.seq = now
-	}
-	return r.seq
 }
 
 // buildState maps Barad's conversation and computed OSC 7501 status into
@@ -137,10 +124,7 @@ func (r *herdrReporter) buildState(c *conversation, projectName string, ps ansi.
 		return herdrState{}, false
 	}
 	sid := strings.TrimSpace(c.session.SessionID)
-	agentName := strings.TrimSpace(c.session.HarnessID())
-	if agentName == "" {
-		agentName = "barad"
-	}
+	agentName := herdr.TabLabel(c.session)
 	displayAgent := "cloud VM"
 	if p := strings.TrimSpace(projectName); p != "" && !strings.EqualFold(p, "default") {
 		displayAgent = "cloud VM · " + sanitizeRexLabel(p)
@@ -158,8 +142,6 @@ func (r *herdrReporter) buildState(c *conversation, projectName string, ps ansi.
 		if m := strings.TrimSpace(ps.Message); m != "" {
 			msg = sessionutil.SanitizeLabel(m, "Blocked", 256)
 		}
-	default:
-		state = "idle"
 	}
 	resume := []string{"barad", sid}
 	if r.singleSession {
@@ -168,8 +150,8 @@ func (r *herdrReporter) buildState(c *conversation, projectName string, ps ansi.
 	return herdrState{
 		sessionID:    sid,
 		projectID:    sessionutil.ProjectOf(c.session),
-		spaceTitle:   "☁  " + sanitizeRexLabel(sessionTitle(c.session)),
-		tabTitle:     sanitizeRexLabel(agentName),
+		spaceTitle:   herdr.SpaceLabel(c.session),
+		tabTitle:     agentName,
 		agent:        agentName,
 		displayAgent: displayAgent,
 		state:        state,
@@ -179,7 +161,6 @@ func (r *herdrReporter) buildState(c *conversation, projectName string, ps ansi.
 }
 
 func (r *herdrReporter) enqueue(cmd herdrCmd) {
-	// Latest-wins 1-slot buffer: drop any superseded queued update.
 	select {
 	case r.ch <- cmd:
 	default:
@@ -235,22 +216,7 @@ func (r *herdrReporter) deliver(st herdrState) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 
-	args := []string{
-		"pane", "report-agent", r.paneID,
-		"--source", "barad",
-		"--agent", st.agent,
-		"--state", st.state,
-		"--seq", strconv.FormatInt(r.nextSeq(), 10),
-		"--agent-session-id", st.sessionID,
-	}
-	if st.message != "" {
-		args = append(args, "--message", st.message)
-	}
-	if len(st.resumeArgs) > 0 {
-		args = append(args, "--")
-		args = append(args, st.resumeArgs...)
-	}
-	if err := r.run(ctx, args...); err == nil {
+	if err := r.client.ReportAgent(ctx, r.paneID, st.agent, st.state, st.sessionID, st.message, st.resumeArgs); err == nil {
 		r.mu.Lock()
 		r.reportedAgent = st.agent
 		r.mu.Unlock()
@@ -263,15 +229,7 @@ func (r *herdrReporter) deliver(st herdrState) {
 	r.mu.Unlock()
 
 	if needMeta {
-		metaArgs := []string{
-			"pane", "report-metadata", r.paneID,
-			"--source", "barad",
-			"--display-agent", st.displayAgent,
-			"--token", "barad_session_id=" + st.sessionID,
-			"--token", "barad_project_id=" + st.projectID,
-			"--seq", strconv.FormatInt(r.nextSeq(), 10),
-		}
-		if err := r.run(ctx, metaArgs...); err == nil {
+		if err := r.client.ReportPaneMetadata(ctx, r.paneID, st.sessionID, st.projectID, st.displayAgent); err == nil {
 			r.mu.Lock()
 			r.lastMetaSID = st.sessionID
 			r.lastMetaPID = st.projectID
@@ -280,14 +238,14 @@ func (r *herdrReporter) deliver(st herdrState) {
 		}
 	}
 	if needSpaceRename {
-		if err := r.run(ctx, "workspace", "rename", r.workspaceID, st.spaceTitle); err == nil {
+		if err := r.client.RenameWorkspace(ctx, r.workspaceID, st.spaceTitle); err == nil {
 			r.mu.Lock()
 			r.lastSpaceTitle = st.spaceTitle
 			r.mu.Unlock()
 		}
 	}
 	if needTabRename {
-		if err := r.run(ctx, "tab", "rename", r.tabID, st.tabTitle); err == nil {
+		if err := r.client.RenameTab(ctx, r.tabID, st.tabTitle); err == nil {
 			r.mu.Lock()
 			r.lastTabTitle = st.tabTitle
 			r.mu.Unlock()
@@ -313,10 +271,10 @@ func (r *herdrReporter) releaseAndClear(timeout time.Duration) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	if agent != "" {
-		_ = r.run(ctx, "pane", "release-agent", r.paneID, "--source", "barad", "--agent", agent, "--seq", strconv.FormatInt(r.nextSeq(), 10))
+		_ = r.client.ReleaseAgent(ctx, r.paneID, agent)
 	}
 	if hadMeta {
-		_ = r.run(ctx, "pane", "report-metadata", r.paneID, "--source", "barad", "--clear-display-agent", "--clear-token", "barad_session_id", "--clear-token", "barad_project_id", "--seq", strconv.FormatInt(r.nextSeq(), 10))
+		_ = r.client.ClearPaneMetadata(ctx, r.paneID)
 	}
 }
 

@@ -399,11 +399,16 @@ func TestLoadingIndicators(t *testing.T) {
 
 	// 1. /new repo picker shows loading indicator while repos are fetching (NOT "No GitHub repositories connected").
 	_ = a.openNewSession("")
-	ns := a.ov.(*newSessionOverlay)
+	ns := a.ov.(*listOverlay)
 	if !a.reposLoading {
 		t.Fatal("expected openNewSession to start reposLoading")
 	}
-	ns.pickingRepo = true
+	for _, it := range ns.items {
+		if it.label == "Repos" {
+			_ = it.run(a)
+			break
+		}
+	}
 	repoView := ansi.Strip(a.View().Content)
 	if !strings.Contains(repoView, "Loading GitHub repositories…") {
 		t.Fatalf("expected repo loading indicator in /new:\n%s", repoView)
@@ -443,8 +448,9 @@ func TestLoadingIndicators(t *testing.T) {
 		t.Fatalf("expected /model loading indicator:\n%s", modelLoadingView)
 	}
 	a.agentsLoading = false
-	mo := a.ov.(*modelOverlay)
-	mo.saving = true
+	_ = a.openModelOverlay()
+	mo := a.ov.(*listOverlay)
+	mo.loading = "Saving model settings…"
 	modelSavingView := ansi.Strip(a.View().Content)
 	if !strings.Contains(modelSavingView, "Saving model settings…") {
 		t.Fatalf("expected /model saving indicator:\n%s", modelSavingView)
@@ -1854,7 +1860,7 @@ func TestCycleWorkRedrawsAlreadyCommittedSession(t *testing.T) {
 	}
 
 	// 2. Toggling tool verbosity inside /account (alt screen) defers redraw until exiting alt screen.
-	a.ov = a.buildAccountOverlay()
+	_ = a.openAccountOverlay()
 	_ = a.cycleWork()
 	if !a.sb.clearAfterAlt {
 		t.Fatal("expected cycleWork inside alt-screen overlay to set clearAfterAlt=true")

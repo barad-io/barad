@@ -12,7 +12,7 @@ require (
 	github.com/muesli/cancelreader v0.2.2
 	github.com/yuin/goldmark v1.8.6
 	golang.org/x/term v0.47.0
-	usejinn.com/go v0.12.0
+	usejinn.com/go v0.13.0
 )
 
 require (

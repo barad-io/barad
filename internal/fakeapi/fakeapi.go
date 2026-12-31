@@ -622,8 +622,6 @@ func (f *API) serve(w http.ResponseWriter, r *http.Request) {
 			out.Variables = append(out.Variables, v)
 		}
 		reply(200, out)
-	case len(parts) == 4 && parts[1] == "git-sources" && parts[3] == "branches":
-		reply(200, wire.GitBranches{DefaultBranch: "main", Branches: []string{"main", "release", "spike/queue"}})
 	case len(parts) == 4 && parts[1] == "git-sources":
 		reply(200, map[string]any{"repositories": []map[string]any{{"full_name": "acme/web", "default_branch": "main"}, {"full_name": "acme/api", "default_branch": "main"}, {"full_name": "acme/infra", "default_branch": "trunk"}}})
 	case path == "/account/usage":
@@ -766,7 +764,7 @@ func (f *API) serve(w http.ResponseWriter, r *http.Request) {
 			reply(201, f.issuePipeTicket("tunnel", fs.S.SessionID, cpub))
 		case parts[2] == "publications" && len(parts) == 3 && r.Method == http.MethodGet:
 			reply(200, map[string]any{"publications": fs.Publications})
-		case parts[2] == "shares" || (len(parts) == 4 && parts[2] == "publications" && parts[3] == "transcript" && r.Method == http.MethodPost):
+		case len(parts) == 4 && parts[2] == "publications" && parts[3] == "transcript" && r.Method == http.MethodPost:
 			now := time.Now()
 			id := fmt.Sprintf("pub_%d", len(fs.Publications)+1)
 			pub := api.Publication{ID: id, URL: f.Srv.URL + "/s/" + id, Source: "transcript", CreatedAt: now, PublishedAt: now}

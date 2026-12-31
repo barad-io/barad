@@ -2,27 +2,7 @@ package wire
 
 import "time"
 
-// The account: provider connections, source control, billing.
-
-// ProviderAuthorization is a started subscription sign-in. ChatGPT and Grok
-// give a code to enter at VerificationURL; Claude's sign-in page arrives
-// with a poll, and gives a code to paste back.
-type ProviderAuthorization struct {
-	FlowID                  string    `json:"flow_id"`
-	ResourceID              string    `json:"resource_id"`
-	VerificationURL         string    `json:"verification_url"`
-	VerificationURLComplete string    `json:"verification_url_complete,omitempty"`
-	UserCode                string    `json:"user_code"`
-	ExpiresAt               time.Time `json:"expires_at"`
-}
-
-// ProviderAuthorizationPoll is how a sign-in stands.
-type ProviderAuthorizationPoll struct {
-	VerificationURL string `json:"verification_url,omitempty"` // Claude's sign-in page, once it is ready
-	Pending         bool   `json:"pending"`
-	Connected       bool   `json:"connected"`
-	Failed          bool   `json:"failed"`
-}
+// The account: source control, billing, and workspace files.
 
 // ResourceDependency is a session that uses a connection.
 type ResourceDependency struct {
@@ -100,16 +80,6 @@ type BillingHistory struct {
 type Checkout struct {
 	PurchaseID string `json:"purchase_id"`
 	URL        string `json:"url"`
-}
-
-// End-to-end encrypted workspace files via Jinn's blind /pipe relay.
-
-// FilesTicket is a single-use ticket for a session's E2E encrypted files pipe.
-type FilesTicket struct {
-	Ticket        string `json:"ticket"`
-	RelayURL      string `json:"relay_url"`
-	HostPublicKey string `json:"host_pubkey"`
-	Run           string `json:"run"`
 }
 
 // FileEntry is a name in a workspace directory.

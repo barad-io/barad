@@ -6,10 +6,12 @@ import (
 	"io"
 	"math"
 	"path"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
@@ -24,6 +26,9 @@ type overlayKind uint8
 
 const (
 	ovNone overlayKind = iota
+	ovNewSession
+	ovNewSessionRepos
+	ovModel
 	ovSettings
 	ovMoveProject
 	ovRepos
@@ -40,10 +45,10 @@ const (
 	ovQueuedPrompts
 )
 
-// listOverlay is a clean reusable modal for /settings, /files, /tools,
+// listOverlay is the shared modal for /new, /model, /settings, /files, /tools,
 // /projects, /usage, /billing, and /account. It supports selectable rows,
-// inline text input, confirmation prompts, scrollable detail views, and a
-// navigation stack so Esc steps back cleanly.
+// left/right value cycling, inline text input, confirmation prompts, scrollable
+// detail views, and a navigation stack so Esc steps back cleanly.
 type listOverlay struct {
 	kind       overlayKind
 	title      string
@@ -57,6 +62,7 @@ type listOverlay struct {
 	confirm    *confirmPrompt
 	viewer     *textViewer
 	onKey      func(a *app, k tea.KeyPressMsg) (tea.Cmd, bool)
+	onReload   func(a *app, what string)
 	headerFn   func(a *app, w int) []Line
 }
 
@@ -65,14 +71,17 @@ type listItem struct {
 	value   string
 	valueFn func(a *app) string
 	danger  bool
+	accent  bool
 	run     func(a *app) tea.Cmd
+	cycle   func(a *app, dir int) tea.Cmd
 }
 
 type inputPrompt struct {
-	label  string
-	editor Editor
-	secret bool
-	submit func(a *app, value string) tea.Cmd
+	label     string
+	editor    Editor
+	secret    bool
+	multiline bool
+	submit    func(a *app, value string) tea.Cmd
 }
 
 type confirmPrompt struct {
@@ -195,6 +204,14 @@ func (o *listOverlay) Key(a *app, k tea.KeyPressMsg) tea.Cmd {
 		if o.sel < len(o.items)-1 {
 			o.sel++
 		}
+	case "left", "h", "right", "l", "space":
+		if o.sel >= 0 && o.sel < len(o.items) && o.items[o.sel].cycle != nil {
+			dir := 1
+			if ks == "left" || ks == "h" {
+				dir = -1
+			}
+			return o.items[o.sel].cycle(a, dir)
+		}
 	case "enter":
 		if o.sel >= 0 && o.sel < len(o.items) && o.items[o.sel].run != nil {
 			return o.items[o.sel].run(a)
@@ -257,11 +274,13 @@ func (o *listOverlay) View(a *app, w, maxH int) []Line {
 			st := SSec
 			if it.danger {
 				st = SDanger
+			} else if it.accent {
+				st = SAccent
 			}
 			if i == o.sel {
 				pref = "▸ "
 				st = st.Bold(true)
-				if !it.danger {
+				if !it.danger && !it.accent {
 					st = SText.Bold(true)
 				}
 			}
@@ -591,7 +610,15 @@ func (a *app) loadPublications(sessionID string) tea.Cmd {
 	return call(func(ctx context.Context) ([]api.Publication, error) {
 		return a.api.Publications(ctx, sessionID)
 	}, func(pubs []api.Publication, err error) tea.Msg {
-		return publicationsLoadedMsg{sessionID: sessionID, pubs: pubs, err: err}
+		return effectMsg(func(a *app) tea.Cmd {
+			if err != nil {
+				a.flash(err.Error(), true)
+				a.setOverlayLoading("")
+				return nil
+			}
+			a.refreshListOverlay(ovPublications, func(*listOverlay) *listOverlay { return a.buildPublicationsOverlay(sessionID, pubs) })
+			return nil
+		})
 	})
 }
 
@@ -609,7 +636,12 @@ func (a *app) buildPublicationsOverlay(sessionID string, pubs []api.Publication)
 			if err != nil {
 				return doneMsg{err: err}
 			}
-			return shareMsg{url: sh.URL}
+			return effectMsg(func(a *app) tea.Cmd {
+				a.ov = nil
+				a.flash("Share link printed above", false)
+				line := Line{S("Published share link: ", SMuted), S(sh.URL, linked(SAgent.Underline(true), sh.URL))}.Paint(nil, 0)
+				return a.sb.queuePrint([]string{"", line})
+			})
 		})
 	}})
 	for _, p := range pubs {
@@ -640,7 +672,15 @@ func (a *app) buildPublicationsOverlay(sessionID string, pubs []api.Publication)
 						}
 						return a.api.Publications(ctx, sessionID)
 					}, func(next []api.Publication, err error) tea.Msg {
-						return publicationsLoadedMsg{sessionID: sessionID, pubs: next, err: err}
+						return effectMsg(func(a *app) tea.Cmd {
+							if err != nil {
+								a.flash(err.Error(), true)
+								a.setOverlayLoading("")
+								return nil
+							}
+							a.refreshListOverlay(ovPublications, func(*listOverlay) *listOverlay { return a.buildPublicationsOverlay(sessionID, next) })
+							return nil
+						})
 					})
 				},
 			}
@@ -737,7 +777,22 @@ func (a *app) buildFilesOverlay(sessionID, dir string, entries []wire.FileEntry)
 					}
 					return string(data), nil
 				}, func(content string, err error) tea.Msg {
-					return filePreviewMsg{sessionID: sessionID, path: full, content: content, err: err}
+					return effectMsg(func(a *app) tea.Cmd {
+						lo, ok := a.ov.(*listOverlay)
+						if !ok || lo.kind != ovFiles || a.conv == nil || a.conv.id != sessionID {
+							return nil
+						}
+						lo.loading = ""
+						if err != nil {
+							a.flash(err.Error(), true)
+							return nil
+						}
+						lo.viewer = &textViewer{
+							title: "File · " + full,
+							lines: codeLines(content, filepath.Ext(full), max(30, a.w-4)),
+						}
+						return nil
+					})
 				})
 			}})
 		}
@@ -916,35 +971,64 @@ func (a *app) buildProjectsOverlay() *listOverlay {
 
 // ---------------------------------------------------------------- /usage
 
-func (a *app) openUsageOverlay() tea.Cmd {
-	if a.usageDays == 0 {
-		a.usageDays = 30
-	}
-	a.ov = a.buildUsageOverlay()
-	return a.loadUsage()
+type usagePanelState struct {
+	days      int
+	tab       int
+	report    *wire.UsageReport
+	workspace *wire.WorkspaceUsage
+	balance   *wire.BillingAccount
 }
 
-func (a *app) buildUsageOverlay() *listOverlay {
-	ov := &listOverlay{
-		kind:  ovUsage,
-		title: fmt.Sprintf("Usage · last %d days", a.usageDays),
-		hint:  "←/→ range (7/30/90d) · Tab switch view · Esc close",
+func (a *app) openUsageOverlay() tea.Cmd {
+	st := &usagePanelState{days: 30}
+	var ov *listOverlay
+	load := func() tea.Cmd {
+		days := st.days
+		tz := sessionutil.TimeZone()
+		ov.loading = "Loading usage…"
+		return func() tea.Msg {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			rep, err := a.api.Usage(ctx, days, tz)
+			if err != nil {
+				return effectMsg(func(a *app) tea.Cmd { ov.loading = ""; a.flash(err.Error(), true); return nil })
+			}
+			ws, err := a.api.WorkspaceUsage(ctx, days, tz)
+			if err != nil {
+				return effectMsg(func(a *app) tea.Cmd { ov.loading = ""; a.flash(err.Error(), true); return nil })
+			}
+			bal, _ := a.api.Billing(ctx)
+			return effectMsg(func(a *app) tea.Cmd {
+				if st.days != days {
+					return nil
+				}
+				st.report, st.workspace, st.balance = rep, ws, bal
+				ov.loading = ""
+				return nil
+			})
+		}
+	}
+	ov = &listOverlay{
+		kind:    ovUsage,
+		title:   fmt.Sprintf("Usage · last %d days", st.days),
+		hint:    "←/→ range (7/30/90d) · Tab switch view · Esc close",
+		loading: "Loading usage…",
 		headerFn: func(a *app, w int) []Line {
-			if a.usage == nil || a.workspace == nil {
-				return []Line{{S("  "+Spinner[a.frame%len(Spinner)]+" Loading usage…", SMuted)}}
+			if st.report == nil || st.workspace == nil {
+				return nil
 			}
 			bal := "—"
-			if a.balance != nil {
-				bal = sessionutil.Money(a.balance.BalanceUSDNanos)
+			if st.balance != nil {
+				bal = sessionutil.Money(st.balance.BalanceUSDNanos)
 			}
-			t, m := a.workspace.Totals, a.usage.Totals
+			t, m := st.workspace.Totals, st.report.Totals
 			lines := []Line{
 				{S("  Compute:   ", SMuted), S(sessionutil.Money(t.ChargedUSDNanos), SText.Bold(true)), S(fmt.Sprintf("  (%dh %02dm · %d runs · %s balance)", t.BilledMinutes/60, t.BilledMinutes%60, t.Runs, bal), SFaint)},
 				{S("  Inference: ", SMuted), S(sessionutil.Tokens(m.ProcessedTokens)+" tokens", SText.Bold(true)), S(fmt.Sprintf("  (%s API equiv)", sessionutil.Money(m.APIEquivalentCost.Nanodollars())), SFaint)},
 			}
-			if a.usageTab == 0 {
+			if st.tab == 0 {
 				lines = append(lines, Line{S("  By model (Tab for sessions):", SFaint)})
-				for i, b := range a.usage.Models {
+				for i, b := range st.report.Models {
 					if i >= 6 {
 						break
 					}
@@ -954,7 +1038,7 @@ func (a *app) buildUsageOverlay() *listOverlay {
 				}
 			} else {
 				lines = append(lines, Line{S("  By session (Tab for models):", SFaint)})
-				for i, ws := range a.workspace.Workspaces {
+				for i, ws := range st.workspace.Workspaces {
 					if i >= 6 {
 						break
 					}
@@ -975,11 +1059,11 @@ func (a *app) buildUsageOverlay() *listOverlay {
 		onKey: func(a *app, k tea.KeyPressMsg) (tea.Cmd, bool) {
 			switch k.String() {
 			case "tab":
-				a.usageTab = 1 - a.usageTab
+				st.tab = 1 - st.tab
 				return nil, true
 			case "left", "right":
 				ranges := []int{7, 30, 90}
-				i := slices.Index(ranges, a.usageDays)
+				i := slices.Index(ranges, st.days)
 				if i < 0 {
 					i = 1
 				}
@@ -988,193 +1072,258 @@ func (a *app) buildUsageOverlay() *listOverlay {
 				} else {
 					i = min(len(ranges)-1, i+1)
 				}
-				if ranges[i] != a.usageDays {
-					a.usageDays = ranges[i]
-					a.usage, a.workspace = nil, nil
-					a.refreshListOverlay(ovUsage, func(*listOverlay) *listOverlay { return a.buildUsageOverlay() })
-					return a.loadUsage(), true
+				if ranges[i] != st.days {
+					st.days = ranges[i]
+					st.report, st.workspace = nil, nil
+					ov.title = fmt.Sprintf("Usage · last %d days", st.days)
+					return load(), true
 				}
 				return nil, true
 			}
 			return nil, false
 		},
 	}
-	return ov
+	a.ov = ov
+	return load()
 }
 
 // ---------------------------------------------------------------- /billing
 
-func (a *app) openBillingOverlay() tea.Cmd {
-	a.ov = a.buildBillingOverlay()
-	return a.loadBilling()
+type billingPanelState struct {
+	balance *wire.BillingAccount
+	history []wire.BillingEntry
 }
 
-func (a *app) buildBillingOverlay() *listOverlay {
-	ov := &listOverlay{
-		kind:  ovBilling,
-		title: "Billing & Credits",
-		hint:  "Enter select · Esc close",
-		headerFn: func(a *app, w int) []Line {
-			if a.balance == nil {
-				return []Line{{S("  "+Spinner[a.frame%len(Spinner)]+" Loading billing…", SMuted)}}
-			}
-			terms := "accepted (" + a.balance.TermsVersion + ")"
-			if !a.balance.TermsAccepted {
-				terms = "not accepted"
-			}
-			return []Line{
-				{S("  Balance: ", SMuted), S(sessionutil.Money(a.balance.BalanceUSDNanos), SOk.Bold(true)), S("  ·  rate "+sessionutil.Money(a.balance.WorkspaceRateUSDNanosPerHour)+"/hr awake", SFaint)},
-				{S("  Terms:   ", SMuted), S(terms, SSec)},
-			}
-		},
-	}
-	ov.items = append(ov.items,
-		listItem{label: "Buy credits (opens checkout in browser)", run: func(a *app) tea.Cmd {
-			ov.input = &inputPrompt{
-				label: "Amount in USD (e.g. 25):",
-				submit: func(a *app, val string) tea.Cmd {
-					dollars, err := strconv.ParseFloat(strings.TrimPrefix(strings.TrimSpace(val), "$"), 64)
-					if err != nil || math.IsNaN(dollars) || math.IsInf(dollars, 0) || dollars <= 0 {
-						a.flash("Enter a positive dollar amount", true)
-						return nil
-					}
-					cents := int64(math.Round(dollars * 100))
-					if cents <= 0 {
-						a.flash("Enter a positive dollar amount", true)
-						return nil
-					}
-					ver := ""
-					if a.balance != nil {
-						ver = a.balance.TermsVersion
-					}
-					return call(func(ctx context.Context) (*wire.Checkout, error) {
-						return a.api.Checkout(ctx, sessionutil.RandomID("cli_", 8), cents, ver)
-					}, func(ch *wire.Checkout, err error) tea.Msg {
-						if err != nil {
-							return doneMsg{err: err}
+func (a *app) openBillingOverlay() tea.Cmd {
+	st := &billingPanelState{}
+	var reload func() tea.Cmd
+	build := func() *listOverlay {
+		ov := &listOverlay{
+			kind:  ovBilling,
+			title: "Billing & Credits",
+			hint:  "Enter select · Esc close",
+			headerFn: func(a *app, w int) []Line {
+				if st.balance == nil {
+					return nil
+				}
+				terms := "accepted (" + st.balance.TermsVersion + ")"
+				if !st.balance.TermsAccepted {
+					terms = "not accepted"
+				}
+				return []Line{
+					{S("  Balance: ", SMuted), S(sessionutil.Money(st.balance.BalanceUSDNanos), SOk.Bold(true)), S("  ·  rate "+sessionutil.Money(st.balance.WorkspaceRateUSDNanosPerHour)+"/hr awake", SFaint)},
+					{S("  Terms:   ", SMuted), S(terms, SSec)},
+				}
+			},
+		}
+		if st.balance == nil {
+			ov.loading = "Loading billing…"
+		}
+		ov.items = append(ov.items,
+			listItem{label: "Buy credits (opens checkout in browser)", run: func(a *app) tea.Cmd {
+				ov.input = &inputPrompt{
+					label: "Amount in USD (e.g. 25):",
+					submit: func(a *app, val string) tea.Cmd {
+						dollars, err := strconv.ParseFloat(strings.TrimPrefix(strings.TrimSpace(val), "$"), 64)
+						if err != nil || math.IsNaN(dollars) || math.IsInf(dollars, 0) || dollars <= 0 {
+							a.flash("Enter a positive dollar amount", true)
+							return nil
 						}
-						_ = OpenURL(ch.URL)
-						return doneMsg{say: "Checkout opened: " + ch.URL}
+						cents := int64(math.Round(dollars * 100))
+						if cents <= 0 {
+							a.flash("Enter a positive dollar amount", true)
+							return nil
+						}
+						ver := ""
+						if st.balance != nil {
+							ver = st.balance.TermsVersion
+						}
+						return call(func(ctx context.Context) (*wire.Checkout, error) {
+							return a.api.Checkout(ctx, sessionutil.RandomID("cli_", 8), cents, ver)
+						}, func(ch *wire.Checkout, err error) tea.Msg {
+							if err != nil {
+								return doneMsg{err: err}
+							}
+							_ = OpenURL(ch.URL)
+							return doneMsg{say: "Checkout opened: " + ch.URL}
+						})
+					},
+				}
+				return nil
+			}},
+			listItem{label: "View billing history", valueFn: func(a *app) string {
+				if st.balance == nil {
+					return Spinner[a.frame%len(Spinner)] + " loading…"
+				}
+				return fmt.Sprintf("%d entries", len(st.history))
+			}, run: func(a *app) tea.Cmd {
+				var lines []Line
+				for _, e := range st.history {
+					lines = append(lines, Line{
+						S(PadRight(e.EffectiveAt.Local().Format("2 Jan 15:04"), 14), SFaint),
+						S(PadRight(e.Kind, 20), SSec),
+						S(sessionutil.Money(e.AmountUSDNanos), SText),
 					})
-				},
-			}
-			return nil
-		}},
-		listItem{label: "View billing history", valueFn: func(a *app) string {
-			if a.balance == nil {
-				return Spinner[a.frame%len(Spinner)] + " loading…"
-			}
-			return fmt.Sprintf("%d entries", len(a.history))
-		}, run: func(a *app) tea.Cmd {
-			var lines []Line
-			for _, e := range a.history {
-				lines = append(lines, Line{
-					S(PadRight(e.EffectiveAt.Local().Format("2 Jan 15:04"), 14), SFaint),
-					S(PadRight(e.Kind, 20), SSec),
-					S(sessionutil.Money(e.AmountUSDNanos), SText),
+				}
+				if len(lines) == 0 {
+					lines = []Line{{S("No billing entries yet.", SFaint)}}
+				}
+				ov.viewer = &textViewer{title: "Billing history", lines: lines}
+				return nil
+			}},
+		)
+		if st.balance != nil && !st.balance.TermsAccepted {
+			ver := st.balance.TermsVersion
+			ov.items = append(ov.items, listItem{label: "Accept Terms of Service (" + ver + ")", run: func(a *app) tea.Cmd {
+				return call(func(ctx context.Context) (struct{}, error) {
+					return struct{}{}, a.api.AcceptTerms(ctx, ver)
+				}, func(_ struct{}, err error) tea.Msg {
+					return effectMsg(func(a *app) tea.Cmd {
+						if err != nil {
+							a.flash(err.Error(), true)
+							return nil
+						}
+						a.flash("Terms accepted", false)
+						return reload()
+					})
 				})
-			}
-			if len(lines) == 0 {
-				lines = []Line{{S("No billing entries yet.", SFaint)}}
-			}
-			ov.viewer = &textViewer{title: "Billing history", lines: lines}
-			return nil
-		}},
-	)
-	if a.balance != nil && !a.balance.TermsAccepted {
-		ov.items = append(ov.items, listItem{label: "Accept Terms of Service (" + a.balance.TermsVersion + ")", run: func(a *app) tea.Cmd {
-			ver := a.balance.TermsVersion
-			return call(func(ctx context.Context) (struct{}, error) {
-				return struct{}{}, a.api.AcceptTerms(ctx, ver)
-			}, func(_ struct{}, err error) tea.Msg {
-				return doneMsg{say: "Terms accepted", err: err, reloadBilling: true}
-			})
-		}})
+			}})
+		}
+		return ov
 	}
-	return ov
+	reload = func() tea.Cmd {
+		return func() tea.Msg {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			bal, err := a.api.Billing(ctx)
+			if err != nil {
+				return effectMsg(func(a *app) tea.Cmd { a.setOverlayLoading(""); a.flash(err.Error(), true); return nil })
+			}
+			hist, _ := a.api.BillingHistory(ctx, "")
+			var entries []wire.BillingEntry
+			if hist != nil {
+				entries = hist.Entries
+			}
+			return effectMsg(func(a *app) tea.Cmd {
+				st.balance, st.history = bal, entries
+				a.refreshListOverlay(ovBilling, func(*listOverlay) *listOverlay { return build() })
+				return nil
+			})
+		}
+	}
+	a.ov = build()
+	return reload()
 }
 
 // ---------------------------------------------------------------- /account
 
-func (a *app) openAccountOverlay() tea.Cmd {
-	a.ov = a.buildAccountOverlay()
-	return a.loadAccountInfo()
+type accountPanelState struct {
+	github   *wire.GitHubAccount
+	identity *wire.GitSettings
+	loaded   bool
 }
 
-func (a *app) buildAccountOverlay() *listOverlay {
-	enterMode := "Enter sends (Shift/Alt+Enter newline)"
-	if a.prefs.Newline {
-		enterMode = "Enter newline (Alt+Enter sends)"
-	}
-
-	ov := &listOverlay{
-		kind:  ovAccount,
-		title: "Account & Preferences",
-		hint:  "Enter toggle/open · Esc close",
-		headerFn: func(a *app, w int) []Line {
-			email := a.api.Email()
-			if email == "" {
-				email = "(signed in)"
-			}
-			line := Line{S("  Signed in as ", SMuted), S(email, SText.Bold(true)), S("  ·  barad "+a.opts.Version, SFaint)}
-			if a.updateVersion != "" {
-				line = append(line, S("  ("+a.updateVersion+" available — run `barad update`)", SWarn))
-			}
-			return []Line{line}
-		},
-		items: []listItem{
-			{label: "Theme", value: a.prefs.Theme + " (" + activeTheme + ")", run: func(a *app) tea.Cmd {
-				prevTheme := activeTheme
-				i := slices.Index(Themes, a.prefs.Theme)
-				next := Themes[(i+1)%len(Themes)]
-				a.updatePrefs(func(p *prefs.Prefs) { p.Theme = next })
-				applyTheme(resolveTheme(a.prefs.Theme, a.terminalLight))
-				a.refreshListOverlay(ovAccount, func(*listOverlay) *listOverlay { return a.buildAccountOverlay() })
-				if activeTheme != prevTheme && a.conv != nil && a.conv.initialized {
-					return a.sb.scheduleReset(a.conv.id, a.inAltScreen())
+func (a *app) openAccountOverlay() tea.Cmd {
+	st := &accountPanelState{}
+	var build func() *listOverlay
+	build = func() *listOverlay {
+		enterMode := "Enter sends (Shift/Alt+Enter newline)"
+		if a.prefs.Newline {
+			enterMode = "Enter newline (Alt+Enter sends)"
+		}
+		ov := &listOverlay{
+			kind:  ovAccount,
+			title: "Account & Preferences",
+			hint:  "Enter toggle/open · Esc close",
+			headerFn: func(a *app, w int) []Line {
+				email := a.api.Email()
+				if email == "" {
+					email = "(signed in)"
 				}
-				return nil
-			}},
-			{label: "Composer Enter key", value: enterMode, run: func(a *app) tea.Cmd {
-				a.updatePrefs(func(p *prefs.Prefs) { p.Newline = !p.Newline })
-				a.refreshListOverlay(ovAccount, func(*listOverlay) *listOverlay { return a.buildAccountOverlay() })
-				return nil
-			}},
-			{label: "Tool output verbosity (Ctrl+T)", value: a.prefs.Work.String(), run: func(a *app) tea.Cmd {
-				cmd := a.cycleWork()
-				a.refreshListOverlay(ovAccount, func(*listOverlay) *listOverlay { return a.buildAccountOverlay() })
-				return cmd
-			}},
-			{label: "GitHub", valueFn: func(a *app) string {
-				if a.github == nil {
-					return Spinner[a.frame%len(Spinner)] + " loading…"
+				line := Line{S("  Signed in as ", SMuted), S(email, SText.Bold(true)), S("  ·  barad "+a.opts.Version, SFaint)}
+				if a.updateVersion != "" {
+					line = append(line, S("  ("+a.updateVersion+" available — run `barad update`)", SWarn))
 				}
-				if a.github.SignedIn {
-					return "signed in as " + a.github.Login
-				}
-				return "signed out"
-			}, run: func(a *app) tea.Cmd {
-				return call(func(ctx context.Context) (*wire.GitHubLink, error) {
-					return a.api.GitHubSignIn(ctx)
-				}, func(l *wire.GitHubLink, err error) tea.Msg {
-					if err != nil {
-						return doneMsg{err: err}
+				return []Line{line}
+			},
+			items: []listItem{
+				{label: "Theme", value: a.prefs.Theme + " (" + activeTheme + ")", run: func(a *app) tea.Cmd {
+					prevTheme := activeTheme
+					i := slices.Index(Themes, a.prefs.Theme)
+					next := Themes[(i+1)%len(Themes)]
+					a.updatePrefs(func(p *prefs.Prefs) { p.Theme = next })
+					applyTheme(resolveTheme(a.prefs.Theme, a.terminalLight))
+					a.refreshListOverlay(ovAccount, func(*listOverlay) *listOverlay { return build() })
+					if activeTheme != prevTheme && a.conv != nil && a.conv.initialized {
+						return a.sb.scheduleReset(a.conv.id, a.inAltScreen())
 					}
-					_ = OpenURL(l.URL)
-					return doneMsg{say: "Opened GitHub sign-in: " + l.URL}
-				})
-			}},
-			{label: "Git commit identity", valueFn: func(a *app) string {
-				if a.identity == nil {
-					return Spinner[a.frame%len(Spinner)] + " loading…"
-				}
-				author, _ := api.Identity(*a.identity)
-				return author
-			}, run: func(a *app) tea.Cmd {
-				a.flash("Edit with: barad git identity --name … --email …", false)
-				return nil
-			}},
-		},
+					return nil
+				}},
+				{label: "Composer Enter key", value: enterMode, run: func(a *app) tea.Cmd {
+					a.updatePrefs(func(p *prefs.Prefs) { p.Newline = !p.Newline })
+					a.refreshListOverlay(ovAccount, func(*listOverlay) *listOverlay { return build() })
+					return nil
+				}},
+				{label: "Tool output verbosity (Ctrl+T)", value: a.prefs.Work.String(), run: func(a *app) tea.Cmd {
+					cmd := a.cycleWork()
+					a.refreshListOverlay(ovAccount, func(*listOverlay) *listOverlay { return build() })
+					return cmd
+				}},
+				{label: "GitHub", valueFn: func(a *app) string {
+					if !st.loaded {
+						return Spinner[a.frame%len(Spinner)] + " loading…"
+					}
+					if st.github != nil && st.github.SignedIn {
+						return "signed in as " + st.github.Login
+					}
+					return "signed out"
+				}, run: func(a *app) tea.Cmd {
+					return call(func(ctx context.Context) (*wire.GitHubLink, error) {
+						return a.api.GitHubSignIn(ctx)
+					}, func(l *wire.GitHubLink, err error) tea.Msg {
+						if err != nil {
+							return doneMsg{err: err}
+						}
+						_ = OpenURL(l.URL)
+						return doneMsg{say: "Opened GitHub sign-in: " + l.URL}
+					})
+				}},
+				{label: "Git commit identity", valueFn: func(a *app) string {
+					if !st.loaded {
+						return Spinner[a.frame%len(Spinner)] + " loading…"
+					}
+					if st.identity == nil {
+						return "—"
+					}
+					author, _ := api.Identity(*st.identity)
+					return author
+				}, run: func(a *app) tea.Cmd {
+					a.flash("Edit with: barad git identity --name … --email …", false)
+					return nil
+				}},
+			},
+		}
+		if !st.loaded {
+			ov.loading = "Loading account info…"
+		}
+		return ov
 	}
-	return ov
+	a.ov = build()
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		gh, err := a.api.GitHub(ctx)
+		var id *wire.GitSettings
+		if err == nil {
+			id, _ = a.api.GitSettings(ctx)
+		}
+		return effectMsg(func(a *app) tea.Cmd {
+			st.loaded = true
+			if err == nil {
+				st.github, st.identity = gh, id
+			}
+			a.refreshListOverlay(ovAccount, func(*listOverlay) *listOverlay { return build() })
+			return nil
+		})
+	}
 }

@@ -5,7 +5,6 @@ package tunnel
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -21,13 +20,13 @@ import (
 
 // Binary tunnel frame kinds ([kind:1][streamID:4 big-endian][payload...]).
 const (
-	FrameOpen       = byte(1) // client -> relay: [remotePort:2 big-endian]
-	FrameOpenOK     = byte(2) // relay -> client: stream connected
-	FrameOpenErr    = byte(3) // relay -> client: UTF-8 error detail
-	FrameData       = byte(4) // bidirectional: raw TCP stream bytes
-	FrameCloseWrite = byte(5) // bidirectional: TCP half-close (EOF)
-	FrameClose      = byte(6) // bidirectional: full stream teardown
-	FrameWindow     = byte(7) // bidirectional: [delta:4 big-endian] receive window credit
+	FrameOpen       = jinn.TunnelOpen       // client -> relay: [remotePort:2 big-endian]
+	FrameOpenOK     = jinn.TunnelOpenOK     // relay -> client: stream connected
+	FrameOpenErr    = jinn.TunnelOpenErr    // relay -> client: UTF-8 error detail
+	FrameData       = jinn.TunnelData       // bidirectional: raw TCP stream bytes
+	FrameCloseWrite = jinn.TunnelCloseWrite // bidirectional: TCP half-close (EOF)
+	FrameClose      = jinn.TunnelClose      // bidirectional: full stream teardown
+	FrameWindow     = jinn.TunnelWindow     // bidirectional: [delta:4 big-endian] receive window credit
 )
 
 const (
@@ -120,14 +119,7 @@ func parsePort(s string, allowZero bool) (int, error) {
 
 // DecodeWindow parses a 4-byte FrameWindow credit payload.
 func DecodeWindow(payload []byte) (uint32, error) {
-	if len(payload) != 4 {
-		return 0, fmt.Errorf("tunnel: invalid window length %d", len(payload))
-	}
-	d := binary.BigEndian.Uint32(payload)
-	if d == 0 {
-		return 0, errors.New("tunnel: zero window delta")
-	}
-	return d, nil
+	return jinn.DecodeTunnelWindow(payload)
 }
 
 // Options configures a tunnel Session.

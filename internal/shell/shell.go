@@ -25,14 +25,15 @@ import (
 	"github.com/barad-io/barad/internal/api"
 	"github.com/barad-io/barad/internal/sessionutil"
 	"github.com/barad-io/barad/wire"
+	jinn "usejinn.com/go"
 )
 
 // Binary terminal frame kinds exchanged over Barad's terminal WebSocket.
 const (
-	FrameInput  byte = 1 // keystrokes, client to server
-	FrameOutput byte = 2 // terminal output, server to client
-	FrameResize byte = 3 // rows and cols (two big-endian uint16s), client to server
-	FrameExit   byte = 4 // exit status (one big-endian int32), server to client
+	FrameInput  = jinn.FrameInput  // keystrokes, client to server
+	FrameOutput = jinn.FrameOutput // terminal output, server to client
+	FrameResize = jinn.FrameResize // rows and cols (two big-endian uint16s), client to server
+	FrameExit   = jinn.FrameExit   // exit status (one big-endian int32), server to client
 )
 
 // maxFrameData bounds one frame's payload: the relay reads messages up to 64 KiB.
@@ -171,10 +172,7 @@ func RunInit(ctx context.Context, client *api.Client, sessionID string, in *os.F
 				continue
 			}
 			cols, rows = c, r
-			size := make([]byte, 4)
-			binary.BigEndian.PutUint16(size, uint16(rows))
-			binary.BigEndian.PutUint16(size[2:], uint16(cols))
-			if send(FrameResize, size) != nil {
+			if send(FrameResize, jinn.EncodeResizePayload(rows, cols)) != nil {
 				return
 			}
 		}

@@ -313,24 +313,24 @@ func defaultHerdrAgents() []wire.AgentSpec {
 	}
 }
 
-func sessionBadge(s wire.Session) string {
+func sessionStandingBadge(s wire.Session) (string, lipgloss.Style) {
 	switch api.StandingOf(s, s.LatestTerminalTurnID, false).Word {
 	case "running":
-		return "● Running"
+		return "● Running", palRunning
 	case "sign-in":
-		return "◆ Sign-in"
+		return "◆ Sign-in", palWarn
 	case "error":
-		return "✕ Error"
+		return "✕ Error", palDanger
 	case "waking":
-		return "◐ Waking"
+		return "◐ Waking", palWarn
 	case "saving":
-		return "◐ Saving"
+		return "◐ Saving", palWarn
 	case "idle":
-		return "○ Idle"
+		return "○ Idle", palIdle
 	case "archived":
-		return "◌ Archived"
+		return "◌ Archived", palFaint
 	default:
-		return "◌ Asleep"
+		return "◌ Asleep", palFaint
 	}
 }
 
@@ -353,7 +353,8 @@ func (m paletteModel) entries() []paletteEntry {
 		if m.openSIDs[s.SessionID] {
 			openTag = " · open"
 		}
-		meta := fmt.Sprintf("%s · %s · %s%s", sessionBadge(s), pname, hid, openTag)
+		badge, _ := sessionStandingBadge(s)
+		meta := fmt.Sprintf("%s · %s · %s%s", badge, pname, hid, openTag)
 		all = append(all, paletteEntry{
 			kind:    entrySession,
 			title:   sessionLabel(s),
@@ -414,10 +415,7 @@ func (m paletteModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	case tea.PasteMsg:
-		clean := sanitizeLabel(msg.Content, "")
-		if clean == "Barad" && strings.TrimSpace(msg.Content) == "" {
-			clean = ""
-		}
+		clean := sessionutil.SanitizeLabel(msg.Content, "", maxLabelBytes)
 		if clean == "" {
 			return m, nil
 		}
@@ -483,10 +481,7 @@ func (m paletteModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				}
 				return m, nil
 			case entryRename:
-				m.input = sanitizeLabel(chosen.session.Name, "")
-				if m.input == "Barad" && strings.TrimSpace(chosen.session.Name) == "" {
-					m.input = ""
-				}
+				m.input = sessionutil.SanitizeLabel(chosen.session.Name, "", maxLabelBytes)
 				m.mode = modeRename
 				return m, nil
 			case entryMove:
@@ -507,52 +502,25 @@ func (m paletteModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			}
 		}
 
-	case modeNewProject:
+	case modeNewProject, modeNewAgent, modeMoveProject:
+		list := m.listMode()
 		switch key {
 		case "esc":
-			m.mode = modeBrowse
+			list.onBack(&m)
 			m.sel = 0
 		case "up", "k", "ctrl+p":
 			if m.sel > 0 {
 				m.sel--
 			}
 		case "down", "j", "ctrl+n":
-			if m.sel < len(m.projects)-1 {
+			if m.sel < len(list.items)-1 {
 				m.sel++
 			}
 		case "enter":
-			if m.sel < len(m.projects) {
-				m.newProjID = m.projects[m.sel].ProjectID
-				m.sel = 0
-				m.mode = modeNewAgent
-			}
-		}
-
-	case modeNewAgent:
-		switch key {
-		case "esc":
-			if len(m.projects) > 1 {
-				m.mode = modeNewProject
-			} else {
-				m.mode = modeBrowse
-			}
-			m.sel = 0
-		case "up", "k", "ctrl+p":
-			if m.sel > 0 {
-				m.sel--
-			}
-		case "down", "j", "ctrl+n":
-			if m.sel < len(m.agents)-1 {
-				m.sel++
-			}
-		case "enter":
-			if m.sel < len(m.agents) {
-				m.outcome = &paletteOutcome{
-					action:    entryNew,
-					projectID: m.newProjID,
-					agentID:   m.agents[m.sel].ID,
+			if m.sel < len(list.items) {
+				if quit := list.onSelect(&m, m.sel); quit {
+					return m, tea.Quit
 				}
-				return m, tea.Quit
 			}
 		}
 
@@ -574,30 +542,6 @@ func (m paletteModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		default:
 			if msg.Text != "" {
 				m.input += msg.Text
-			}
-		}
-
-	case modeMoveProject:
-		switch key {
-		case "esc":
-			m.mode = modeBrowse
-			m.sel = 0
-		case "up", "k", "ctrl+p":
-			if m.sel > 0 {
-				m.sel--
-			}
-		case "down", "j", "ctrl+n":
-			if m.sel < len(m.projects)-1 {
-				m.sel++
-			}
-		case "enter":
-			if m.sel < len(m.projects) && m.activeS != nil {
-				m.outcome = &paletteOutcome{
-					action:    entryMove,
-					session:   *m.activeS,
-					projectID: m.projects[m.sel].ProjectID,
-				}
-				return m, tea.Quit
 			}
 		}
 
@@ -655,18 +599,7 @@ func renderPaletteRow(e paletteEntry, width int, selected bool) string {
 	case entryNew:
 		metaColor = palFaint
 	case entrySession:
-		switch api.StandingOf(e.session, e.session.LatestTerminalTurnID, false).Word {
-		case "running":
-			metaColor = palRunning
-		case "error":
-			metaColor = palDanger
-		case "sign-in", "waking", "saving":
-			metaColor = palWarn
-		case "idle":
-			metaColor = palIdle
-		default:
-			metaColor = palFaint
-		}
+		_, metaColor = sessionStandingBadge(e.session)
 	default:
 		metaColor = palMuted
 	}
@@ -695,6 +628,78 @@ func renderSimpleRow(label, meta string, width int, selected bool) string {
 	return renderPaletteRow(paletteEntry{kind: entryMove, title: label, meta: meta}, width, selected)
 }
 
+type listModeItem struct {
+	label, meta string
+}
+
+type listModeSpec struct {
+	title    string
+	hint     string
+	items    []listModeItem
+	onBack   func(*paletteModel)
+	onSelect func(*paletteModel, int) bool
+}
+
+func (m paletteModel) listMode() listModeSpec {
+	projectItems := func(meta string) []listModeItem {
+		out := make([]listModeItem, len(m.projects))
+		for i, p := range m.projects {
+			out[i] = listModeItem{label: sanitizeLabel(p.Name, "Default"), meta: meta}
+		}
+		return out
+	}
+	switch m.mode {
+	case modeNewProject:
+		return listModeSpec{
+			title:  "New Barad Session · Step 1/2: Project",
+			hint:   "↑/↓ move · Enter next · Esc back",
+			items:  projectItems("workspace"),
+			onBack: func(pm *paletteModel) { pm.mode = modeBrowse },
+			onSelect: func(pm *paletteModel, i int) bool {
+				pm.newProjID = pm.projects[i].ProjectID
+				pm.sel = 0
+				pm.mode = modeNewAgent
+				return false
+			},
+		}
+	case modeNewAgent:
+		items := make([]listModeItem, len(m.agents))
+		for i, a := range m.agents {
+			items[i] = listModeItem{label: sanitizeLabel(a.Label, a.ID), meta: sanitizeLabel(a.ID, "agent")}
+		}
+		return listModeSpec{
+			title: "New Barad Session · Harness (" + projectNameOf(m.newProjID, m.projects) + ")",
+			hint:  "↑/↓ move · Enter create · Esc back",
+			items: items,
+			onBack: func(pm *paletteModel) {
+				if len(pm.projects) > 1 {
+					pm.mode = modeNewProject
+				} else {
+					pm.mode = modeBrowse
+				}
+			},
+			onSelect: func(pm *paletteModel, i int) bool {
+				pm.outcome = &paletteOutcome{action: entryNew, projectID: pm.newProjID, agentID: pm.agents[i].ID}
+				return true
+			},
+		}
+	default: // modeMoveProject
+		return listModeSpec{
+			title:  "Move Session to Project",
+			hint:   "↑/↓ move · Enter move · Esc back",
+			items:  projectItems("project"),
+			onBack: func(pm *paletteModel) { pm.mode = modeBrowse },
+			onSelect: func(pm *paletteModel, i int) bool {
+				if pm.activeS == nil {
+					return false
+				}
+				pm.outcome = &paletteOutcome{action: entryMove, session: *pm.activeS, projectID: pm.projects[i].ProjectID}
+				return true
+			},
+		}
+	}
+}
+
 func (m paletteModel) View() tea.View {
 	var b strings.Builder
 	width := max(44, m.w-4)
@@ -716,51 +721,27 @@ func (m paletteModel) View() tea.View {
 		if len(entries) == 0 {
 			b.WriteString(pad + palFaint.Render("  No matching sessions or actions.") + "\n")
 		} else {
-			start := 0
-			if m.sel >= maxRows {
-				start = m.sel - maxRows + 1
-			}
-			end := min(len(entries), start+maxRows)
+			start, end := visibleWindow(len(entries), m.sel, maxRows)
 			for i := start; i < end; i++ {
 				b.WriteString(pad + renderPaletteRow(entries[i], width, i == m.sel) + "\n")
 			}
 		}
 		b.WriteString("\n" + pad + palFaint.Render("↑/↓ move · Enter select · Esc close"))
 
-	case modeNewProject:
-		b.WriteString(pad + renderRuleHeader("New Barad Session · Step 1/2: Project", width) + "\n\n")
-		start, end := visibleWindow(len(m.projects), m.sel, maxRows)
+	case modeNewProject, modeNewAgent, modeMoveProject:
+		list := m.listMode()
+		b.WriteString(pad + renderRuleHeader(list.title, width) + "\n\n")
+		start, end := visibleWindow(len(list.items), m.sel, maxRows)
 		for i := start; i < end; i++ {
-			b.WriteString(pad + renderSimpleRow(sanitizeLabel(m.projects[i].Name, "Default"), "workspace", width, i == m.sel) + "\n")
+			b.WriteString(pad + renderSimpleRow(list.items[i].label, list.items[i].meta, width, i == m.sel) + "\n")
 		}
-		b.WriteString("\n" + pad + palFaint.Render("↑/↓ move · Enter next · Esc back"))
-
-	case modeNewAgent:
-		pname := projectNameOf(m.newProjID, m.projects)
-		b.WriteString(pad + renderRuleHeader("New Barad Session · Harness ("+pname+")", width) + "\n\n")
-		start, end := visibleWindow(len(m.agents), m.sel, maxRows)
-		for i := start; i < end; i++ {
-			a := m.agents[i]
-			b.WriteString(pad + renderSimpleRow(sanitizeLabel(a.Label, a.ID), sanitizeLabel(a.ID, "agent"), width, i == m.sel) + "\n")
-		}
-		b.WriteString("\n" + pad + palFaint.Render("↑/↓ move · Enter create · Esc back"))
+		b.WriteString("\n" + pad + palFaint.Render(list.hint))
 
 	case modeRename:
 		b.WriteString(pad + renderRuleHeader("Rename Session", width) + "\n\n")
 		safeInput := sessionutil.SanitizeLabel(m.input, "", 256)
-		if strings.TrimSpace(m.input) == "" {
-			safeInput = ""
-		}
 		b.WriteString(pad + palFaint.Render("Name: ") + palText.Render(safeInput) + palCursor.Render(" ") + "\n\n")
 		b.WriteString(pad + palFaint.Render("Enter save · Esc cancel"))
-
-	case modeMoveProject:
-		b.WriteString(pad + renderRuleHeader("Move Session to Project", width) + "\n\n")
-		start, end := visibleWindow(len(m.projects), m.sel, maxRows)
-		for i := start; i < end; i++ {
-			b.WriteString(pad + renderSimpleRow(sanitizeLabel(m.projects[i].Name, "Default"), "project", width, i == m.sel) + "\n")
-		}
-		b.WriteString("\n" + pad + palFaint.Render("↑/↓ move · Enter move · Esc back"))
 
 	case modeArchiveConfirm:
 		name := ""
@@ -856,7 +837,7 @@ func executeOutcome(ctx context.Context, client *api.Client, hc *Client, out *pa
 			return err
 		}
 		if active.WorkspaceID != "" {
-			_ = hc.RenameWorkspace(ctx, active.WorkspaceID, spaceLabel(*updated))
+			_ = hc.RenameWorkspace(ctx, active.WorkspaceID, SpaceLabel(*updated))
 		}
 		_ = hc.Notify(ctx, "Barad", "Renamed session to "+sessionLabel(*updated))
 		return nil

@@ -9,7 +9,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -63,14 +62,6 @@ type app struct {
 	sessionReposLoading map[string]bool
 	envs                map[string]*wire.EnvironmentView
 	envLoading          map[string]bool
-	github              *wire.GitHubAccount
-	identity            *wire.GitSettings
-	usage               *wire.UsageReport
-	workspace           *wire.WorkspaceUsage
-	balance             *wire.BillingAccount
-	history             []wire.BillingEntry
-	usageDays           int
-	usageTab            int
 	wsFiles             map[string][]string
 	wsFetchedDirs       map[string]map[string]bool
 	online              bool
@@ -159,7 +150,6 @@ func newApp(client *api.Client, opts Options) *app {
 		drafts:              map[string]sessionDraft{},
 		sentHistory:         map[string][]string{},
 		histIdx:             -1,
-		usageDays:           30,
 	}
 	for sid, text := range a.prefs.Drafts {
 		if strings.TrimSpace(text) != "" {
@@ -254,10 +244,7 @@ type (
 		session *wire.Session
 		err     error
 	}
-	modelSavedMsg struct {
-		session *wire.Session
-		err     error
-	}
+	effectMsg func(*app) tea.Cmd
 	agentsMsg struct {
 		res *wire.AgentsResponse
 		err error
@@ -288,32 +275,6 @@ type (
 		err         error
 		openOverlay bool
 	}
-	filePreviewMsg struct {
-		sessionID string
-		path      string
-		content   string
-		err       error
-	}
-	usageMsg struct {
-		report    *wire.UsageReport
-		workspace *wire.WorkspaceUsage
-		balance   *wire.BillingAccount
-		err       error
-	}
-	billingMsg struct {
-		balance *wire.BillingAccount
-		history []wire.BillingEntry
-		err     error
-	}
-	accountInfoMsg struct {
-		github   *wire.GitHubAccount
-		identity *wire.GitSettings
-		err      error
-	}
-	clipboardMsg struct {
-		data []byte
-		err  error
-	}
 	execDoneMsg struct {
 		kind string
 		err  error
@@ -322,24 +283,10 @@ type (
 		path string
 		err  error
 	}
-	pendingCancelledMsg struct {
-		sessionID string
-		requestID string
-		text      string
-		err       error
-	}
-	shareMsg struct {
-		url string
-	}
 	updateCheckedMsg struct {
 		latest string
 		at     time.Time
 		cached bool
-	}
-	publicationsLoadedMsg struct {
-		sessionID string
-		pubs      []api.Publication
-		err       error
 	}
 	doneMsg struct {
 		say            string
@@ -349,7 +296,6 @@ type (
 		session        *wire.Session
 		detach         bool
 		reloadProjects bool
-		reloadBilling  bool
 		reloadReposFor string
 	}
 )
@@ -374,22 +320,8 @@ func (a *app) needsFastTick() bool {
 			return true
 		}
 	}
-	switch ov := a.ov.(type) {
-	case *listOverlay:
-		if ov.loading != "" ||
-			(ov.kind == ovAccount && (a.github == nil || a.identity == nil)) ||
-			(ov.kind == ovUsage && a.usage == nil) ||
-			(ov.kind == ovBilling && a.balance == nil) {
-			return true
-		}
-	case *newSessionOverlay:
-		if ov.busy || a.agentsLoading || a.projectsLoading || a.reposLoading {
-			return true
-		}
-	case *modelOverlay:
-		if a.agentsLoading {
-			return true
-		}
+	if lo, ok := a.ov.(*listOverlay); ok && (lo.loading != "" || (lo.kind == ovNewSession && a.reposLoading)) {
+		return true
 	}
 	return false
 }
@@ -953,11 +885,17 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return a, nil
 
+	case effectMsg:
+		if msg != nil {
+			return a, msg(a)
+		}
+		return a, nil
+
 	case createdMsg:
 		if msg.err != nil {
-			if n, ok := a.ov.(*newSessionOverlay); ok {
-				n.busy = false
-				n.errMsg = msg.err.Error()
+			if lo, ok := a.ov.(*listOverlay); ok && lo.kind == ovNewSession && lo.onReload != nil {
+				lo.loading = ""
+				lo.onReload(a, "error")
 			} else {
 				a.flash(msg.err.Error(), true)
 			}
@@ -968,30 +906,13 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.flash("Created "+sessionTitle(*msg.session), false)
 		return a, tea.Batch(a.list(), a.attachSession(*msg.session))
 
-	case modelSavedMsg:
-		if msg.err != nil {
-			if m, ok := a.ov.(*modelOverlay); ok {
-				m.saving = false
-				m.errMsg = msg.err.Error()
-			} else {
-				a.flash(msg.err.Error(), true)
-			}
-			return a, nil
-		}
-		if a.conv != nil && msg.session != nil && a.conv.id == msg.session.SessionID {
-			a.conv.session = *msg.session
-		}
-		a.ov = nil
-		a.flash("Updated model settings", false)
-		return a, a.list()
-
 	case agentsMsg:
 		a.agentsLoading = false
 		if msg.err == nil && msg.res != nil {
 			a.agents = msg.res.Agents
-			if n, ok := a.ov.(*newSessionOverlay); ok {
-				n.applyProjectDefaults(a)
-			}
+		}
+		if lo, ok := a.ov.(*listOverlay); ok && lo.onReload != nil {
+			lo.onReload(a, "agents")
 		}
 		return a, nil
 
@@ -1020,6 +941,9 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if a.conv != nil {
 			a.refreshListOverlay(ovRepos, func(*listOverlay) *listOverlay { return a.buildReposOverlay(a.conv.session) })
+		}
+		if lo, ok := a.ov.(*listOverlay); ok && lo.onReload != nil {
+			lo.onReload(a, "repos")
 		}
 		return a, nil
 
@@ -1101,64 +1025,6 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return a, nil
 
-	case filePreviewMsg:
-		lo, ok := a.ov.(*listOverlay)
-		if !ok || lo.kind != ovFiles || a.conv == nil || (msg.sessionID != "" && a.conv.id != msg.sessionID) {
-			return a, nil
-		}
-		lo.loading = ""
-		if msg.err != nil {
-			a.flash(msg.err.Error(), true)
-			return a, nil
-		}
-		lo.viewer = &textViewer{
-			title: "File · " + msg.path,
-			lines: codeLines(msg.content, filepath.Ext(msg.path), max(30, a.w-4)),
-		}
-		return a, nil
-
-	case usageMsg:
-		if msg.err != nil {
-			a.flash(msg.err.Error(), true)
-			return a, nil
-		}
-		a.usage, a.workspace, a.balance = msg.report, msg.workspace, msg.balance
-		return a, nil
-
-	case billingMsg:
-		if msg.err != nil {
-			a.flash(msg.err.Error(), true)
-			return a, nil
-		}
-		a.balance, a.history = msg.balance, msg.history
-		a.refreshListOverlay(ovBilling, func(*listOverlay) *listOverlay { return a.buildBillingOverlay() })
-		return a, nil
-
-	case accountInfoMsg:
-		if msg.err == nil {
-			a.github, a.identity = msg.github, msg.identity
-			a.refreshListOverlay(ovAccount, func(*listOverlay) *listOverlay { return a.buildAccountOverlay() })
-		}
-		return a, nil
-
-	case clipboardMsg:
-		if msg.err != nil {
-			a.flash(msg.err.Error(), true)
-			return a, nil
-		}
-		at := attachment{
-			Name:      fmt.Sprintf("clipboard-%s.png", time.Now().Format("150405")),
-			Data:      msg.data,
-			MediaType: "image/png",
-		}
-		if err := sessionutil.ValidateAttachments(append(slices.Clone(a.attach), at)); err != nil {
-			a.flash(err.Error(), true)
-			return a, nil
-		}
-		a.attach = append(a.attach, at)
-		a.flash("Attached clipboard image", false)
-		return a, nil
-
 	case tunnelOpenedMsg:
 		return a, a.onTunnelOpened(msg)
 
@@ -1198,26 +1064,6 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			cmds = append(cmds, dirCmd)
 		}
 		return a, tea.Batch(cmds...)
-
-	case pendingCancelledMsg:
-		return a, a.applyPendingCancelled(msg)
-
-	case shareMsg:
-		a.ov = nil
-		a.flash("Share link printed above", false)
-		line := Line{S("Published share link: ", SMuted), S(msg.url, linked(SAgent.Underline(true), msg.url))}.Paint(nil, 0)
-		return a, a.sb.queuePrint([]string{"", line})
-
-	case publicationsLoadedMsg:
-		if msg.err != nil {
-			a.flash(msg.err.Error(), true)
-			if lo, ok := a.ov.(*listOverlay); ok {
-				lo.loading = ""
-			}
-			return a, nil
-		}
-		a.refreshListOverlay(ovPublications, func(*listOverlay) *listOverlay { return a.buildPublicationsOverlay(msg.sessionID, msg.pubs) })
-		return a, nil
 
 	case doneMsg:
 		if lo, ok := a.ov.(*listOverlay); ok {
@@ -1274,9 +1120,6 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if msg.reloadProjects {
 			cmds = append(cmds, a.loadProjects())
-		}
-		if msg.reloadBilling {
-			cmds = append(cmds, a.loadBilling())
 		}
 		if msg.reloadReposFor != "" {
 			cmds = append(cmds, a.loadSessionRepos(msg.reloadReposFor))
@@ -1438,7 +1281,24 @@ func (a *app) handleKey(k tea.KeyPressMsg) tea.Cmd {
 	case "ctrl+v":
 		return func() tea.Msg {
 			data, err := clipboardImage()
-			return clipboardMsg{data, err}
+			return effectMsg(func(a *app) tea.Cmd {
+				if err != nil {
+					a.flash(err.Error(), true)
+					return nil
+				}
+				at := attachment{
+					Name:      fmt.Sprintf("clipboard-%s.png", time.Now().Format("150405")),
+					Data:      data,
+					MediaType: "image/png",
+				}
+				if err := sessionutil.ValidateAttachments(append(slices.Clone(a.attach), at)); err != nil {
+					a.flash(err.Error(), true)
+					return nil
+				}
+				a.attach = append(a.attach, at)
+				a.flash("Attached clipboard image", false)
+				return nil
+			})
 		}
 	case "backspace":
 		if a.comp.Value() == "" && len(a.attach) > 0 {
@@ -1638,25 +1498,13 @@ func (a *app) pasteIntoOverlay(content string) {
 		ov.filter.Insert(singleLinePaste(content))
 		ov.sel = 0
 		ov.selID = ""
-	case *newSessionOverlay:
-		if !ov.editingText {
-			return
-		}
-		switch {
-		case ov.editCustom:
-			ov.customModel.Insert(singleLinePaste(content))
-		case ov.field == 5:
-			ov.name.Insert(singleLinePaste(content))
-		case ov.field == 7:
-			ov.prompt.Insert(content)
-		}
-	case *modelOverlay:
-		if ov.editCustom {
-			ov.custom.Insert(singleLinePaste(content))
-		}
 	case *listOverlay:
 		if ov.input != nil {
-			ov.input.editor.Insert(singleLinePaste(content))
+			if ov.input.multiline {
+				ov.input.editor.Insert(content)
+			} else {
+				ov.input.editor.Insert(singleLinePaste(content))
+			}
 		}
 	}
 }
@@ -2104,55 +1952,6 @@ func (a *app) loadEnv(owner api.EnvironmentOwner) tea.Cmd {
 	}, func(v *wire.EnvironmentView, err error) tea.Msg {
 		return envLoadedMsg{key: key, view: v, err: err}
 	})
-}
-
-func (a *app) loadUsage() tea.Cmd {
-	days := a.usageDays
-	tz := sessionutil.TimeZone()
-	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		rep, err := a.api.Usage(ctx, days, tz)
-		if err != nil {
-			return usageMsg{err: err}
-		}
-		ws, err := a.api.WorkspaceUsage(ctx, days, tz)
-		if err != nil {
-			return usageMsg{err: err}
-		}
-		bal, _ := a.api.Billing(ctx)
-		return usageMsg{report: rep, workspace: ws, balance: bal}
-	}
-}
-
-func (a *app) loadBilling() tea.Cmd {
-	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		bal, err := a.api.Billing(ctx)
-		if err != nil {
-			return billingMsg{err: err}
-		}
-		hist, _ := a.api.BillingHistory(ctx, "")
-		var entries []wire.BillingEntry
-		if hist != nil {
-			entries = hist.Entries
-		}
-		return billingMsg{balance: bal, history: entries}
-	}
-}
-
-func (a *app) loadAccountInfo() tea.Cmd {
-	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		gh, err := a.api.GitHub(ctx)
-		if err != nil {
-			return accountInfoMsg{err: err}
-		}
-		id, _ := a.api.GitSettings(ctx)
-		return accountInfoMsg{github: gh, identity: id}
-	}
 }
 
 func (a *app) notifyBackgroundTransitions(prevByID map[string]wire.Session) {

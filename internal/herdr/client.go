@@ -218,12 +218,52 @@ func (c *Client) RunInPane(ctx context.Context, paneID, command string) error {
 }
 
 func (c *Client) TagPane(ctx context.Context, paneID, sessionID, projectID string) error {
-	args := []string{"pane", "report-metadata", paneID, "--source", "barad", "--token", "barad_session_id=" + sessionID}
+	return c.ReportPaneMetadata(ctx, paneID, sessionID, projectID, "")
+}
+
+func (c *Client) ReportPaneMetadata(ctx context.Context, paneID, sessionID, projectID, displayAgent string) error {
+	args := []string{"pane", "report-metadata", paneID, "--source", "barad"}
+	if displayAgent != "" {
+		args = append(args, "--display-agent", displayAgent)
+	}
+	args = append(args, "--token", "barad_session_id="+sessionID)
 	if projectID != "" {
 		args = append(args, "--token", "barad_project_id="+projectID)
 	}
 	args = append(args, "--seq", c.nextSeq())
 	_, err := c.run(ctx, args...)
+	return err
+}
+
+func (c *Client) ClearPaneMetadata(ctx context.Context, paneID string) error {
+	_, err := c.run(ctx, "pane", "report-metadata", paneID, "--source", "barad",
+		"--clear-display-agent", "--clear-token", "barad_session_id", "--clear-token", "barad_project_id",
+		"--seq", c.nextSeq())
+	return err
+}
+
+func (c *Client) ReportAgent(ctx context.Context, paneID, agent, state, sessionID, message string, resumeArgs []string) error {
+	args := []string{
+		"pane", "report-agent", paneID,
+		"--source", "barad",
+		"--agent", agent,
+		"--state", state,
+		"--seq", c.nextSeq(),
+		"--agent-session-id", sessionID,
+	}
+	if message != "" {
+		args = append(args, "--message", message)
+	}
+	if len(resumeArgs) > 0 {
+		args = append(args, "--")
+		args = append(args, resumeArgs...)
+	}
+	_, err := c.run(ctx, args...)
+	return err
+}
+
+func (c *Client) ReleaseAgent(ctx context.Context, paneID, agent string) error {
+	_, err := c.run(ctx, "pane", "release-agent", paneID, "--source", "barad", "--agent", agent, "--seq", c.nextSeq())
 	return err
 }
 

@@ -152,11 +152,13 @@ func sanitizeLabel(raw, fallback string) string {
 	return sessionutil.SanitizeLabel(raw, fallback, maxLabelBytes)
 }
 
-func spaceLabel(s wire.Session) string {
+// SpaceLabel returns the Herdr workspace label for a Barad session.
+func SpaceLabel(s wire.Session) string {
 	return "☁  " + sessionLabel(s)
 }
 
-func tabLabel(s wire.Session) string {
+// TabLabel returns the Herdr tab label for a Barad session.
+func TabLabel(s wire.Session) string {
 	if h := strings.TrimSpace(s.HarnessID()); h != "" {
 		return sanitizeLabel(h, "barad")
 	}
@@ -197,8 +199,8 @@ func OpenSession(ctx context.Context, hc *Client, sess wire.Session, focus bool)
 		return err
 	}
 	pid := sessionutil.ProjectOf(sess)
-	wsLabel := spaceLabel(sess)
-	tLabel := tabLabel(sess)
+	wsLabel := SpaceLabel(sess)
+	tLabel := TabLabel(sess)
 
 	// 1. Existing open pane for this session -> reconcile labels & focus.
 	if existing, ok := findSessionPane(snap, sess.SessionID); ok {

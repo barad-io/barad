@@ -17,6 +17,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	jinn "usejinn.com/go"
 )
 
 // Endpoints is where the client talks to: production, unless BARAD_API_URL
@@ -58,7 +60,7 @@ type Client struct {
 	refreshMu sync.Mutex // one token exchange at a time
 
 	filesMu sync.Mutex
-	files   map[string]*filesSession
+	files   map[string]*jinn.FilesClient
 }
 
 // ErrSignedOut means there are no usable credentials; run `barad login`.
