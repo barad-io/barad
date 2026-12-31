@@ -219,7 +219,7 @@ func (r *mdRenderer) table(n *east.Table, width int) []Line {
 				if li < len(wrapped[i]) {
 					cell = wrapped[i][li]
 				}
-				l = append(l, S(cell.Paint(nil, widths[i]), lipgloss.NewStyle()))
+				l = append(l, PS(cell.Paint(nil, widths[i])))
 			}
 			out = append(out, l)
 		}
@@ -411,13 +411,13 @@ func wrapCodeLine(line Line, width int) []Line {
 				if head == "" {
 					break
 				}
-				cur = append(cur, Seg{head, seg.Style})
+				cur = append(cur, S(head, seg.Style))
 				flush()
 				tok = tok[len(head):]
 				w = ansi.StringWidth(tok)
 			}
 			if tok != "" {
-				cur = append(cur, Seg{tok, seg.Style})
+				cur = append(cur, S(tok, seg.Style))
 				curW += w
 			}
 		}

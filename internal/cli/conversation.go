@@ -122,7 +122,11 @@ var sessionsLog = command{
 				return fmt.Errorf("%s has not replied yet", sessionName(s))
 			}
 			if !c.asJSON {
-				_, err := fmt.Fprintln(c.out, msgs[0].Text)
+				outText := msgs[0].Text
+				if _, tty := c.terminal(); tty {
+					outText = tui.SanitizeTerminalText(outText)
+				}
+				_, err := fmt.Fprintln(c.out, outText)
 				return err
 			}
 		}
@@ -189,7 +193,11 @@ func (c *call) print(msgs []tui.Message) {
 			head += fmt.Sprintf("  ·  %s", count(m.Steps, "step"))
 		}
 		fmt.Fprintln(c.out, head)
-		for _, line := range strings.Split(strings.TrimRight(m.Text, "\n"), "\n") {
+		text := m.Text
+		if _, tty := c.terminal(); tty {
+			text = tui.SanitizeTerminalText(text)
+		}
+		for _, line := range strings.Split(strings.TrimRight(text, "\n"), "\n") {
 			fmt.Fprintln(c.out, "  "+line)
 		}
 	}

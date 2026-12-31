@@ -817,6 +817,14 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			a.updatePrefs(func(p *prefs.Prefs) { p.Read([]wire.Session{s}) })
 		}
 		var cmds []tea.Cmd
+		for _, key := range a.conv.takePrunedKeys() {
+			if a.sb.committed[key] {
+				if resetCmd := a.sb.scheduleReset(a.conv.id, a.inAltScreen()); resetCmd != nil {
+					cmds = append(cmds, resetCmd)
+				}
+				break
+			}
+		}
 		if !more && !a.sb.headerPrinted && !a.conv.backfilling {
 			if bf := a.maybeAutoBackfill(); bf != nil {
 				cmds = append(cmds, bf)

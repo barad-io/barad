@@ -39,9 +39,10 @@ type conversation struct {
 	retryNotice       string
 	retryTurnID       string
 
-	blks    []scrollBlock
-	derived bool
-	ver     uint64
+	blks       []scrollBlock
+	derived    bool
+	ver        uint64
+	prunedKeys []string
 }
 
 func (c *conversation) changed() {
@@ -93,7 +94,7 @@ func (c *conversation) applySync(d *api.Sync) bool {
 	}
 	c.applyEvents(d.Events)
 	c.merge(d.Items)
-	c.pruneRegatedUserItems(d.PendingMessages)
+	c.prunedKeys = append(c.prunedKeys, c.pruneRegatedUserItems(d.PendingMessages)...)
 	if !c.initialized {
 		c.before, c.hasOlder = d.TranscriptBeforeCursor, d.TranscriptHasOlder
 		if c.before == 0 && len(c.items) > 0 {
@@ -147,9 +148,11 @@ func (c *conversation) hasRequest(id string) bool {
 // pruneRegatedUserItems removes in-memory user items and empty turns that the
 // server atomically reverted back to pending inbox messages after a zero-output
 // auth_required failure, preventing duplicate prompts on Auth Gate recovery.
-func (c *conversation) pruneRegatedUserItems(pending []api.PendingMessage) {
+// It returns the scrollback block keys ("user:<seq>") of any removed items so
+// the TUI can reset primary scrollback if a pruned prompt was already committed.
+func (c *conversation) pruneRegatedUserItems(pending []api.PendingMessage) []string {
 	if len(pending) == 0 || len(c.items) == 0 {
-		return
+		return nil
 	}
 	pendingIDs := map[string]bool{}
 	for _, p := range pending {
@@ -158,9 +161,10 @@ func (c *conversation) pruneRegatedUserItems(pending []api.PendingMessage) {
 		}
 	}
 	if len(pendingIDs) == 0 {
-		return
+		return nil
 	}
 	regatedTurns := map[string]bool{}
+	var prunedKeys []string
 	var kept []wire.TranscriptItem
 	for _, it := range c.items {
 		if it.Kind == wire.ItemKindUser {
@@ -169,19 +173,27 @@ func (c *conversation) pruneRegatedUserItems(pending []api.PendingMessage) {
 				if it.TurnID != "" {
 					regatedTurns[it.TurnID] = true
 				}
+				prunedKeys = append(prunedKeys, fmt.Sprintf("user:%d", it.Sequence))
 				delete(c.read, it.Sequence)
 				continue
 			}
 		}
 		kept = append(kept, it)
 	}
-	if len(kept) == len(c.items) {
-		return
+	if len(prunedKeys) == 0 {
+		return nil
 	}
 	c.items = kept
 	for tid := range regatedTurns {
 		delete(c.turns, tid)
 	}
+	return prunedKeys
+}
+
+func (c *conversation) takePrunedKeys() []string {
+	keys := c.prunedKeys
+	c.prunedKeys = nil
+	return keys
 }
 
 func (c *conversation) applyEvents(events []wire.Event) {

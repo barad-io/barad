@@ -13,21 +13,66 @@ import (
 	"github.com/charmbracelet/x/ansi"
 )
 
-// Seg is a run of text in one style.
+// Seg is a run of text in one style. PreStyled is set only by trusted internal
+// renderers (such as pre-painted markdown table cells) whose contents have
+// already been sanitized.
 type Seg struct {
-	Text  string
-	Style lipgloss.Style
+	Text      string
+	Style     lipgloss.Style
+	PreStyled bool
 }
 
 // Line is one row of segments.
 type Line []Seg
 
-func S(text string, style lipgloss.Style) Seg { return Seg{text, style} }
+func S(text string, style lipgloss.Style) Seg { return Seg{Text: text, Style: style} }
+
+// PS wraps text already painted by a trusted internal renderer.
+func PS(text string) Seg { return Seg{Text: text, PreStyled: true} }
+
+// SanitizeTerminalText strips ANSI/OSC/DCS escape sequences and C0/C1 control
+// characters (preserving \n and \t) so untrusted remote text can never inject
+// terminal control sequences (OSC 52 clipboard writes, OSC 8 spoofed links,
+// cursor motion, or CR line overwrites) into the user's host terminal.
+func SanitizeTerminalText(s string) string {
+	if s == "" {
+		return ""
+	}
+	if strings.ContainsAny(s, "\x1b\x9b\x9d\x90\x98\x9e\x9f") {
+		s = ansi.Strip(s)
+	}
+	clean := true
+	for _, r := range s {
+		if r == '\r' || (r < 0x20 && r != '\n' && r != '\t') || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+			clean = false
+			break
+		}
+	}
+	if clean {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if r == '\r' || (r < 0x20 && r != '\n' && r != '\t') || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+func (s Seg) safeText() string {
+	if s.PreStyled {
+		return s.Text
+	}
+	return SanitizeTerminalText(s.Text)
+}
 
 func (l Line) Width() int {
 	w := 0
 	for _, s := range l {
-		w += ansi.StringWidth(s.Text)
+		w += ansi.StringWidth(s.safeText())
 	}
 	return w
 }
@@ -38,7 +83,7 @@ func (l Line) Paint(bg color.Color, width int) string {
 	var b strings.Builder
 	used := 0
 	for _, s := range l {
-		text := s.Text
+		text := s.safeText()
 		if width > 0 {
 			room := width - used
 			if room <= 0 {
@@ -49,7 +94,7 @@ func (l Line) Paint(bg color.Color, width int) string {
 			}
 		}
 		used += ansi.StringWidth(text)
-		if strings.Contains(text, "\x1b") {
+		if s.PreStyled {
 			b.WriteString(text)
 			continue
 		}
@@ -118,7 +163,7 @@ func Wrap(segs []Seg, width int) []Line {
 					room = width
 				}
 				if tw := ansi.StringWidth(txt); tw <= room {
-					cur = append(cur, Seg{txt, ws.Style})
+					cur = append(cur, Seg{Text: txt, Style: ws.Style, PreStyled: ws.PreStyled})
 					curW += tw
 					break
 				}
@@ -131,7 +176,7 @@ func Wrap(segs []Seg, width int) []Line {
 					_, sz := utf8.DecodeRuneInString(txt)
 					head = txt[:sz]
 				}
-				cur = append(cur, Seg{head, ws.Style})
+				cur = append(cur, Seg{Text: head, Style: ws.Style, PreStyled: ws.PreStyled})
 				curW += ansi.StringWidth(head)
 				txt = txt[len(head):]
 				if txt != "" {
@@ -143,7 +188,7 @@ func Wrap(segs []Seg, width int) []Line {
 	}
 
 	for _, s := range segs {
-		for pi, part := range strings.Split(s.Text, "\n") {
+		for pi, part := range strings.Split(s.safeText(), "\n") {
 			if pi > 0 {
 				emitWord()
 				flush()
@@ -158,11 +203,11 @@ func Wrap(segs []Seg, width int) []Line {
 						wrapFlush()
 						continue
 					}
-					cur = append(cur, Seg{" ", s.Style})
+					cur = append(cur, Seg{Text: " ", Style: s.Style})
 					curW++
 					continue
 				}
-				word = append(word, Seg{tok, s.Style})
+				word = append(word, Seg{Text: tok, Style: s.Style, PreStyled: s.PreStyled})
 				wordW += ansi.StringWidth(tok)
 			}
 		}
@@ -240,12 +285,13 @@ func highlightLine(l Line, bg color.Color, w int) Line {
 	out := make(Line, 0, len(l)+1)
 	used := 0
 	for _, seg := range l {
+		txt := seg.safeText()
 		st := seg.Style
 		if _, none := st.GetBackground().(lipgloss.NoColor); none && bg != nil {
 			st = st.Background(bg)
 		}
-		out = append(out, Seg{Text: seg.Text, Style: st})
-		used += ansi.StringWidth(seg.Text)
+		out = append(out, Seg{Text: txt, Style: st, PreStyled: seg.PreStyled})
+		used += ansi.StringWidth(txt)
 	}
 	if w > used {
 		st := lipgloss.NewStyle()
