@@ -184,7 +184,11 @@ func (c *call) table(value any, header []string, rows [][]string) error {
 	w := tabwriter.NewWriter(c.out, 0, 0, 3, ' ', 0)
 	fmt.Fprintln(w, strings.Join(header, "\t"))
 	for _, r := range rows {
-		fmt.Fprintln(w, strings.Join(r, "\t"))
+		safe := make([]string, len(r))
+		for i, cell := range r {
+			safe[i] = c.safeCell(cell)
+		}
+		fmt.Fprintln(w, strings.Join(safe, "\t"))
 	}
 	return w.Flush()
 }
@@ -201,8 +205,23 @@ func (c *call) say(value any, format string, args ...any) error {
 	if c.asJSON {
 		return c.json(value)
 	}
-	_, err := fmt.Fprintf(c.out, format+"\n", args...)
+	_, err := fmt.Fprintln(c.out, c.safeOut(fmt.Sprintf(format, args...)))
 	return err
+}
+
+func (c *call) safeOut(s string) string {
+	if _, tty := c.outTerminal(); tty {
+		return tui.SanitizeTerminalText(s)
+	}
+	return s
+}
+
+func (c *call) safeCell(s string) string {
+	if _, tty := c.outTerminal(); tty {
+		s = tui.SanitizeTerminalText(s)
+		s = strings.NewReplacer("\t", " ", "\r", " ", "\n", " ").Replace(s)
+	}
+	return s
 }
 
 // arg is the i-th positional argument, named for the error when it is missing.
@@ -222,7 +241,7 @@ func (c *call) confirm(question string) error {
 	if _, ok := c.terminal(); !ok {
 		return errors.New(question + " Run again with --yes to confirm.")
 	}
-	fmt.Fprint(c.out, question+" [y/N] ")
+	fmt.Fprint(c.out, c.safeOut(question)+" [y/N] ")
 	line, _ := bufio.NewReader(c.in).ReadString('\n')
 	if a := strings.ToLower(strings.TrimSpace(line)); a != "y" && a != "yes" {
 		return errors.New("nothing changed")

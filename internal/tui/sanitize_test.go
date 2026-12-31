@@ -10,6 +10,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/barad-io/barad/internal/api"
+	"github.com/barad-io/barad/internal/sessionutil"
 	"github.com/barad-io/barad/wire"
 	"github.com/charmbracelet/x/ansi"
 )
@@ -119,6 +120,7 @@ func TestOpenableRejectsControlsAndUnsafeSchemes(t *testing.T) {
 		"https://example.com\x1b]52;c;YmFk\x07",
 		"https://example.com/\nnewline",
 		"https://example.com/\u009b31m",
+		"https://example.com/\x9c\x9d52;c;YmFk\x9c",
 	} {
 		if openable(bad) {
 			t.Errorf("openable(%q) = true, want false", bad)
@@ -198,5 +200,28 @@ func TestWave5TUIHardeningAndUX(t *testing.T) {
 	a.notifyBackgroundTransitions(prev)
 	if a.toast != "" {
 		t.Fatalf("expected silent mode to suppress background toast, got %q", a.toast)
+	}
+
+	// 7. SanitizeLabel also sanitizes and bounds fallback.
+	if got := sessionutil.SanitizeLabel("   ", "bad\x1b]52;c;abc\x07fallback", 64); strings.Contains(got, "\x1b") || got != "bad ]52;c;abc fallback" {
+		t.Fatalf("SanitizeLabel fallback = %q", got)
+	}
+
+	// 8. wrapCodeLine strips ANSI before truncating and preserves every rune.
+	wrapped := wrapCodeLine(Line{S("\x1b[31mabcdef\x1b[0m", lipgloss.NewStyle())}, 5)
+	var joined strings.Builder
+	for _, l := range wrapped {
+		joined.WriteString(ansi.Strip(l.Paint(nil, 0)))
+	}
+	if joined.String() != "abcdef" {
+		t.Fatalf("wrapCodeLine corrupted ANSI text: got %q, want %q", joined.String(), "abcdef")
+	}
+
+	// 9. queuePrint during sbClearing queues without clobbering sbClearing/gen.
+	sb := newScrollbackState()
+	_ = sb.startClear("ses_1")
+	clearGen := sb.gen
+	if cmd := sb.queuePrint([]string{"deferred"}); cmd != nil || sb.phase != sbClearing || sb.gen != clearGen || len(sb.pending) != 1 {
+		t.Fatalf("queuePrint during sbClearing clobbered state: phase=%v gen=%d/%d pending=%v", sb.phase, sb.gen, clearGen, sb.pending)
 	}
 }

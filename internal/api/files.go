@@ -63,18 +63,18 @@ func (fc *filesConn) readLoop() {
 			}
 			fc.mu.Lock()
 			p := fc.pending[reqID]
-			if p != nil && (!p.stream || !resp.OK) {
-				delete(fc.pending, reqID)
-			}
-			fc.mu.Unlock()
-			if p != nil {
+			if p != nil && !fc.closed {
+				if !p.stream || !resp.OK {
+					delete(fc.pending, reqID)
+				}
 				select {
 				case p.respCh <- resp:
 				default:
 				}
-				if p.stream && !resp.OK && p.pipeW != nil {
-					_ = p.pipeW.CloseWithError(fileRPCError(resp))
-				}
+			}
+			fc.mu.Unlock()
+			if p != nil && p.stream && !resp.OK && p.pipeW != nil {
+				_ = p.pipeW.CloseWithError(fileRPCError(resp))
 			}
 		case jinn.FileFrameData:
 			if len(body) < 1 {
@@ -119,9 +119,11 @@ func (fc *filesConn) failAll(err error) {
 	fc.err = err
 	all := fc.pending
 	fc.pending = map[uint32]*filePending{}
-	fc.mu.Unlock()
 	for _, p := range all {
 		close(p.respCh)
+	}
+	fc.mu.Unlock()
+	for _, p := range all {
 		if p.pipeW != nil {
 			_ = p.pipeW.CloseWithError(err)
 		}
@@ -170,7 +172,7 @@ func (fc *filesConn) startReq(req jinn.FileRPCRequest, stream bool) (uint32, *fi
 	copy(frame[4:], raw)
 	if err := fc.pipe.Send(jinn.FileFrameReq, frame); err != nil {
 		fc.removePending(id)
-		fc.failAll(err)
+		fc.close()
 		if pr != nil {
 			_ = pr.Close()
 		}
@@ -410,7 +412,7 @@ func (c *Client) WriteFile(ctx context.Context, sessionID, absPath string, body 
 				eof := errors.Is(rerr, io.EOF)
 				if serr := fc.sendData(id, eof, buf[:n]); serr != nil {
 					sendErr = serr
-					fc.failAll(serr)
+					fc.close()
 					break
 				}
 				if eof {
@@ -421,7 +423,7 @@ func (c *Client) WriteFile(ctx context.Context, sessionID, absPath string, body 
 				if errors.Is(rerr, io.EOF) {
 					if serr := fc.sendData(id, true, nil); serr != nil {
 						sendErr = serr
-						fc.failAll(serr)
+						fc.close()
 					}
 					break
 				}

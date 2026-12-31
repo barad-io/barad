@@ -12,8 +12,11 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/term"
+
 	"github.com/barad-io/barad/internal/sessionutil"
 	"github.com/barad-io/barad/internal/shell"
+	"github.com/barad-io/barad/internal/tui"
 	"github.com/barad-io/barad/internal/tunnel"
 	"github.com/barad-io/barad/wire"
 )
@@ -99,7 +102,11 @@ var tunnelCommand = command{
 		sess := tunnel.New(pipe, tunnel.Options{
 			OnStreamError: func(port uint16, err error) {
 				if !c.asJSON {
-					fmt.Fprintf(os.Stderr, "tunnel :%d: %v\n", port, err)
+					msg := err.Error()
+					if term.IsTerminal(int(os.Stderr.Fd())) {
+						msg = tui.SanitizeTerminalText(msg)
+					}
+					fmt.Fprintf(os.Stderr, "tunnel :%d: %s\n", port, msg)
 				}
 			},
 		})
@@ -125,7 +132,7 @@ var tunnelCommand = command{
 			if label == "" {
 				label = s.SessionID
 			}
-			fmt.Fprintf(c.out, "Tunneling %s:\n", label)
+			fmt.Fprintf(c.out, "Tunneling %s:\n", c.safeOut(label))
 			for _, f := range forwards {
 				fmt.Fprintf(c.out, "  %s -> vm:%d\n", f.LocalAddr(), f.RemotePort)
 			}

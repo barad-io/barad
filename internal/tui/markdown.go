@@ -393,7 +393,7 @@ func wrapCodeLine(line Line, width int) []Line {
 		cur, curW = nil, 0
 	}
 	for _, seg := range line {
-		for _, tok := range splitKeepSpaces(seg.Text) {
+		for _, tok := range splitKeepSpaces(seg.safeText()) {
 			w := ansi.StringWidth(tok)
 			// Preserve leading indentation on the first line; drop only spaces
 			// that fall right at a soft-wrap break on continuation lines.
@@ -413,6 +413,10 @@ func wrapCodeLine(line Line, width int) []Line {
 				}
 				cur = append(cur, S(head, seg.Style))
 				flush()
+				if len(head) >= len(tok) {
+					tok = ""
+					break
+				}
 				tok = tok[len(head):]
 				w = ansi.StringWidth(tok)
 			}

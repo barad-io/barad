@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -288,9 +289,10 @@ type (
 		openOverlay bool
 	}
 	filePreviewMsg struct {
-		path    string
-		content string
-		err     error
+		sessionID string
+		path      string
+		content   string
+		err       error
 	}
 	usageMsg struct {
 		report    *wire.UsageReport
@@ -584,9 +586,13 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, a.sb.scheduleReset(a.conv.id, a.inAltScreen())
 
 	case tea.BackgroundColorMsg:
+		prevTheme := activeTheme
 		light := !msg.IsDark()
 		a.terminalLight = &light
 		applyTheme(resolveTheme(a.prefs.Theme, a.terminalLight))
+		if activeTheme != prevTheme && a.conv != nil && a.conv.initialized {
+			return a, a.sb.scheduleReset(a.conv.id, a.inAltScreen())
+		}
 		return a, nil
 
 	case tickMsg:
@@ -604,7 +610,7 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// Wall-clock fallback sync/list poll while turn active, background tasks running, or waking.
 		if a.conv != nil && !a.conv.syncing && (a.lastSyncPoll.IsZero() || a.now.Sub(a.lastSyncPoll) >= syncPollInterval) {
 			s := a.conv.session
-			if s.CurrentTurnID != "" || s.HasBackgroundTasks() || s.MachineStatus == wire.MachineStatusHydrating || s.PendingTurn || len(a.conv.pending) > 0 {
+			if s.CurrentTurnID != "" || s.HasBackgroundTasks() || s.MachineStatus == wire.MachineStatusHydrating || s.PendingTurn || len(a.conv.pending) > 0 || len(a.conv.sending) > 0 {
 				a.lastSyncPoll = a.now
 				cmds = append(cmds, a.syncConv(a.conv))
 			}
@@ -640,7 +646,15 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			sid = a.conv.id
 		}
 		if a.sb.onCleared(msg, sid) {
-			return a, a.flushCommitted()
+			if cmd := a.flushCommitted(); cmd != nil {
+				return a, cmd
+			}
+			if len(a.sb.pending) > 0 && !a.inAltScreen() {
+				if a.sb.lastViewLines <= 1 {
+					return a, a.sb.drain()
+				}
+				return a, a.sb.startShrink()
+			}
 		}
 		return a, nil
 
@@ -1088,18 +1102,18 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, nil
 
 	case filePreviewMsg:
-		if lo, ok := a.ov.(*listOverlay); ok {
-			lo.loading = ""
+		lo, ok := a.ov.(*listOverlay)
+		if !ok || lo.kind != ovFiles || a.conv == nil || (msg.sessionID != "" && a.conv.id != msg.sessionID) {
+			return a, nil
 		}
+		lo.loading = ""
 		if msg.err != nil {
 			a.flash(msg.err.Error(), true)
 			return a, nil
 		}
-		if lo, ok := a.ov.(*listOverlay); ok {
-			lo.viewer = &textViewer{
-				title: "File · " + msg.path,
-				lines: codeLines(msg.content, msg.path[max(0, strings.LastIndex(msg.path, ".")):], max(30, a.w-4)),
-			}
+		lo.viewer = &textViewer{
+			title: "File · " + msg.path,
+			lines: codeLines(msg.content, filepath.Ext(msg.path), max(30, a.w-4)),
 		}
 		return a, nil
 
@@ -1133,7 +1147,7 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return a, nil
 		}
 		at := attachment{
-			Name:      fmt.Sprintf("clipboard-%s.png", a.now.Format("150405")),
+			Name:      fmt.Sprintf("clipboard-%s.png", time.Now().Format("150405")),
 			Data:      msg.data,
 			MediaType: "image/png",
 		}
@@ -1233,6 +1247,11 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 						p.SetDraft(sid, "")
 					})
 				}
+				if at := a.tunnels[sid]; at != nil {
+					delete(a.tunnels, sid)
+					at.sess.Close()
+				}
+				cmds = append(cmds, a.closeFilesCmd(sid))
 			}
 			a.conv = nil
 			a.comp.Reset()
@@ -1806,6 +1825,9 @@ func (a *app) attachSession(s wire.Session) tea.Cmd {
 		}
 	})
 	cmds := []tea.Cmd{a.syncConv(a.conv), a.emitStatus(), a.resume.emit(a.conv), a.chrome.sync(a.conv)}
+	if prevID != "" {
+		cmds = append(cmds, a.closeFilesCmd(prevID))
+	}
 	if prevID == "" && !a.sb.headerPrinted && !a.inAltScreen() && !a.sb.wasAlt {
 		// Fresh direct launch (`barad <id>`): skip the premature clear + 35ms tick
 		// and let the initial writeScrollbackRaw perform one single atomic clear+write.
@@ -2172,6 +2194,20 @@ func (a *app) notifyBackgroundTransitions(prevByID map[string]wire.Session) {
 	}
 }
 
+func (a *app) closeFilesCmd(sessionID string) tea.Cmd {
+	if sessionID == "" {
+		return nil
+	}
+	apiClient := a.api
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		apiClient.CloseFiles(ctx, sessionID)
+		return nil
+	}
+}
+
 func (a *app) flash(msg string, bad bool) {
+	a.now = time.Now()
 	a.toast, a.toastBad, a.toastAt = msg, bad, a.now
 }

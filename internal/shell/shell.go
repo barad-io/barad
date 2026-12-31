@@ -133,6 +133,7 @@ func RunInit(ctx context.Context, client *api.Client, sessionID string, in *os.F
 	}
 	keysDone := make(chan struct{})
 	defer func() {
+		_ = pipe.Close()
 		if keys.Cancel() {
 			<-keysDone
 		}
@@ -248,17 +249,28 @@ func RunCommand(ctx context.Context, client *api.Client, sessionID string, cmdAr
 			return nil
 		}
 		sent = true
-		return pipe.Send(FrameInput, []byte(script))
+		data := []byte(script)
+		for first := true; first || len(data) > 0; first = false {
+			n := min(len(data), maxFrameData)
+			if err := pipe.Send(FrameInput, data[:n]); err != nil {
+				return err
+			}
+			data = data[n:]
+		}
+		return nil
 	}
 
 	var buf bytes.Buffer
 	exitCode := 0
+	sawExit := false
+	var recvErr error
 	for {
 		kind, data, err := pipe.Recv()
 		if err != nil {
 			if ctx.Err() != nil {
 				return 0, ctx.Err()
 			}
+			recvErr = err
 			break
 		}
 		switch kind {
@@ -270,6 +282,7 @@ func RunCommand(ctx context.Context, client *api.Client, sessionID string, cmdAr
 			}
 			buf.Write(data)
 		case FrameExit:
+			sawExit = true
 			if len(data) >= 4 {
 				exitCode = int(int32(binary.BigEndian.Uint32(data)))
 			}
@@ -283,7 +296,9 @@ done:
 	raw = strings.ReplaceAll(raw, "\r", "")
 	if idx := strings.LastIndex(raw, beginMark+"\n"); idx >= 0 {
 		body := raw[idx+len(beginMark)+1:]
+		sawEnd := false
 		if endIdx := strings.LastIndex(body, "\n"+endMark); endIdx >= 0 {
+			sawEnd = true
 			tail := body[endIdx+1+len(endMark):]
 			if nl := strings.IndexByte(tail, '\n'); nl >= 0 {
 				tail = tail[:nl]
@@ -293,6 +308,7 @@ done:
 			}
 			body = body[:endIdx]
 		} else if endIdx := strings.LastIndex(body, endMark); endIdx >= 0 {
+			sawEnd = true
 			body = body[:endIdx]
 		}
 		if body != "" {
@@ -301,7 +317,13 @@ done:
 			}
 			_, _ = io.WriteString(out, body)
 		}
+		if recvErr != nil && !sawExit && !sawEnd {
+			return 0, errors.New("the terminal disconnected")
+		}
 		return exitCode, nil
+	}
+	if recvErr != nil && !sawExit {
+		return 0, errors.New("the terminal disconnected")
 	}
 	// Fallback (e.g. simple mock relay that doesn't execute sh): print raw output.
 	if trimmed := strings.TrimSpace(raw); trimmed != "" {
@@ -343,21 +365,19 @@ func (c *Command) Run() error {
 	_, _ = io.WriteString(c.out, "\x1b[?1049h\x1b[2J\x1b[H")
 	defer io.WriteString(c.out, "\x1b[?1049l")
 	ctx := context.Background()
-	name := c.Session.Name
-	if name == "" {
-		name = c.Session.SessionID
-	}
+	name := sessionutil.SanitizeLabel(c.Session.Name, c.Session.SessionID, 128)
 	isLogin := c.AgentID != "" || strings.TrimSpace(c.LoginCommand) != ""
 	if isLogin {
 		agentID := c.AgentID
 		if agentID == "" {
 			agentID = c.Session.HarnessID()
 		}
+		safeAgent := sessionutil.SanitizeLabel(agentID, "agent", 64)
 		loginCmd := strings.TrimSpace(c.LoginCommand)
 		if loginCmd == "" {
 			loginCmd = DefaultLoginCommand(agentID)
 		}
-		fmt.Fprintf(c.out, "Signing in to %s for %s…\r\n\r\n", agentID, name)
+		fmt.Fprintf(c.out, "Signing in to %s for %s…\r\n\r\n", safeAgent, name)
 		if err := Wake(ctx, c.Client, c.Session, c.out); err != nil {
 			return err
 		}

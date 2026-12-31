@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/barad-io/barad/internal/sessionutil"
 	"github.com/barad-io/barad/wire"
@@ -171,11 +172,26 @@ func findSessionPane(snap Snapshot, sessionID string) (Pane, bool) {
 	return Pane{}, false
 }
 
+func validSessionIDArg(s string) bool {
+	if s == "" || strings.HasPrefix(s, "-") || !utf8.ValidString(s) {
+		return false
+	}
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+			return false
+		}
+	}
+	return true
+}
+
 // OpenSession maps each Barad cloud VM session 1:1 to its own Herdr workspace
 // (space), mirroring Herdr's per-worktree isolation model. If the session is
 // already open, it reconciles the space/tab labels and focuses it; otherwise
 // it creates a dedicated space labeled "☁ <session>" and runs `barad --single`.
 func OpenSession(ctx context.Context, hc *Client, sess wire.Session, focus bool) error {
+	if !validSessionIDArg(sess.SessionID) {
+		return fmt.Errorf("invalid Barad session id %q", sess.SessionID)
+	}
 	snap, err := hc.Snapshot(ctx)
 	if err != nil {
 		return err
@@ -233,6 +249,9 @@ func OpenShell(ctx context.Context, hc *Client, paneID, sessionID, direction str
 
 // OpenAgentLogin splits the target pane right and runs `barad login-agent <sessionID>`.
 func OpenAgentLogin(ctx context.Context, hc *Client, paneID, sessionID string) error {
+	if !validSessionIDArg(sessionID) {
+		return fmt.Errorf("invalid Barad session id %q", sessionID)
+	}
 	splitPane, err := hc.SplitPane(ctx, paneID, "right")
 	if err != nil {
 		return err

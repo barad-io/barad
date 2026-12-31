@@ -337,7 +337,7 @@ func linked(st lipgloss.Style, address string) lipgloss.Style {
 }
 
 func openable(address string) bool {
-	if address == "" {
+	if address == "" || !utf8.ValidString(address) {
 		return false
 	}
 	for _, r := range address {

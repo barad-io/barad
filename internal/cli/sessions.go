@@ -69,7 +69,7 @@ var sessionsList = command{
 		list := []wire.Session{}
 		for _, s := range all {
 			switch {
-			case s.MachineStatus == wire.MachineStatusDeleting, s.ArchivedAt.IsZero() == archived:
+			case s.MachineStatus == wire.MachineStatusDeleting, sessionutil.IsArchived(s) != archived:
 			case only != "" && sessionutil.ProjectOf(s) != only:
 			case c.flag("unread") && !api.Unread(s, read[s.SessionID]):
 			default:
@@ -162,7 +162,7 @@ var sessionsShow = command{
 		} else if s.AgentAuthMethod != "" {
 			auth = "authenticated (" + s.AgentAuthMethod + ")"
 		}
-		fmt.Fprintf(c.out, "%s  (%s)\n\n", sessionName(s), s.SessionID)
+		fmt.Fprintf(c.out, "%s  (%s)\n\n", c.safeOut(sessionName(s)), c.safeOut(s.SessionID))
 		state := api.StandingOf(s, c.reviewed([]wire.Session{s})[s.SessionID], false).Word
 		if !s.ArchivedAt.IsZero() {
 			state += " " + ago(s.ArchivedAt)
@@ -173,7 +173,7 @@ var sessionsShow = command{
 			{"repositories", repo}, {"environment", describeEnv(env.Variables)},
 			{"created", s.CreatedAt.Local().Format("2 Jan 2006 15:04")}, {"active", ago(sessionutil.Activity(s))},
 		} {
-			fmt.Fprintf(c.out, "  %-13s %s\n", kv[0], kv[1])
+			fmt.Fprintf(c.out, "  %-13s %s\n", kv[0], c.safeOut(kv[1]))
 		}
 		return nil
 	},

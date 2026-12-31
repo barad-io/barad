@@ -57,7 +57,7 @@ var sessionsRead = command{
 				only = p.ProjectID
 			}
 			for _, s := range all {
-				if s.ArchivedAt.IsZero() && api.Unread(s, read[s.SessionID]) && (only == "" || sessionutil.ProjectOf(s) == only) {
+				if !sessionutil.IsArchived(s) && api.Unread(s, read[s.SessionID]) && (only == "" || sessionutil.ProjectOf(s) == only) {
 					marked = append(marked, s)
 				}
 			}
@@ -118,14 +118,20 @@ var sessionsLog = command{
 			if len(msgs) == 0 {
 				return fmt.Errorf("%s has not replied yet", sessionName(s))
 			}
-			if !c.asJSON {
-				outText := msgs[0].Text
-				if _, tty := c.outTerminal(); tty {
-					outText = tui.SanitizeTerminalText(outText)
-				}
-				_, err := fmt.Fprintln(c.out, outText)
+			if _, err := prefs.Update(func(p *prefs.Prefs) { p.Read([]wire.Session{s}) }); err != nil {
 				return err
 			}
+			if !c.asJSON {
+				parts := make([]string, 0, len(msgs))
+				for _, m := range msgs {
+					if m.Text != "" {
+						parts = append(parts, m.Text)
+					}
+				}
+				_, err := fmt.Fprintln(c.out, c.safeOut(strings.Join(parts, "\n\n")))
+				return err
+			}
+			return c.json(msgs)
 		}
 		if _, err := prefs.Update(func(p *prefs.Prefs) { p.Read([]wire.Session{s}) }); err != nil {
 			return err
@@ -261,7 +267,7 @@ var send = command{
 // prints its reply. A turn that failed is an error.
 func (c *call) waitForReply(s wire.Session, before string) error {
 	if _, ok := c.outTerminal(); ok && !c.asJSON {
-		fmt.Fprintf(c.out, "Waiting for %s to reply… (Ctrl+C stops waiting; the agent carries on)\n\n", sessionName(s))
+		fmt.Fprintf(c.out, "Waiting for %s to reply… (Ctrl+C stops waiting; the agent carries on)\n\n", c.safeOut(sessionName(s)))
 	}
 	for {
 		select {
@@ -273,28 +279,48 @@ func (c *call) waitForReply(s wire.Session, before string) error {
 		if err != nil {
 			return err
 		}
-		for _, now := range all {
-			if now.SessionID != s.SessionID || now.LatestTerminalTurnID == before || now.CurrentTurnID != "" || now.PendingTurn {
-				continue
+		var (
+			now   wire.Session
+			found bool
+		)
+		for _, item := range all {
+			if item.SessionID == s.SessionID {
+				now, found = item, true
+				break
 			}
-			msgs, err := c.conversation(s.SessionID, false)
-			if err != nil {
-				return err
-			}
-			if _, err := prefs.Update(func(p *prefs.Prefs) { p.Read([]wire.Session{now}) }); err != nil {
-				return err
-			}
-			reply := lastReply(msgs)
-			if c.asJSON {
-				err = c.json(reply)
-			} else {
-				c.print(reply)
-			}
-			if err == nil && now.LatestTerminalTurnStatus == wire.TurnStatusFailed {
-				err = fmt.Errorf("%s's turn failed", sessionName(s))
-			}
+		}
+		if !found || now.MachineStatus == wire.MachineStatusDeleting {
+			return fmt.Errorf("%s was deleted", sessionName(s))
+		}
+		if sessionutil.IsArchived(now) {
+			return fmt.Errorf("%s was archived", sessionName(s))
+		}
+		if now.MachineStatus == wire.MachineStatusBroken {
+			return fmt.Errorf("%s's workspace machine is broken", sessionName(s))
+		}
+		if now.AuthRequired() && now.CurrentTurnID == "" {
+			return fmt.Errorf("%s requires harness sign-in (run `barad login-agent %s`)", sessionName(s), s.SessionID)
+		}
+		if now.LatestTerminalTurnID == before || now.CurrentTurnID != "" || now.PendingTurn {
+			continue
+		}
+		msgs, err := c.conversation(s.SessionID, false)
+		if err != nil {
 			return err
 		}
+		if _, err := prefs.Update(func(p *prefs.Prefs) { p.Read([]wire.Session{now}) }); err != nil {
+			return err
+		}
+		reply := lastReply(msgs)
+		if c.asJSON {
+			err = c.json(reply)
+		} else {
+			c.print(reply)
+		}
+		if err == nil && now.LatestTerminalTurnStatus == wire.TurnStatusFailed {
+			err = fmt.Errorf("%s's turn failed", sessionName(s))
+		}
+		return err
 	}
 }
 

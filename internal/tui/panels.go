@@ -737,7 +737,7 @@ func (a *app) buildFilesOverlay(sessionID, dir string, entries []wire.FileEntry)
 					}
 					return string(data), nil
 				}, func(content string, err error) tea.Msg {
-					return filePreviewMsg{path: full, content: content, err: err}
+					return filePreviewMsg{sessionID: sessionID, path: full, content: content, err: err}
 				})
 			}})
 		}
@@ -1124,11 +1124,15 @@ func (a *app) buildAccountOverlay() *listOverlay {
 		},
 		items: []listItem{
 			{label: "Theme", value: a.prefs.Theme + " (" + activeTheme + ")", run: func(a *app) tea.Cmd {
+				prevTheme := activeTheme
 				i := slices.Index(Themes, a.prefs.Theme)
 				next := Themes[(i+1)%len(Themes)]
 				a.updatePrefs(func(p *prefs.Prefs) { p.Theme = next })
 				applyTheme(resolveTheme(a.prefs.Theme, a.terminalLight))
 				a.refreshListOverlay(ovAccount, func(*listOverlay) *listOverlay { return a.buildAccountOverlay() })
+				if activeTheme != prevTheme && a.conv != nil && a.conv.initialized {
+					return a.sb.scheduleReset(a.conv.id, a.inAltScreen())
+				}
 				return nil
 			}},
 			{label: "Composer Enter key", value: enterMode, run: func(a *app) tea.Cmd {

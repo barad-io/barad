@@ -25,6 +25,8 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/term"
+
 	"github.com/barad-io/barad/internal/api"
 	"github.com/barad-io/barad/internal/cli"
 	"github.com/barad-io/barad/internal/herdr"
@@ -39,7 +41,11 @@ func main() {
 	if err := run(os.Args[1:]); err != nil {
 		code, say := cli.ExitCode(err)
 		if say {
-			fmt.Fprintln(os.Stderr, "barad:", err)
+			msg := err.Error()
+			if term.IsTerminal(int(os.Stderr.Fd())) {
+				msg = tui.SanitizeTerminalText(msg)
+			}
+			fmt.Fprintln(os.Stderr, "barad:", msg)
 		}
 		os.Exit(code)
 	}

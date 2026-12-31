@@ -150,10 +150,14 @@ func (r *herdrReporter) buildState(c *conversation, projectName string, ps ansi.
 	switch ps.State {
 	case ansi.ProgramStateWorking:
 		state = "working"
-		msg = strings.TrimSpace(ps.Message)
+		if m := strings.TrimSpace(ps.Message); m != "" {
+			msg = sessionutil.SanitizeLabel(m, "Working", 256)
+		}
 	case ansi.ProgramStateBlocked, ansi.ProgramStateError:
 		state = "blocked"
-		msg = strings.TrimSpace(ps.Message)
+		if m := strings.TrimSpace(ps.Message); m != "" {
+			msg = sessionutil.SanitizeLabel(m, "Blocked", 256)
+		}
 	default:
 		state = "idle"
 	}

@@ -170,7 +170,7 @@ func (sb *scrollbackState) queuePrint(lines []string) tea.Cmd {
 		return writeScrollbackRaw(lines, clearFirst)
 	}
 	sb.pending = append(sb.pending, lines...)
-	if sb.wasAlt || sb.phase == sbShrinking || sb.phase == sbExitingAlt {
+	if sb.wasAlt || sb.phase != sbReady {
 		return nil
 	}
 	return sb.startShrink()

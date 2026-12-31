@@ -67,12 +67,15 @@ func OpenProjects(projects []wire.Project) []wire.Project {
 	return out
 }
 
-// SanitizeLabel strips control characters, collapses whitespace, applies
-// fallback when empty, and truncates UTF-8-safely to at most maxBytes bytes.
-func SanitizeLabel(raw, fallback string, maxBytes int) string {
+func cleanLabel(raw string, maxBytes int) string {
 	var b strings.Builder
 	b.Grow(len(raw))
-	for _, r := range raw {
+	for i := 0; i < len(raw); {
+		r, sz := utf8.DecodeRuneInString(raw[i:])
+		i += sz
+		if r == utf8.RuneError && sz == 1 {
+			continue
+		}
 		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
 			b.WriteByte(' ')
 			continue
@@ -80,13 +83,7 @@ func SanitizeLabel(raw, fallback string, maxBytes int) string {
 		b.WriteRune(r)
 	}
 	clean := strings.Join(strings.Fields(b.String()), " ")
-	if clean == "" {
-		clean = strings.TrimSpace(fallback)
-	}
-	if clean == "" {
-		return "barad"
-	}
-	if maxBytes <= 0 || len(clean) <= maxBytes {
+	if clean == "" || maxBytes <= 0 || len(clean) <= maxBytes {
 		return clean
 	}
 	n := 0
@@ -97,13 +94,19 @@ func SanitizeLabel(raw, fallback string, maxBytes int) string {
 		}
 		n = i + sz
 	}
-	if n == 0 {
-		if fb := strings.TrimSpace(fallback); fb != "" {
-			return fb
-		}
-		return "barad"
-	}
 	return strings.TrimSpace(clean[:n])
+}
+
+// SanitizeLabel strips control characters, collapses whitespace, applies
+// fallback when empty, and truncates UTF-8-safely to at most maxBytes bytes.
+func SanitizeLabel(raw, fallback string, maxBytes int) string {
+	if clean := cleanLabel(raw, maxBytes); clean != "" {
+		return clean
+	}
+	if clean := cleanLabel(fallback, maxBytes); clean != "" {
+		return clean
+	}
+	return "barad"
 }
 
 // DisplayModel formats a session's model, showing "default (<resolved>)" when

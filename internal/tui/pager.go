@@ -26,6 +26,7 @@ type transcriptPager struct {
 	cacheOlder   bool
 	cacheLoading bool
 	cacheFrame   int
+	cacheTheme   string
 }
 
 func (p *transcriptPager) bodyHeight(termH int) int {
@@ -44,6 +45,7 @@ func (p *transcriptPager) lines(a *app) []string {
 		p.cacheWork == a.prefs.Work &&
 		p.cacheOlder == a.conv.hasOlder &&
 		p.cacheLoading == a.conv.loadingOlder &&
+		p.cacheTheme == activeTheme &&
 		(!active || p.cacheFrame == a.frame) {
 		return p.cacheLines
 	}
@@ -73,6 +75,7 @@ func (p *transcriptPager) lines(a *app) []string {
 	p.cacheOlder = a.conv.hasOlder
 	p.cacheLoading = a.conv.loadingOlder
 	p.cacheFrame = a.frame
+	p.cacheTheme = activeTheme
 	return out
 }
 
