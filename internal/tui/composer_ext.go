@@ -511,6 +511,7 @@ func (a *app) openQueueOverlay() tea.Cmd {
 		return nil
 	}
 	ov := &listOverlay{
+		kind:  ovQueuedPrompts,
 		title: "Queued prompts (" + sessionTitle(a.conv.session) + ")",
 		hint:  "Enter pop back to composer · Esc close",
 	}

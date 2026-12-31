@@ -236,7 +236,7 @@ func (a *app) openTunnelOverlay() tea.Cmd {
 
 func (a *app) refreshTunnelOverlay() {
 	ov, ok := a.ov.(*listOverlay)
-	if !ok || !strings.HasPrefix(ov.title, "Tunnels") {
+	if !ok || ov.kind != ovTunnels {
 		return
 	}
 	next := a.buildTunnelOverlay()
@@ -314,6 +314,7 @@ func (a *app) buildTunnelOverlay() *listOverlay {
 		})
 	}
 	return &listOverlay{
+		kind:  ovTunnels,
 		title: "Tunnels",
 		hint:  "Enter select · /tunnel 3000 · /tunnel stop · Esc close",
 		items: items,

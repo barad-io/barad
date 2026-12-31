@@ -381,9 +381,9 @@ func (a *app) needsFastTick() bool {
 	switch ov := a.ov.(type) {
 	case *listOverlay:
 		if ov.loading != "" ||
-			(ov.title == "Account & Preferences" && (a.github == nil || a.identity == nil)) ||
-			(strings.HasPrefix(ov.title, "Usage") && a.usage == nil) ||
-			(ov.title == "Billing & Credits" && a.balance == nil) {
+			(ov.kind == ovAccount && (a.github == nil || a.identity == nil)) ||
+			(ov.kind == ovUsage && a.usage == nil) ||
+			(ov.kind == ovBilling && a.balance == nil) {
 			return true
 		}
 	case *newSessionOverlay:
@@ -992,7 +992,7 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.err == nil {
 			a.projects = msg.projects
 			a.projectsLoaded = true
-			if lo, ok := a.ov.(*listOverlay); ok && lo.title == "Projects" {
+			if lo, ok := a.ov.(*listOverlay); ok && lo.kind == ovProjects {
 				a.ov = a.buildProjectsOverlay()
 			}
 			return a, a.emitStatus()
@@ -1008,7 +1008,7 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			a.reposLoaded = true
 			a.reposErr = ""
 		}
-		if lo, ok := a.ov.(*listOverlay); ok && strings.HasPrefix(lo.title, "Git repositories") && a.conv != nil {
+		if lo, ok := a.ov.(*listOverlay); ok && lo.kind == ovRepos && a.conv != nil {
 			parent := lo.parent
 			next := a.buildReposOverlay(a.conv.session)
 			next.parent = parent
@@ -1022,12 +1022,13 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			a.sessionRepos[msg.id] = msg.repos
 			a.sessionReposLoaded[msg.id] = true
 			if lo, ok := a.ov.(*listOverlay); ok && a.conv != nil && a.conv.id == msg.id {
-				if strings.HasPrefix(lo.title, "Session settings") {
+				switch lo.kind {
+				case ovSettings:
 					sel := lo.sel
 					next := a.buildSettingsOverlay(a.conv.session)
 					next.sel = min(sel, max(0, len(next.items)-1))
 					a.ov = next
-				} else if strings.HasPrefix(lo.title, "Git repositories") {
+				case ovRepos:
 					parent := lo.parent
 					next := a.buildReposOverlay(a.conv.session)
 					next.parent = parent
@@ -1051,12 +1052,15 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			a.flash("Environment updated", false)
 		}
 		if lo, ok := a.ov.(*listOverlay); ok {
-			if strings.HasPrefix(lo.title, "Session settings") && a.conv != nil {
-				sel := lo.sel
-				next := a.buildSettingsOverlay(a.conv.session)
-				next.sel = min(sel, max(0, len(next.items)-1))
-				a.ov = next
-			} else if strings.HasPrefix(lo.title, "Session env") || strings.HasPrefix(lo.title, "Project env") {
+			switch lo.kind {
+			case ovSettings:
+				if a.conv != nil {
+					sel := lo.sel
+					next := a.buildSettingsOverlay(a.conv.session)
+					next.sel = min(sel, max(0, len(next.items)-1))
+					a.ov = next
+				}
+			case ovEnv:
 				kind, id, _ := strings.Cut(msg.key, "/")
 				parent := lo.parent
 				next := a.buildEnvOverlay(api.EnvironmentOwner{Kind: kind, ID: id}, lo.title)
@@ -1129,7 +1133,7 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return a, nil
 		}
 		a.balance, a.history = msg.balance, msg.history
-		if lo, ok := a.ov.(*listOverlay); ok && lo.title == "Billing & Credits" {
+		if lo, ok := a.ov.(*listOverlay); ok && lo.kind == ovBilling {
 			a.ov = a.buildBillingOverlay()
 		}
 		return a, nil
@@ -1137,7 +1141,7 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case accountInfoMsg:
 		if msg.err == nil {
 			a.github, a.identity = msg.github, msg.identity
-			if lo, ok := a.ov.(*listOverlay); ok && lo.title == "Account & Preferences" {
+			if lo, ok := a.ov.(*listOverlay); ok && lo.kind == ovAccount {
 				a.ov = a.buildAccountOverlay()
 			}
 		}
@@ -1213,7 +1217,7 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return a, nil
 		}
-		if lo, ok := a.ov.(*listOverlay); ok && strings.HasPrefix(lo.title, "Published links") {
+		if lo, ok := a.ov.(*listOverlay); ok && lo.kind == ovPublications {
 			parent := lo.parent
 			next := a.buildPublicationsOverlay(msg.sessionID, msg.pubs)
 			next.parent = parent
@@ -1238,7 +1242,7 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if c := a.chrome.sync(a.conv); c != nil {
 				cmds = append(cmds, c)
 			}
-			if lo, ok := a.ov.(*listOverlay); ok && strings.HasPrefix(lo.title, "Session settings") {
+			if lo, ok := a.ov.(*listOverlay); ok && lo.kind == ovSettings {
 				sel := lo.sel
 				next := a.buildSettingsOverlay(a.conv.session)
 				next.sel = min(sel, max(0, len(next.items)-1))

@@ -21,11 +21,32 @@ import (
 	"github.com/barad-io/barad/wire"
 )
 
+type overlayKind uint8
+
+const (
+	ovNone overlayKind = iota
+	ovSettings
+	ovMoveProject
+	ovRepos
+	ovEnv
+	ovPublications
+	ovFiles
+	ovTools
+	ovProjects
+	ovProjectDetail
+	ovUsage
+	ovBilling
+	ovAccount
+	ovTunnels
+	ovQueuedPrompts
+)
+
 // listOverlay is a clean reusable modal for /settings, /files, /tools,
 // /projects, /usage, /billing, and /account. It supports selectable rows,
 // inline text input, confirmation prompts, scrollable detail views, and a
 // navigation stack so Esc steps back cleanly.
 type listOverlay struct {
+	kind     overlayKind
 	title    string
 	hint     string
 	loading  string
@@ -261,6 +282,7 @@ func (a *app) buildSettingsOverlay(s wire.Session) *listOverlay {
 	envKey := "sessions/" + s.SessionID
 
 	ov := &listOverlay{
+		kind:  ovSettings,
 		title: "Session settings · " + sessionTitle(s),
 		hint:  "↑/↓ move · Enter select · Esc close",
 	}
@@ -295,6 +317,7 @@ func (a *app) buildSettingsOverlay(s wire.Session) *listOverlay {
 		}},
 		listItem{label: "Move to project", value: projName, run: func(a *app) tea.Cmd {
 			sub := ov.push(&listOverlay{
+				kind:  ovMoveProject,
 				title: "Move to project",
 				hint:  "Enter move · Esc back",
 				headerFn: func(a *app, w int) []Line {
@@ -370,6 +393,7 @@ func (a *app) buildSettingsOverlay(s wire.Session) *listOverlay {
 		}},
 		listItem{label: "Published links", value: "share & manage", run: func(a *app) tea.Cmd {
 			sub := ov.push(&listOverlay{
+				kind:    ovPublications,
 				title:   "Published links · " + sessionTitle(s),
 				loading: "Loading published links…",
 				hint:    "Esc back",
@@ -411,6 +435,7 @@ func (a *app) buildSettingsOverlay(s wire.Session) *listOverlay {
 
 func (a *app) buildReposOverlay(s wire.Session) *listOverlay {
 	sub := &listOverlay{
+		kind:  ovRepos,
 		title: "Git repositories · " + sessionTitle(s),
 		hint:  "Enter add/remove · Esc back",
 		headerFn: func(a *app, w int) []Line {
@@ -459,6 +484,7 @@ func (a *app) buildReposOverlay(s wire.Session) *listOverlay {
 func (a *app) buildEnvOverlay(owner api.EnvironmentOwner, title string) *listOverlay {
 	key := owner.Kind + "/" + owner.ID
 	sub := &listOverlay{
+		kind:  ovEnv,
 		title: title,
 		hint:  "Enter to edit/remove · Esc back",
 		headerFn: func(a *app, w int) []Line {
@@ -547,6 +573,7 @@ func (a *app) loadPublications(sessionID string) tea.Cmd {
 
 func (a *app) buildPublicationsOverlay(sessionID string, pubs []api.Publication) *listOverlay {
 	ov := &listOverlay{
+		kind:  ovPublications,
 		title: "Published links",
 		hint:  "Enter open/publish · d unpublish · Esc back",
 	}
@@ -612,7 +639,7 @@ func (a *app) openFilesOverlay(dir string) tea.Cmd {
 		return nil
 	}
 	absDir := workspaceAbsPath(dir)
-	ov := &listOverlay{title: "Files · " + absDir, loading: "Loading " + absDir + "…", hint: "Esc cancel"}
+	ov := &listOverlay{kind: ovFiles, title: "Files · " + absDir, loading: "Loading " + absDir + "…", hint: "Esc cancel"}
 	a.ov = ov
 	return a.fetchFiles(a.conv.id, absDir, true)
 }
@@ -652,6 +679,7 @@ func (a *app) fetchFiles(sessionID, dir string, forOverlay bool) tea.Cmd {
 func (a *app) buildFilesOverlay(sessionID, dir string, entries []wire.FileEntry) *listOverlay {
 	absDir := workspaceAbsPath(dir)
 	ov := &listOverlay{
+		kind:  ovFiles,
 		title: "Files · " + absDir,
 		hint:  "Enter open/preview · i insert @path · Esc close",
 	}
@@ -728,6 +756,7 @@ func (a *app) openToolsOverlay() tea.Cmd {
 	}
 	steps := a.conv.allSteps()
 	ov := &listOverlay{
+		kind:  ovTools,
 		title: fmt.Sprintf("Tools & History (%d steps)", len(steps)),
 		hint:  "Enter inspect diff/output · o load older history · Esc close",
 	}
@@ -786,6 +815,7 @@ func (a *app) openProjectsOverlay() tea.Cmd {
 
 func (a *app) buildProjectsOverlay() *listOverlay {
 	ov := &listOverlay{
+		kind:  ovProjects,
 		title: "Projects",
 		hint:  "Enter manage · Esc close",
 		headerFn: func(a *app, w int) []Line {
@@ -824,7 +854,7 @@ func (a *app) buildProjectsOverlay() *listOverlay {
 			desc = strings.TrimSpace(pr.Agent.Agent + " " + pr.Agent.Model)
 		}
 		ov.items = append(ov.items, listItem{label: pr.Name, value: desc, run: func(a *app) tea.Cmd {
-			sub := ov.push(&listOverlay{title: "Project · " + pr.Name, hint: "Enter select · Esc back"})
+			sub := ov.push(&listOverlay{kind: ovProjectDetail, title: "Project · " + pr.Name, hint: "Enter select · Esc back"})
 			sub.items = append(sub.items, listItem{label: "Environment & secrets", run: func(a *app) tea.Cmd {
 				owner := api.EnvironmentOwner{Kind: "projects", ID: pr.ProjectID}
 				a.ov = sub.push(a.buildEnvOverlay(owner, "Project env · "+pr.Name))
@@ -887,6 +917,7 @@ func (a *app) openUsageOverlay() tea.Cmd {
 
 func (a *app) buildUsageOverlay() *listOverlay {
 	ov := &listOverlay{
+		kind:  ovUsage,
 		title: fmt.Sprintf("Usage · last %d days", a.usageDays),
 		hint:  "←/→ range (7/30/90d) · Tab switch view · Esc close",
 		headerFn: func(a *app, w int) []Line {
@@ -971,6 +1002,7 @@ func (a *app) openBillingOverlay() tea.Cmd {
 
 func (a *app) buildBillingOverlay() *listOverlay {
 	ov := &listOverlay{
+		kind:  ovBilling,
 		title: "Billing & Credits",
 		hint:  "Enter select · Esc close",
 		headerFn: func(a *app, w int) []Line {
@@ -1063,6 +1095,7 @@ func (a *app) buildAccountOverlay() *listOverlay {
 	}
 
 	ov := &listOverlay{
+		kind:  ovAccount,
 		title: "Account & Preferences",
 		hint:  "Enter toggle/open · Esc close",
 		headerFn: func(a *app, w int) []Line {
