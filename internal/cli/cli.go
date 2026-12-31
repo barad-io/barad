@@ -274,6 +274,15 @@ func (c *call) terminal() (int, bool) {
 	return int(f.Fd()), true
 }
 
+// outTerminal is the output's terminal, if it is one.
+func (c *call) outTerminal() (int, bool) {
+	f, ok := c.out.(*os.File)
+	if !ok || !term.IsTerminal(int(f.Fd())) {
+		return 0, false
+	}
+	return int(f.Fd()), true
+}
+
 // browse opens a page in the browser, and prints the URL if none opened.
 func (c *call) browse(page string) {
 	if tui.OpenURL(page) == nil {

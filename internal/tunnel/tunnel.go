@@ -31,11 +31,10 @@ const (
 )
 
 const (
-	FrameHeaderBytes = 5
-	MaxChunk         = 32 << 10
-	InitialWindow    = 256 << 10
-	WindowStep       = 64 << 10
-	maxRecvBuf       = 2 * InitialWindow
+	MaxChunk      = 32 << 10
+	InitialWindow = 256 << 10
+	WindowStep    = 64 << 10
+	maxRecvBuf    = 2 * InitialWindow
 )
 
 // Spec describes one local-to-remote loopback TCP port forward.
@@ -117,37 +116,6 @@ func parsePort(s string, allowZero bool) (int, error) {
 		return 0, fmt.Errorf("must be %d..65535", minPort)
 	}
 	return n, nil
-}
-
-// EncodeFrame encodes one binary tunnel frame.
-func EncodeFrame(kind byte, streamID uint32, data []byte) []byte {
-	f := make([]byte, FrameHeaderBytes+len(data))
-	f[0] = kind
-	binary.BigEndian.PutUint32(f[1:5], streamID)
-	copy(f[5:], data)
-	return f
-}
-
-// DecodeFrame splits a binary tunnel frame into kind, streamID, and payload.
-func DecodeFrame(frame []byte) (kind byte, streamID uint32, data []byte, err error) {
-	if len(frame) < FrameHeaderBytes {
-		return 0, 0, nil, errors.New("tunnel: short frame")
-	}
-	return frame[0], binary.BigEndian.Uint32(frame[1:5]), frame[5:], nil
-}
-
-// EncodeOpen encodes a FrameOpen targeting remotePort.
-func EncodeOpen(streamID uint32, remotePort uint16) []byte {
-	var p [2]byte
-	binary.BigEndian.PutUint16(p[:], remotePort)
-	return EncodeFrame(FrameOpen, streamID, p[:])
-}
-
-// EncodeWindow encodes a FrameWindow credit update.
-func EncodeWindow(streamID uint32, delta uint32) []byte {
-	var p [4]byte
-	binary.BigEndian.PutUint32(p[:], delta)
-	return EncodeFrame(FrameWindow, streamID, p[:])
 }
 
 // DecodeWindow parses a 4-byte FrameWindow credit payload.

@@ -23,6 +23,7 @@ import (
 	"golang.org/x/term"
 
 	"github.com/barad-io/barad/internal/api"
+	"github.com/barad-io/barad/internal/sessionutil"
 	"github.com/barad-io/barad/wire"
 )
 
@@ -37,29 +38,13 @@ const (
 // maxFrameData bounds one frame's payload: the relay reads messages up to 64 KiB.
 const maxFrameData = 32 << 10
 
-// EncodeFrame encodes one binary terminal frame ([kind][data]).
-func EncodeFrame(kind byte, data []byte) []byte {
-	out := make([]byte, 1+len(data))
-	out[0] = kind
-	copy(out[1:], data)
-	return out
-}
-
-// DecodeFrame splits a binary terminal WebSocket message into kind and payload.
-func DecodeFrame(frame []byte) (byte, []byte, error) {
-	if len(frame) == 0 {
-		return 0, nil, errors.New("empty terminal frame")
-	}
-	return frame[0], frame[1:], nil
-}
-
 // Wake wakes an asleep session and waits until its machine is ready, writing
 // status lines to out. A session already awake returns immediately.
 func Wake(ctx context.Context, client *api.Client, s wire.Session, out io.Writer) error {
 	if s.MachineStatus == wire.MachineStatusHydrated {
 		return nil
 	}
-	if !s.ArchivedAt.IsZero() || s.MachineStatus == wire.MachineStatusArchived {
+	if sessionutil.IsArchived(s) {
 		return errors.New("an archived session has no workspace machine")
 	}
 	fmt.Fprintf(out, "Waking %s…\n", s.SessionID)
@@ -114,6 +99,8 @@ func RunInit(ctx context.Context, client *api.Client, sessionID string, in *os.F
 		return 0, fmt.Errorf("could not reach the terminal relay: %w", err)
 	}
 	defer pipe.Close()
+	stopClose := context.AfterFunc(ctx, func() { _ = pipe.Close() })
+	defer stopClose()
 
 	if term.IsTerminal(fd) {
 		state, err := term.MakeRaw(fd)
@@ -144,8 +131,15 @@ func RunInit(ctx context.Context, client *api.Client, sessionID string, in *os.F
 	if err != nil {
 		return 0, err
 	}
-	defer keys.Cancel()
+	keysDone := make(chan struct{})
+	defer func() {
+		if keys.Cancel() {
+			<-keysDone
+		}
+		_ = keys.Close()
+	}()
 	go func() {
+		defer close(keysDone)
 		buf := make([]byte, 4096)
 		var reported time.Time
 		for {
@@ -189,6 +183,9 @@ func RunInit(ctx context.Context, client *api.Client, sessionID string, in *os.F
 	for {
 		kind, data, err := pipe.Recv()
 		if err != nil {
+			if ctx.Err() != nil {
+				return 0, ctx.Err()
+			}
 			return 0, errors.New("the terminal disconnected")
 		}
 		switch kind {
@@ -228,6 +225,8 @@ func RunCommand(ctx context.Context, client *api.Client, sessionID string, cmdAr
 		return 0, fmt.Errorf("could not reach the terminal relay: %w", err)
 	}
 	defer pipe.Close()
+	stopClose := context.AfterFunc(ctx, func() { _ = pipe.Close() })
+	defer stopClose()
 
 	var tokBytes [6]byte
 	_, _ = rand.Read(tokBytes[:])
@@ -257,6 +256,9 @@ func RunCommand(ctx context.Context, client *api.Client, sessionID string, cmdAr
 	for {
 		kind, data, err := pipe.Recv()
 		if err != nil {
+			if ctx.Err() != nil {
+				return 0, ctx.Err()
+			}
 			break
 		}
 		switch kind {

@@ -10,6 +10,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 
 	"github.com/barad-io/barad/internal/api"
+	"github.com/barad-io/barad/internal/sessionutil"
 	"github.com/barad-io/barad/wire"
 )
 
@@ -48,28 +49,59 @@ func isSessionSwitchCommand(name string) bool {
 	return name == "/sessions" || name == "/s" || name == "/new" || name == "/n"
 }
 
-// slashMatches returns commands matching a composer prefix like "/mo" or "/".
+// slashMatches returns commands matching a composer prefix like "/mo" or "/",
+// ranked exact (name/alias) -> prefix (name/alias) -> fuzzy so short aliases
+// like /n, /e, /q always select /new, /edit, /quit first.
 func slashMatches(input string, singleSession bool) []slashCmd {
 	if !strings.HasPrefix(input, "/") || strings.ContainsAny(input, " \n\t") {
 		return nil
 	}
 	q := strings.ToLower(input)
-	var out []slashCmd
+	qTrim := strings.TrimPrefix(q, "/")
+	var exact, prefix, fuzzy []slashCmd
 	for _, cmd := range slashCommands {
 		if singleSession && isSessionSwitchCommand(cmd.name) {
 			continue
 		}
-		if strings.HasPrefix(cmd.name, q) || Fuzzy(strings.TrimPrefix(q, "/"), strings.TrimPrefix(cmd.name, "/")) {
-			out = append(out, cmd)
-			continue
-		}
-		for _, al := range cmd.aliases {
-			if strings.HasPrefix(al, q) {
-				out = append(out, cmd)
-				break
+		tier := -1
+		if cmd.name == q {
+			tier = 0
+		} else {
+			for _, al := range cmd.aliases {
+				if al == q {
+					tier = 0
+					break
+				}
 			}
 		}
+		if tier < 0 {
+			if strings.HasPrefix(cmd.name, q) {
+				tier = 1
+			} else {
+				for _, al := range cmd.aliases {
+					if strings.HasPrefix(al, q) {
+						tier = 1
+						break
+					}
+				}
+			}
+		}
+		if tier < 0 && Fuzzy(qTrim, strings.TrimPrefix(cmd.name, "/")) {
+			tier = 2
+		}
+		switch tier {
+		case 0:
+			exact = append(exact, cmd)
+		case 1:
+			prefix = append(prefix, cmd)
+		case 2:
+			fuzzy = append(fuzzy, cmd)
+		}
 	}
+	out := make([]slashCmd, 0, len(exact)+len(prefix)+len(fuzzy))
+	out = append(out, exact...)
+	out = append(out, prefix...)
+	out = append(out, fuzzy...)
 	return out
 }
 
@@ -380,7 +412,7 @@ func (a *app) renderComposer(w int) []Line {
 		} else {
 			placeholder = "Select a session with /sessions or /new"
 		}
-	} else if !a.conv.session.ArchivedAt.IsZero() || a.conv.session.MachineStatus == wire.MachineStatusArchived {
+	} else if sessionutil.IsArchived(a.conv.session) {
 		if a.opts.SingleSession {
 			placeholder = "Archived (read-only) · /continue to fork"
 		} else {

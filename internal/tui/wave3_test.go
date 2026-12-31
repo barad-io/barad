@@ -39,7 +39,7 @@ func TestScrollbackCoalescesBurstsWhileShrinking(t *testing.T) {
 	sb := newScrollbackState()
 	sb.recordView(4, 3)
 
-	cmd1 := sb.queuePrint([]string{"line 1"}, 24)
+	cmd1 := sb.queuePrint([]string{"line 1"})
 	if cmd1 == nil || sb.phase != sbShrinking {
 		t.Fatalf("expected initial shrink cmd, phase=%v cmd=%v", sb.phase, cmd1 != nil)
 	}
@@ -47,7 +47,7 @@ func TestScrollbackCoalescesBurstsWhileShrinking(t *testing.T) {
 
 	// A second burst while shrinking must coalesce into sb.pending without
 	// bumping gen or starving the in-flight flushPendingMsg timer.
-	cmd2 := sb.queuePrint([]string{"line 2"}, 24)
+	cmd2 := sb.queuePrint([]string{"line 2"})
 	if cmd2 != nil {
 		t.Fatal("expected second queuePrint during sbShrinking to coalesce without re-arming timer")
 	}
@@ -58,7 +58,7 @@ func TestScrollbackCoalescesBurstsWhileShrinking(t *testing.T) {
 		t.Fatalf("unexpected pending lines: %#v", sb.pending)
 	}
 
-	drainCmd := sb.onFlushPending(flushPendingMsg{gen: gen1}, false, 24)
+	drainCmd := sb.onFlushPending(flushPendingMsg{gen: gen1}, false)
 	if drainCmd == nil || sb.phase != sbReady || len(sb.pending) != 0 {
 		t.Fatalf("expected drain on original gen=%d, phase=%v pending=%d", gen1, sb.phase, len(sb.pending))
 	}

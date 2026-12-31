@@ -65,26 +65,14 @@ func TestOpenSessionCreatesWorkspaceReusesTabFocusesAndMoves(t *testing.T) {
 					RootPane:  Pane{PaneID: wsID + ":p1", TabID: wsID + ":t1", WorkspaceID: wsID},
 				},
 			})
-		case "tab create":
-			return json.Marshal(map[string]any{
-				"result": TabCreated{
-					Tab:      Tab{TabID: "w1:t2", WorkspaceID: "w1", Label: "Second"},
-					RootPane: Pane{PaneID: "w1:p2", TabID: "w1:t2", WorkspaceID: "w1"},
-				},
-			})
 		default:
 			return []byte(`{"result":{}}`), nil
 		}
 	})
 
-	projects := []wire.Project{
-		{ProjectID: "default", Name: "Default"},
-		{ProjectID: "proj-core", Name: "Core"},
-	}
-
 	// 1. Fresh session creates a dedicated cloud VM space "☁ Fix auth" and renames its tab to the harness.
 	s1 := wire.Session{SessionID: "session-1", Name: "Fix auth", ProjectID: "default", Agent: "codex"}
-	if err := OpenSession(context.Background(), hc, s1, projects, true); err != nil {
+	if err := OpenSession(context.Background(), hc, s1, true); err != nil {
 		t.Fatalf("OpenSession 1: %v", err)
 	}
 	joined := joinCalls(calls)
@@ -109,7 +97,7 @@ func TestOpenSessionCreatesWorkspaceReusesTabFocusesAndMoves(t *testing.T) {
 		Tabs:       []Tab{{TabID: "w1:t1", WorkspaceID: "w1", Label: "codex"}},
 		Panes:      []Pane{{PaneID: "w1:p1", TabID: "w1:t1", WorkspaceID: "w1", Tokens: map[string]string{"barad_session_id": "session-1", "barad_project_id": "default"}}},
 	}
-	if err := OpenSession(context.Background(), hc, s1, projects, true); err != nil {
+	if err := OpenSession(context.Background(), hc, s1, true); err != nil {
 		t.Fatalf("OpenSession 2: %v", err)
 	}
 	joined = joinCalls(calls)
@@ -125,7 +113,7 @@ func TestOpenSessionCreatesWorkspaceReusesTabFocusesAndMoves(t *testing.T) {
 	s1Moved := s1
 	s1Moved.Name = "Fix OAuth"
 	s1Moved.ProjectID = "proj-core"
-	if err := OpenSession(context.Background(), hc, s1Moved, projects, true); err != nil {
+	if err := OpenSession(context.Background(), hc, s1Moved, true); err != nil {
 		t.Fatalf("OpenSession 3: %v", err)
 	}
 	joined = joinCalls(calls)

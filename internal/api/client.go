@@ -78,12 +78,6 @@ func (e *Error) Error() string {
 	return e.Message
 }
 
-// IsCode reports whether err is an API error with the given code.
-func IsCode(err error, code string) bool {
-	var e *Error
-	return errors.As(err, &e) && e.Code == code
-}
-
 // ConfigDir is where the command line keeps its files: $XDG_CONFIG_HOME/barad
 // (~/.config/barad on Linux, ~/Library/Application Support/barad on macOS).
 func ConfigDir() (string, error) {
@@ -142,12 +136,32 @@ func (c *Client) store(t Tokens) error {
 	if err != nil {
 		return err
 	}
-	// Written whole, then renamed, so a crash never leaves half a token.
-	tmp := c.credentialsPath() + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	// Written to a unique temp file and renamed so concurrent saves never race
+	// and a crash never leaves half a token.
+	tmp, err := os.CreateTemp(c.dir, ".credentials-*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, c.credentialsPath())
+	tmpPath := tmp.Name()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, c.credentialsPath()); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return nil
 }
 
 // accessToken returns a token that is valid for at least a minute,
@@ -245,23 +259,6 @@ func decode(resp *http.Response, out any) error {
 		return nil
 	}
 	return json.Unmarshal(data, out)
-}
-
-// Fetch downloads a presigned URL (an image).
-func (c *Client) Fetch(ctx context.Context, rawURL string) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
-	if err != nil {
-		return nil, err
-	}
-	resp, err := c.HTTP.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("download failed: HTTP %d", resp.StatusCode)
-	}
-	return io.ReadAll(io.LimitReader(resp.Body, 64<<20))
 }
 
 func escape(s string) string { return url.PathEscape(s) }

@@ -82,10 +82,13 @@ var billingBuy = command{
 			return err
 		}
 		dollars, err := strconv.ParseFloat(strings.TrimPrefix(strings.TrimSpace(amount), "$"), 64)
-		if err != nil || dollars <= 0 {
+		if err != nil || math.IsNaN(dollars) || math.IsInf(dollars, 0) || dollars <= 0 {
 			return fmt.Errorf("%q is not an amount of dollars", amount)
 		}
 		cents := int64(math.Round(dollars * 100))
+		if cents <= 0 {
+			return fmt.Errorf("%q is not an amount of dollars", amount)
+		}
 		b, err := c.api.Billing(c.ctx)
 		if err != nil {
 			return err
@@ -96,7 +99,7 @@ var billingBuy = command{
 		if err := c.acceptTerms(b, c.flag("accept-terms")); err != nil {
 			return err
 		}
-		out, err := c.api.Checkout(c.ctx, "cli_"+strings.TrimPrefix(requestID(), "msg_"), cents, b.TermsVersion)
+		out, err := c.api.Checkout(c.ctx, sessionutil.RandomID("cli_", 8), cents, b.TermsVersion)
 		if err != nil {
 			return err
 		}
@@ -177,13 +180,6 @@ func (c *call) days() (int, error) {
 	return 0, errors.New("--days is 7, 30 or 90")
 }
 
-func timeZone() string {
-	if tz := time.Local.String(); tz != "Local" {
-		return tz
-	}
-	return "UTC"
-}
-
 func minutes(m int64) string { return fmt.Sprintf("%dh %02dm", m/60, m%60) }
 
 var usageSummary = command{
@@ -195,11 +191,11 @@ var usageSummary = command{
 		if err != nil {
 			return err
 		}
-		ws, err := c.api.WorkspaceUsage(c.ctx, days, timeZone())
+		ws, err := c.api.WorkspaceUsage(c.ctx, days, sessionutil.TimeZone())
 		if err != nil {
 			return err
 		}
-		inf, err := c.api.Usage(c.ctx, days, timeZone())
+		inf, err := c.api.Usage(c.ctx, days, sessionutil.TimeZone())
 		if err != nil {
 			return err
 		}
@@ -228,7 +224,7 @@ var usageSessions = command{
 		if err != nil {
 			return err
 		}
-		ws, err := c.api.WorkspaceUsage(c.ctx, days, timeZone())
+		ws, err := c.api.WorkspaceUsage(c.ctx, days, sessionutil.TimeZone())
 		if err != nil {
 			return err
 		}
@@ -262,7 +258,7 @@ func usageBuckets(models bool) command {
 			if err != nil {
 				return err
 			}
-			r, err := c.api.Usage(c.ctx, days, timeZone())
+			r, err := c.api.Usage(c.ctx, days, sessionutil.TimeZone())
 			if err != nil {
 				return err
 			}
@@ -294,11 +290,11 @@ var usageDaily = command{
 		if err != nil {
 			return err
 		}
-		ws, err := c.api.WorkspaceUsage(c.ctx, days, timeZone())
+		ws, err := c.api.WorkspaceUsage(c.ctx, days, sessionutil.TimeZone())
 		if err != nil {
 			return err
 		}
-		inf, err := c.api.Usage(c.ctx, days, timeZone())
+		inf, err := c.api.Usage(c.ctx, days, sessionutil.TimeZone())
 		if err != nil {
 			return err
 		}

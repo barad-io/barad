@@ -249,13 +249,6 @@ func (c *Client) ChangeEnvironment(ctx context.Context, o EnvironmentOwner, in w
 	return &out, err
 }
 
-// Branches lists a repository's branches through the Git source that reaches it.
-func (c *Client) Branches(ctx context.Context, sourceID, repository string) (*wire.GitBranches, error) {
-	var out wire.GitBranches
-	err := c.Do(ctx, http.MethodGet, "/account/git-sources/"+escape(sourceID)+"/branches?repository="+url.QueryEscape(repository), nil, &out)
-	return &out, err
-}
-
 // Repository is a GitHub repository one of the account's connections reaches.
 type Repository struct {
 	SourceID      string `json:"-"`
@@ -380,7 +373,7 @@ func (c *Client) ScreenshotURL(ctx context.Context, sessionID string, sequence i
 // Usage is the account's provider usage over the last days, by local day.
 func (c *Client) Usage(ctx context.Context, days int, timeZone string) (*wire.UsageReport, error) {
 	var out wire.UsageReport
-	err := c.Do(ctx, http.MethodGet, fmt.Sprintf("/account/usage?days=%d&time_zone=%s", days, escape(timeZone)), nil, &out)
+	err := c.Do(ctx, http.MethodGet, fmt.Sprintf("/account/usage?days=%d&time_zone=%s", days, url.QueryEscape(timeZone)), nil, &out)
 	return &out, err
 }
 
@@ -463,6 +456,6 @@ func (c *Client) DeleteSession(ctx context.Context, sessionID string) error {
 // WorkspaceUsage is the account's computer time over the last days, by local day.
 func (c *Client) WorkspaceUsage(ctx context.Context, days int, timeZone string) (*wire.WorkspaceUsage, error) {
 	var out wire.WorkspaceUsage
-	err := c.Do(ctx, http.MethodGet, fmt.Sprintf("/account/billing/usage?days=%d&time_zone=%s", days, escape(timeZone)), nil, &out)
+	err := c.Do(ctx, http.MethodGet, fmt.Sprintf("/account/billing/usage?days=%d&time_zone=%s", days, url.QueryEscape(timeZone)), nil, &out)
 	return &out, err
 }

@@ -280,8 +280,6 @@ type part struct {
 	steps   []*step
 	text    string
 	turn    *wire.Turn
-	call    *wire.TranscriptItem
-	result  *wire.TranscriptItem
 	live    bool
 	working bool
 }
@@ -301,6 +299,8 @@ type step struct {
 	kind         string
 	call         *wire.TranscriptItem
 	result       *wire.TranscriptItem
+	res          result
+	hasRes       bool
 	args         map[string]any
 	arrayArgs    []any // for v2 tool calls whose arguments are a JSON array (e.g. file_change)
 	subSteps     []subagentStep
@@ -309,6 +309,13 @@ type step struct {
 	subLastAt    time.Time
 	think        string
 	live         bool
+}
+
+func (s *step) resultData() result {
+	if s.hasRes {
+		return s.res
+	}
+	return readResult(s.result)
 }
 
 // scrollBlock is one independently committable primary-scrollback unit keyed by
@@ -437,10 +444,12 @@ func (c *conversation) deriveBlocks() []scrollBlock {
 		case wire.ItemKindToolResult:
 			if s, ok := calls[it.ToolCallID]; ok && it.ToolCallID != "" {
 				s.result = it
+				s.res = r.res
+				s.hasRes = true
 				break
 			}
 			run := runFor(it.TurnID, it.Sequence)
-			run.steps = append(run.steps, &step{kind: "tool", result: it})
+			run.steps = append(run.steps, &step{kind: "tool", result: it, res: r.res, hasRes: true})
 		case wire.ItemKindAssistant, wire.ItemKindProviderOutput:
 			if r.text != "" {
 				b := blockForTurn(it.TurnID, it.Sequence)
@@ -597,7 +606,7 @@ func (s *step) screenshot() bool {
 	if s.kind != "screenshot" || s.result == nil {
 		return false
 	}
-	r := readResult(s.result)
+	r := s.resultData()
 	_, ok := r.value["screenshot"].(map[string]any)
 	return ok && r.failure(s.kind) == "" && !r.cancelled
 }
@@ -622,6 +631,7 @@ type readItem struct {
 	subStepCount int
 	subOmitted   int
 	subLastAt    time.Time
+	res          result
 }
 
 func readPayload(it wire.TranscriptItem) readItem {
@@ -682,6 +692,8 @@ func readPayload(it wire.TranscriptItem) readItem {
 		if r.kind == "" {
 			r.kind = "tool"
 		}
+	case wire.ItemKindToolResult:
+		r.res = readResult(&it)
 	case wire.ItemKindAssistant:
 		r.text = payloadText(it.Payload)
 	case wire.ItemKindProviderOutput:

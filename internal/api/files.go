@@ -398,7 +398,7 @@ func (c *Client) WriteFile(ctx context.Context, sessionID, absPath string, body 
 					return nil
 				}
 			case <-ctx.Done():
-				fc.removePending(id)
+				fc.close()
 				return ctx.Err()
 			default:
 			}
@@ -425,7 +425,7 @@ func (c *Client) WriteFile(ctx context.Context, sessionID, absPath string, body 
 					}
 					break
 				}
-				fc.removePending(id)
+				fc.close()
 				return rerr
 			}
 		}

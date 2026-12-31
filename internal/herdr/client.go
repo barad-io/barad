@@ -120,11 +120,6 @@ type WorkspaceCreated struct {
 	RootPane  Pane      `json:"root_pane"`
 }
 
-type TabCreated struct {
-	Tab      Tab  `json:"tab"`
-	RootPane Pane `json:"root_pane"`
-}
-
 type PaneInfo struct {
 	Pane Pane `json:"pane"`
 }

@@ -10,6 +10,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
+	"github.com/barad-io/barad/internal/sessionutil"
 	"github.com/barad-io/barad/internal/tunnel"
 	"github.com/barad-io/barad/wire"
 )
@@ -54,7 +55,7 @@ func (a *app) startTunnels(rawSpecs []string) tea.Cmd {
 		return nil
 	}
 	s := a.conv.session
-	if !s.ArchivedAt.IsZero() || s.MachineStatus == wire.MachineStatusArchived {
+	if sessionutil.IsArchived(s) {
 		a.flash("Archived session has no workspace VM", true)
 		return nil
 	}
@@ -133,10 +134,11 @@ func (a *app) onTunnelOpened(msg tunnelOpenedMsg) tea.Cmd {
 			if len(at.sess.Forwards()) == 0 {
 				at.sess.Close()
 				delete(a.tunnels, msg.sessionID)
+				watchCmd = nil
 			}
 			a.flash(err.Error(), true)
 			a.refreshTunnelOverlay()
-			return nil
+			return watchCmd
 		}
 		added = append(added, formatForwardShort(fwd))
 	}

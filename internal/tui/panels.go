@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
 	"path"
 	"slices"
 	"sort"
@@ -44,18 +45,19 @@ const (
 // inline text input, confirmation prompts, scrollable detail views, and a
 // navigation stack so Esc steps back cleanly.
 type listOverlay struct {
-	kind     overlayKind
-	title    string
-	hint     string
-	loading  string
-	items    []listItem
-	sel      int
-	parent   *listOverlay
-	input    *inputPrompt
-	confirm  *confirmPrompt
-	viewer   *textViewer
-	onKey    func(a *app, k tea.KeyPressMsg) (tea.Cmd, bool)
-	headerFn func(a *app, w int) []Line
+	kind       overlayKind
+	title      string
+	hint       string
+	loading    string
+	loadingDir string
+	items      []listItem
+	sel        int
+	parent     *listOverlay
+	input      *inputPrompt
+	confirm    *confirmPrompt
+	viewer     *textViewer
+	onKey      func(a *app, k tea.KeyPressMsg) (tea.Cmd, bool)
+	headerFn   func(a *app, w int) []Line
 }
 
 type listItem struct {
@@ -82,7 +84,6 @@ type textViewer struct {
 	title  string
 	lines  []Line
 	scroll int
-	footer string
 }
 
 func (o *listOverlay) Title() string {
@@ -97,8 +98,9 @@ func (o *listOverlay) push(child *listOverlay) *listOverlay {
 	return child
 }
 
-// refreshListOverlay rebuilds the active listOverlay in place when it matches
-// kind, preserving its parent navigation stack and clamped selection index.
+// refreshListOverlay rebuilds the active listOverlay when it matches kind,
+// preserving its parent navigation stack, in-progress prompt/confirm/viewer,
+// and clamped selection index.
 func (a *app) refreshListOverlay(kind overlayKind, rebuild func(cur *listOverlay) *listOverlay) {
 	lo, ok := a.ov.(*listOverlay)
 	if !ok || lo.kind != kind {
@@ -109,12 +111,21 @@ func (a *app) refreshListOverlay(kind overlayKind, rebuild func(cur *listOverlay
 		return
 	}
 	next.parent = lo.parent
+	next.input = lo.input
+	next.confirm = lo.confirm
+	next.viewer = lo.viewer
 	if len(next.items) > 0 {
 		next.sel = min(lo.sel, len(next.items)-1)
 	} else {
 		next.sel = 0
 	}
 	a.ov = next
+}
+
+func (a *app) setOverlayLoading(msg string) {
+	if lo, ok := a.ov.(*listOverlay); ok {
+		lo.loading = msg
+	}
 }
 
 func (o *listOverlay) Key(a *app, k tea.KeyPressMsg) tea.Cmd {
@@ -198,10 +209,7 @@ func (o *listOverlay) View(a *app, w, maxH int) []Line {
 		start := min(o.viewer.scroll, max(0, len(o.viewer.lines)-1))
 		end := min(len(o.viewer.lines), start+vis)
 		out := append([]Line{}, o.viewer.lines[start:end]...)
-		foot := o.viewer.footer
-		if foot == "" {
-			foot = fmt.Sprintf("Lines %d–%d of %d · ↑/↓ scroll · Esc back", start+1, end, len(o.viewer.lines))
-		}
+		foot := fmt.Sprintf("Lines %d–%d of %d · ↑/↓ scroll · Esc back", start+1, end, len(o.viewer.lines))
 		out = append(out, Line{S(foot, SFaint)})
 		return out
 	}
@@ -334,39 +342,7 @@ func (a *app) buildSettingsOverlay(s wire.Session) *listOverlay {
 			return nil
 		}},
 		listItem{label: "Move to project", value: projName, run: func(a *app) tea.Cmd {
-			sub := ov.push(&listOverlay{
-				kind:  ovMoveProject,
-				title: "Move to project",
-				hint:  "Enter move · Esc back",
-				headerFn: func(a *app, w int) []Line {
-					if !a.projectsLoaded && a.projectsLoading {
-						return []Line{{S("  "+Spinner[a.frame%len(Spinner)]+" Loading projects…", SMuted)}}
-					}
-					return nil
-				},
-			})
-			ps := append([]wire.Project{{ProjectID: wire.DefaultProjectID, Name: wire.DefaultProjectName}}, a.projects...)
-			seen := map[string]bool{}
-			for _, p := range ps {
-				if seen[p.ProjectID] || !p.ClosingAt.IsZero() {
-					continue
-				}
-				seen[p.ProjectID] = true
-				pr := p
-				mark := ""
-				if pr.ProjectID == sessionutil.ProjectOf(s) {
-					mark = "current"
-				}
-				sub.items = append(sub.items, listItem{label: pr.Name, value: mark, run: func(a *app) tea.Cmd {
-					a.ov = nil
-					return call(func(ctx context.Context) (*wire.Session, error) {
-						return a.api.MoveSession(ctx, s.SessionID, pr.ProjectID)
-					}, func(u *wire.Session, err error) tea.Msg {
-						return doneMsg{say: "Moved to " + pr.Name, err: err, session: u, relist: true}
-					})
-				}})
-			}
-			a.ov = sub
+			a.ov = ov.push(a.buildMoveProjectOverlay(s))
 			if !a.projectsLoaded {
 				return a.loadProjects()
 			}
@@ -451,6 +427,36 @@ func (a *app) buildSettingsOverlay(s wire.Session) *listOverlay {
 	return ov
 }
 
+func (a *app) buildMoveProjectOverlay(s wire.Session) *listOverlay {
+	sub := &listOverlay{
+		kind:  ovMoveProject,
+		title: "Move to project",
+		hint:  "Enter move · Esc back",
+		headerFn: func(a *app, w int) []Line {
+			if !a.projectsLoaded && a.projectsLoading {
+				return []Line{{S("  "+Spinner[a.frame%len(Spinner)]+" Loading projects…", SMuted)}}
+			}
+			return nil
+		},
+	}
+	for _, pr := range sessionutil.OpenProjects(a.projects) {
+		pr := pr
+		mark := ""
+		if pr.ProjectID == sessionutil.ProjectOf(s) {
+			mark = "current"
+		}
+		sub.items = append(sub.items, listItem{label: pr.Name, value: mark, run: func(a *app) tea.Cmd {
+			a.ov = nil
+			return call(func(ctx context.Context) (*wire.Session, error) {
+				return a.api.MoveSession(ctx, s.SessionID, pr.ProjectID)
+			}, func(u *wire.Session, err error) tea.Msg {
+				return doneMsg{say: "Moved to " + pr.Name, err: err, session: u, relist: true}
+			})
+		}})
+	}
+	return sub
+}
+
 func (a *app) buildReposOverlay(s wire.Session) *listOverlay {
 	sub := &listOverlay{
 		kind:  ovRepos,
@@ -523,7 +529,7 @@ func (a *app) buildEnvOverlay(owner api.EnvironmentOwner, title string) *listOve
 						a.flash("Use NAME=VALUE format", true)
 						return nil
 					}
-					sub.loading = "Saving variables…"
+					a.setOverlayLoading("Saving variables…")
 					return a.mutateEnv(owner, []wire.EnvironmentVariable{{Name: strings.TrimSpace(name), Value: v}}, nil)
 				},
 			}
@@ -538,7 +544,7 @@ func (a *app) buildEnvOverlay(owner api.EnvironmentOwner, title string) *listOve
 						a.flash("Use NAME=VALUE format", true)
 						return nil
 					}
-					sub.loading = "Saving variables…"
+					a.setOverlayLoading("Saving variables…")
 					return a.mutateEnv(owner, []wire.EnvironmentVariable{{Name: strings.TrimSpace(name), Value: v, Secret: true}}, nil)
 				},
 			}
@@ -556,7 +562,7 @@ func (a *app) buildEnvOverlay(owner api.EnvironmentOwner, title string) *listOve
 				sub.confirm = &confirmPrompt{
 					question: "Remove variable " + vr.Name + "?",
 					run: func(a *app) tea.Cmd {
-						sub.loading = "Removing " + vr.Name + "…"
+						a.setOverlayLoading("Removing " + vr.Name + "…")
 						return a.mutateEnv(owner, nil, []string{vr.Name})
 					},
 				}
@@ -627,7 +633,7 @@ func (a *app) buildPublicationsOverlay(sessionID string, pubs []api.Publication)
 			ov.confirm = &confirmPrompt{
 				question: "Unpublish " + pub.ID + " (" + pub.URL + ")? Its link will stop working.",
 				run: func(a *app) tea.Cmd {
-					ov.loading = "Unpublishing " + pub.ID + "…"
+					a.setOverlayLoading("Unpublishing " + pub.ID + "…")
 					return call(func(ctx context.Context) ([]api.Publication, error) {
 						if err := a.api.DeletePublication(ctx, sessionID, pub.ID); err != nil {
 							return nil, err
@@ -657,7 +663,7 @@ func (a *app) openFilesOverlay(dir string) tea.Cmd {
 		return nil
 	}
 	absDir := sessionutil.WorkspaceAbsPath(dir)
-	ov := &listOverlay{kind: ovFiles, title: "Files · " + absDir, loading: "Loading " + absDir + "…", hint: "Esc cancel"}
+	ov := &listOverlay{kind: ovFiles, title: "Files · " + absDir, loading: "Loading " + absDir + "…", loadingDir: absDir, hint: "Esc cancel"}
 	a.ov = ov
 	return a.fetchFiles(a.conv.id, absDir, true)
 }
@@ -694,6 +700,7 @@ func (a *app) buildFilesOverlay(sessionID, dir string, entries []wire.FileEntry)
 		parent := path.Dir(absDir)
 		ov.items = append(ov.items, listItem{label: "../", value: parent, run: func(a *app) tea.Cmd {
 			ov.loading = "Loading " + parent + "…"
+			ov.loadingDir = parent
 			return a.fetchFiles(sessionID, parent, true)
 		}})
 	}
@@ -709,6 +716,7 @@ func (a *app) buildFilesOverlay(sessionID, dir string, entries []wire.FileEntry)
 		if entry.Type == "directory" {
 			ov.items = append(ov.items, listItem{label: entry.Name + "/", value: "dir", run: func(a *app) tea.Cmd {
 				ov.loading = "Loading " + full + "…"
+				ov.loadingDir = full
 				return a.fetchFiles(sessionID, full, true)
 			}})
 		} else {
@@ -787,7 +795,7 @@ func (a *app) openToolsOverlay() tea.Cmd {
 		}
 		val := "✓"
 		if s.result != nil {
-			if f := readResult(s.result).failure(s.kind); f != "" {
+			if f := s.resultData().failure(s.kind); f != "" {
 				val = "✕ failed"
 			}
 		} else if s.kind != "reasoning" {
@@ -848,14 +856,8 @@ func (a *app) buildProjectsOverlay() *listOverlay {
 		}
 		return nil
 	}})
-	ps := append([]wire.Project{{ProjectID: wire.DefaultProjectID, Name: wire.DefaultProjectName}}, a.projects...)
-	seen := map[string]bool{}
-	for _, p := range ps {
-		if seen[p.ProjectID] || !p.ClosingAt.IsZero() {
-			continue
-		}
-		seen[p.ProjectID] = true
-		pr := p
+	for _, pr := range sessionutil.OpenProjects(a.projects) {
+		pr := pr
 		desc := "no default harness"
 		if pr.Agent != nil {
 			desc = strings.TrimSpace(pr.Agent.Agent + " " + pr.Agent.Model)
@@ -1031,18 +1033,22 @@ func (a *app) buildBillingOverlay() *listOverlay {
 			ov.input = &inputPrompt{
 				label: "Amount in USD (e.g. 25):",
 				submit: func(a *app, val string) tea.Cmd {
-					dollars, err := strconv.ParseFloat(strings.TrimPrefix(val, "$"), 64)
-					if err != nil || dollars <= 0 {
+					dollars, err := strconv.ParseFloat(strings.TrimPrefix(strings.TrimSpace(val), "$"), 64)
+					if err != nil || math.IsNaN(dollars) || math.IsInf(dollars, 0) || dollars <= 0 {
 						a.flash("Enter a positive dollar amount", true)
 						return nil
 					}
-					cents := int64(dollars * 100)
+					cents := int64(math.Round(dollars * 100))
+					if cents <= 0 {
+						a.flash("Enter a positive dollar amount", true)
+						return nil
+					}
 					ver := ""
 					if a.balance != nil {
 						ver = a.balance.TermsVersion
 					}
 					return call(func(ctx context.Context) (*wire.Checkout, error) {
-						return a.api.Checkout(ctx, "cli_"+randomID("", 8), cents, ver)
+						return a.api.Checkout(ctx, sessionutil.RandomID("cli_", 8), cents, ver)
 					}, func(ch *wire.Checkout, err error) tea.Msg {
 						if err != nil {
 							return doneMsg{err: err}

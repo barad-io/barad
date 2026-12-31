@@ -6,13 +6,13 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
-	"unicode/utf8"
 
+	"github.com/barad-io/barad/internal/sessionutil"
 	"github.com/barad-io/barad/wire"
 )
 
 const (
-	defaultProjectID = "default"
+	defaultProjectID = wire.DefaultProjectID
 	maxLabelBytes    = 128
 )
 
@@ -122,13 +122,6 @@ func ExtractSessionID(raw string) string {
 	return s
 }
 
-func projectIDOf(s wire.Session) string {
-	if p := strings.TrimSpace(s.ProjectID); p != "" {
-		return p
-	}
-	return defaultProjectID
-}
-
 func projectNameOf(projectID string, projects []wire.Project) string {
 	if projectID == "" {
 		projectID = defaultProjectID
@@ -152,36 +145,10 @@ func sessionLabel(s wire.Session) string {
 }
 
 func sanitizeLabel(raw, fallback string) string {
-	var b strings.Builder
-	for _, r := range raw {
-		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
-			b.WriteByte(' ')
-			continue
-		}
-		b.WriteRune(r)
+	if strings.TrimSpace(fallback) == "" {
+		fallback = "Barad"
 	}
-	clean := strings.Join(strings.Fields(b.String()), " ")
-	if clean == "" {
-		clean = strings.TrimSpace(fallback)
-	}
-	if clean == "" {
-		return "Barad"
-	}
-	if len(clean) <= maxLabelBytes {
-		return clean
-	}
-	n := 0
-	for i := range clean {
-		_, sz := utf8.DecodeRuneInString(clean[i:])
-		if i+sz > maxLabelBytes {
-			break
-		}
-		n = i + sz
-	}
-	if n == 0 {
-		return "Barad"
-	}
-	return strings.TrimSpace(clean[:n])
+	return sessionutil.SanitizeLabel(raw, fallback, maxLabelBytes)
 }
 
 func spaceLabel(s wire.Session) string {
@@ -208,12 +175,12 @@ func findSessionPane(snap Snapshot, sessionID string) (Pane, bool) {
 // (space), mirroring Herdr's per-worktree isolation model. If the session is
 // already open, it reconciles the space/tab labels and focuses it; otherwise
 // it creates a dedicated space labeled "☁ <session>" and runs `barad --single`.
-func OpenSession(ctx context.Context, hc *Client, sess wire.Session, projects []wire.Project, focus bool) error {
+func OpenSession(ctx context.Context, hc *Client, sess wire.Session, focus bool) error {
 	snap, err := hc.Snapshot(ctx)
 	if err != nil {
 		return err
 	}
-	pid := projectIDOf(sess)
+	pid := sessionutil.ProjectOf(sess)
 	wsLabel := spaceLabel(sess)
 	tLabel := tabLabel(sess)
 

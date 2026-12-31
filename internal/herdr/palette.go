@@ -11,8 +11,10 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/barad-io/barad/internal/api"
+	"github.com/barad-io/barad/internal/sessionutil"
 	"github.com/barad-io/barad/internal/shell"
 	"github.com/barad-io/barad/wire"
 )
@@ -113,13 +115,12 @@ func runOpen(ctx context.Context, client *api.Client, hc *Client, rawTarget stri
 	if err != nil {
 		return err
 	}
-	projects, _ := client.Projects(ctx)
 	sess, ok := matchSession(sessions, query)
 	if !ok {
 		_ = hc.Notify(ctx, "Barad session not found", query)
 		return fmt.Errorf("no Barad session matching %q", query)
 	}
-	return OpenSession(ctx, hc, sess, projects, true)
+	return OpenSession(ctx, hc, sess, true)
 }
 
 func runShell(ctx context.Context, hc *Client, dir string) error {
@@ -248,23 +249,13 @@ func newPaletteModel(sessions []wire.Session, projects []wire.Project, agents []
 	if len(agents) == 0 {
 		agents = defaultHerdrAgents()
 	}
-	// Ensure Default project is always present.
-	hasDefault := false
-	for _, p := range projects {
-		if p.ProjectID == defaultProjectID {
-			hasDefault = true
-			break
-		}
-	}
-	if !hasDefault {
-		projects = append([]wire.Project{{ProjectID: defaultProjectID, Name: "Default"}}, projects...)
-	}
+	projects = sessionutil.OpenProjects(projects)
 
 	// Keep non-archived sessions sorted by most recent activity.
 	activeSessions := make([]wire.Session, 0, len(sessions))
 	var activeS *wire.Session
 	for _, s := range sessions {
-		if !s.ArchivedAt.IsZero() {
+		if sessionutil.IsArchived(s) {
 			continue
 		}
 		activeSessions = append(activeSessions, s)
@@ -360,7 +351,7 @@ func (m paletteModel) entries() []paletteEntry {
 		})
 	}
 	for _, s := range m.sessions {
-		pname := projectNameOf(projectIDOf(s), m.projects)
+		pname := projectNameOf(sessionutil.ProjectOf(s), m.projects)
 		openTag := ""
 		if m.openSIDs[s.SessionID] {
 			openTag = " · open"
@@ -385,7 +376,7 @@ func (m paletteModel) entries() []paletteEntry {
 		all = append(all,
 			paletteEntry{kind: entryShell, title: "Open VM Shell (split)", meta: "action · " + sessionLabel(s), search: "shell terminal ssh split vm", session: s},
 			paletteEntry{kind: entryRename, title: "Rename session", meta: "action · " + sessionLabel(s), search: "rename title session", session: s},
-			paletteEntry{kind: entryMove, title: "Move to project", meta: "action · " + projectNameOf(projectIDOf(s), m.projects), search: "move project workspace", session: s},
+			paletteEntry{kind: entryMove, title: "Move to project", meta: "action · " + projectNameOf(sessionutil.ProjectOf(s), m.projects), search: "move project workspace", session: s},
 			paletteEntry{kind: entryShare, title: "Share transcript link", meta: "action · publish URL", search: "share link publish transcript url", session: s},
 			paletteEntry{kind: entryArchive, title: "Archive session", meta: "action · close & archive", search: "archive close remove session", session: s},
 		)
@@ -609,83 +600,78 @@ func (m paletteModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-func paletteColors() (accent, text, muted, faint, rule, selBg, running, idle, warn, danger lipgloss.Style) {
-	c := lipgloss.Color
-	accent = lipgloss.NewStyle().Foreground(c("#ff5d38")).Bold(true)
-	text = lipgloss.NewStyle().Foreground(c("#ece8e0"))
-	muted = lipgloss.NewStyle().Foreground(c("#9aa1ab"))
-	faint = lipgloss.NewStyle().Foreground(c("#6c7685"))
-	rule = lipgloss.NewStyle().Foreground(c("#3b4452"))
-	selBg = lipgloss.NewStyle().Background(c("#242b3d"))
-	running = lipgloss.NewStyle().Foreground(c("#7aa2f7"))
-	idle = lipgloss.NewStyle().Foreground(c("#9ece6a"))
-	warn = lipgloss.NewStyle().Foreground(c("#e0af68"))
-	danger = lipgloss.NewStyle().Foreground(c("#f7768e"))
-	return
-}
+var (
+	palSelBg   = lipgloss.Color("#242b3d")
+	palAccent  = lipgloss.NewStyle().Foreground(lipgloss.Color("#ff5d38")).Bold(true)
+	palText    = lipgloss.NewStyle().Foreground(lipgloss.Color("#ece8e0"))
+	palMuted   = lipgloss.NewStyle().Foreground(lipgloss.Color("#9aa1ab"))
+	palFaint   = lipgloss.NewStyle().Foreground(lipgloss.Color("#6c7685"))
+	palRule    = lipgloss.NewStyle().Foreground(lipgloss.Color("#3b4452"))
+	palRunning = lipgloss.NewStyle().Foreground(lipgloss.Color("#7aa2f7"))
+	palIdle    = lipgloss.NewStyle().Foreground(lipgloss.Color("#9ece6a"))
+	palWarn    = lipgloss.NewStyle().Foreground(lipgloss.Color("#e0af68"))
+	palDanger  = lipgloss.NewStyle().Foreground(lipgloss.Color("#f7768e"))
+	palCursor  = lipgloss.NewStyle().Foreground(lipgloss.Color("#15161e")).Background(lipgloss.Color("#ff5d38"))
+)
 
 func renderRuleHeader(title string, width int) string {
-	accent, _, _, _, rule, _, _, _, _, _ := paletteColors()
 	prefix := "── "
 	head := title + " "
-	rem := max(4, width-len([]rune(prefix))-len([]rune(head)))
-	return rule.Render(prefix) + accent.Render(head) + rule.Render(strings.Repeat("─", rem))
+	rem := max(4, width-ansi.StringWidth(prefix)-ansi.StringWidth(head))
+	return palRule.Render(prefix) + palAccent.Render(head) + palRule.Render(strings.Repeat("─", rem))
 }
 
 func renderPaletteRow(e paletteEntry, width int, selected bool) string {
-	accent, text, muted, faint, _, _, running, idle, warn, danger := paletteColors()
-	bg := lipgloss.Color("#242b3d")
 	applyBg := func(s lipgloss.Style) lipgloss.Style {
 		if selected {
-			return s.Background(bg)
+			return s.Background(palSelBg)
 		}
 		return s
 	}
 
 	pointer := "  "
 	if selected {
-		pointer = applyBg(accent).Render("▸ ")
+		pointer = applyBg(palAccent).Render("▸ ")
 	}
 
 	var metaColor lipgloss.Style
 	switch e.kind {
 	case entryNew:
-		metaColor = faint
+		metaColor = palFaint
 	case entrySession:
 		switch api.StandingOf(e.session, e.session.LatestTerminalTurnID, false).Word {
 		case "running":
-			metaColor = running
+			metaColor = palRunning
 		case "error":
-			metaColor = danger
+			metaColor = palDanger
 		case "sign-in", "waking", "saving":
-			metaColor = warn
+			metaColor = palWarn
 		case "idle":
-			metaColor = idle
+			metaColor = palIdle
 		default:
-			metaColor = faint
+			metaColor = palFaint
 		}
 	default:
-		metaColor = muted
+		metaColor = palMuted
 	}
 
-	metaStr := e.meta
 	maxMeta := max(12, width/2)
-	metaStr = truncate(metaStr, maxMeta)
-	metaLen := len([]rune(metaStr))
-	maxTitle := max(10, width-2-metaLen-3)
-	titleStr := truncate(e.title, maxTitle)
-	titleLen := len([]rune(titleStr))
-	gap := max(2, width-2-titleLen-metaLen)
+	metaStr := ansi.Truncate(e.meta, maxMeta, "…")
+	metaW := ansi.StringWidth(metaStr)
+	maxTitle := max(10, width-2-metaW-3)
+	titleStr := ansi.Truncate(e.title, maxTitle, "…")
+	titleW := ansi.StringWidth(titleStr)
+	gap := max(2, width-2-titleW-metaW)
 
-	titleStyle := text
+	titleStyle := palText
 	if e.kind == entryNew {
-		titleStyle = accent
+		titleStyle = palAccent
 	} else if selected {
-		titleStyle = text.Bold(true)
+		titleStyle = palText.Bold(true)
 	}
 	return pointer +
 		applyBg(titleStyle).Render(titleStr) +
-		applyBg(text).Render(strings.Repeat(" ", gap)) +
+		applyBg(palText).Render(strings.Repeat(" ", gap)) +
 		applyBg(metaColor).Render(metaStr)
 }
 
@@ -694,9 +680,6 @@ func renderSimpleRow(label, meta string, width int, selected bool) string {
 }
 
 func (m paletteModel) View() tea.View {
-	accent, text, _, faint, _, _, _, _, _, _ := paletteColors()
-	cursorStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#15161e")).Background(lipgloss.Color("#ff5d38"))
-
 	var b strings.Builder
 	width := max(44, m.w-4)
 	maxRows := max(5, m.h-7)
@@ -706,16 +689,16 @@ func (m paletteModel) View() tea.View {
 	switch m.mode {
 	case modeBrowse:
 		b.WriteString(pad + renderRuleHeader("Barad · Sessions & Actions", width) + "\n\n")
-		prompt := accent.Render("/") + " "
+		prompt := palAccent.Render("/") + " "
 		if m.query == "" {
-			prompt += cursorStyle.Render(" ") + faint.Render(" Filter sessions or actions…")
+			prompt += palCursor.Render(" ") + palFaint.Render(" Filter sessions or actions…")
 		} else {
-			prompt += text.Render(m.query) + cursorStyle.Render(" ")
+			prompt += palText.Render(m.query) + palCursor.Render(" ")
 		}
 		b.WriteString(pad + prompt + "\n\n")
 		entries := m.entries()
 		if len(entries) == 0 {
-			b.WriteString(pad + faint.Render("  No matching sessions or actions.") + "\n")
+			b.WriteString(pad + palFaint.Render("  No matching sessions or actions.") + "\n")
 		} else {
 			start := 0
 			if m.sel >= maxRows {
@@ -726,14 +709,14 @@ func (m paletteModel) View() tea.View {
 				b.WriteString(pad + renderPaletteRow(entries[i], width, i == m.sel) + "\n")
 			}
 		}
-		b.WriteString("\n" + pad + faint.Render("↑/↓ move · Enter select · Esc close"))
+		b.WriteString("\n" + pad + palFaint.Render("↑/↓ move · Enter select · Esc close"))
 
 	case modeNewProject:
 		b.WriteString(pad + renderRuleHeader("New Barad Session · Step 1/2: Project", width) + "\n\n")
 		for i, p := range m.projects {
 			b.WriteString(pad + renderSimpleRow(p.Name, "workspace", width, i == m.sel) + "\n")
 		}
-		b.WriteString("\n" + pad + faint.Render("↑/↓ move · Enter next · Esc back"))
+		b.WriteString("\n" + pad + palFaint.Render("↑/↓ move · Enter next · Esc back"))
 
 	case modeNewAgent:
 		pname := projectNameOf(m.newProjID, m.projects)
@@ -741,19 +724,19 @@ func (m paletteModel) View() tea.View {
 		for i, a := range m.agents {
 			b.WriteString(pad + renderSimpleRow(a.Label, a.ID, width, i == m.sel) + "\n")
 		}
-		b.WriteString("\n" + pad + faint.Render("↑/↓ move · Enter create · Esc back"))
+		b.WriteString("\n" + pad + palFaint.Render("↑/↓ move · Enter create · Esc back"))
 
 	case modeRename:
 		b.WriteString(pad + renderRuleHeader("Rename Session", width) + "\n\n")
-		b.WriteString(pad + faint.Render("Name: ") + text.Render(m.input) + cursorStyle.Render(" ") + "\n\n")
-		b.WriteString(pad + faint.Render("Enter save · Esc cancel"))
+		b.WriteString(pad + palFaint.Render("Name: ") + palText.Render(m.input) + palCursor.Render(" ") + "\n\n")
+		b.WriteString(pad + palFaint.Render("Enter save · Esc cancel"))
 
 	case modeMoveProject:
 		b.WriteString(pad + renderRuleHeader("Move Session to Project", width) + "\n\n")
 		for i, p := range m.projects {
 			b.WriteString(pad + renderSimpleRow(p.Name, "project", width, i == m.sel) + "\n")
 		}
-		b.WriteString("\n" + pad + faint.Render("↑/↓ move · Enter move · Esc back"))
+		b.WriteString("\n" + pad + palFaint.Render("↑/↓ move · Enter move · Esc back"))
 
 	case modeArchiveConfirm:
 		name := ""
@@ -761,24 +744,13 @@ func (m paletteModel) View() tea.View {
 			name = sessionLabel(*m.activeS)
 		}
 		b.WriteString(pad + renderRuleHeader("Archive Session", width) + "\n\n")
-		b.WriteString(pad + text.Render(fmt.Sprintf("Archive %q and close its Herdr tab?", name)) + "\n\n")
-		b.WriteString(pad + faint.Render("y / Enter confirm · n / Esc cancel"))
+		b.WriteString(pad + palText.Render(fmt.Sprintf("Archive %q and close its Herdr tab?", name)) + "\n\n")
+		b.WriteString(pad + palFaint.Render("y / Enter confirm · n / Esc cancel"))
 	}
 
 	v := tea.NewView(b.String())
 	v.AltScreen = true
 	return v
-}
-
-func truncate(s string, maxChars int) string {
-	r := []rune(s)
-	if len(r) <= maxChars {
-		return s
-	}
-	if maxChars <= 1 {
-		return string(r[:maxChars])
-	}
-	return string(r[:maxChars-1]) + "…"
 }
 
 func runPalette(ctx context.Context, client *api.Client, hc *Client, startNew bool) error {
@@ -813,13 +785,13 @@ func runPalette(ctx context.Context, client *api.Client, hc *Client, startNew bo
 	if !ok || res.cancelled || res.outcome == nil {
 		return nil
 	}
-	return executeOutcome(ctx, client, hc, res.outcome, projects, active)
+	return executeOutcome(ctx, client, hc, res.outcome, active)
 }
 
-func executeOutcome(ctx context.Context, client *api.Client, hc *Client, out *paletteOutcome, projects []wire.Project, active ActivePane) error {
+func executeOutcome(ctx context.Context, client *api.Client, hc *Client, out *paletteOutcome, active ActivePane) error {
 	switch out.action {
 	case entrySession:
-		return OpenSession(ctx, hc, out.session, projects, true)
+		return OpenSession(ctx, hc, out.session, true)
 	case entryNew:
 		created, err := client.CreateSession(ctx, api.NewSession{
 			Agent:     out.agentID,
@@ -829,7 +801,7 @@ func executeOutcome(ctx context.Context, client *api.Client, hc *Client, out *pa
 			_ = hc.Notify(ctx, "Barad", "Could not create session: "+err.Error())
 			return err
 		}
-		return OpenSession(ctx, hc, *created, projects, true)
+		return OpenSession(ctx, hc, *created, true)
 	case entryShell:
 		if active.PaneID == "" {
 			return nil
@@ -859,7 +831,7 @@ func executeOutcome(ctx context.Context, client *api.Client, hc *Client, out *pa
 			_ = hc.Notify(ctx, "Barad", "Move failed: "+err.Error())
 			return err
 		}
-		return OpenSession(ctx, hc, *moved, projects, true)
+		return OpenSession(ctx, hc, *moved, true)
 	case entryShare:
 		shared, err := client.Share(ctx, out.session.SessionID)
 		if err != nil {

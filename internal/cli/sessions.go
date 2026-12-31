@@ -1,8 +1,6 @@
 package cli
 
 import (
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
@@ -60,10 +58,7 @@ var sessionsList = command{
 		}
 		only := ""
 		if q := c.str("project"); q != "" {
-			candidates := openProjects
-			if !hasDefault(candidates) {
-				candidates = append([]wire.Project{{ProjectID: wire.DefaultProjectID, Name: wire.DefaultProjectName}}, candidates...)
-			}
+			candidates := sessionutil.OpenProjects(openProjects)
 			p, err := pick("project", q, candidates, func(p wire.Project) string { return p.ProjectID }, func(p wire.Project) string { return p.Name })
 			if err != nil {
 				return err
@@ -151,21 +146,13 @@ var sessionsShow = command{
 		if effort == "" {
 			effort = "—"
 		}
-		modelLabel := s.Model
-		if modelLabel == "" || strings.EqualFold(modelLabel, "default") {
-			modelLabel = "default"
+		var agents []wire.AgentSpec
+		if strings.TrimSpace(s.Model) == "" || strings.EqualFold(strings.TrimSpace(s.Model), "default") {
 			if cat, err := c.api.Agents(c.ctx); err == nil {
-				hid := s.HarnessID()
-				for _, ag := range cat.Agents {
-					if strings.EqualFold(ag.ID, hid) {
-						if resolved := sessionutil.ResolvedDefaultModel(ag); resolved != "" {
-							modelLabel = "default (" + resolved + ")"
-						}
-						break
-					}
-				}
+				agents = cat.Agents
 			}
 		}
+		modelLabel := sessionutil.DisplayModel(s, agents)
 		if s.FastMode {
 			modelLabel += " (fast)"
 		}
@@ -265,7 +252,7 @@ var sessionsNew = command{
 			return err
 		}
 		if task := strings.Join(c.args, " "); strings.TrimSpace(task) != "" {
-			if _, err := c.api.SendMessage(c.ctx, s.SessionID, requestID(), task, nil); err != nil {
+			if _, err := c.api.SendMessage(c.ctx, s.SessionID, sessionutil.RandomID("msg_", 8), task, nil); err != nil {
 				return fmt.Errorf("started %s, but could not send it the task: %w", s.SessionID, err)
 			}
 			if c.flag("wait") {
@@ -551,12 +538,6 @@ func ago(t time.Time) string {
 		return fmt.Sprintf("%dh ago", int(d.Hours()))
 	}
 	return fmt.Sprintf("%dd ago", int(d.Hours()/24))
-}
-
-func requestID() string {
-	b := make([]byte, 8)
-	_, _ = rand.Read(b)
-	return "msg_" + hex.EncodeToString(b)
 }
 
 func firstNonEmpty(a, b string) string {

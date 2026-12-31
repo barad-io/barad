@@ -159,7 +159,7 @@ func renderRun(c *conversation, p part, last bool, w int, work prefs.Work, frame
 		}
 		out = append(out, Line{S(ansi.Truncate(label, w, "…"), SFaint)})
 		for _, s := range p.steps {
-			if s.kind != "reasoning" && s.result != nil && readResult(s.result).failure(s.kind) != "" {
+			if s.kind != "reasoning" && s.result != nil && s.resultData().failure(s.kind) != "" {
 				out = append(out, renderStep(s, false, w, prefs.WorkShown, frame)...)
 			}
 		}
@@ -183,7 +183,7 @@ func renderRun(c *conversation, p part, last bool, w int, work prefs.Work, frame
 				active = append(active, s)
 			} else {
 				completed = append(completed, s)
-				if readResult(s.result).failure(s.kind) != "" {
+				if s.resultData().failure(s.kind) != "" {
 					failed = append(failed, s)
 				}
 			}
@@ -393,7 +393,7 @@ func renderStep(s *step, running bool, w int, work prefs.Work, frame int) []Line
 		return out
 	}
 
-	r := readResult(s.result)
+	r := s.resultData()
 	failure := ""
 	if s.result != nil {
 		failure = r.failure(s.kind)
@@ -582,6 +582,33 @@ func renderStep(s *step, running bool, w int, work prefs.Work, frame int) []Line
 	return out
 }
 
+func eachEditPair(args map[string]any, fn func(oldText, newText string)) {
+	if edits, ok := args["edits"].([]any); ok {
+		for _, e := range edits {
+			m, _ := e.(map[string]any)
+			oldT, _ := m["old_text"].(string)
+			newT, _ := m["new_text"].(string)
+			fn(oldT, newT)
+		}
+		return
+	}
+	oldT, _ := args["old_string"].(string)
+	if oldT == "" {
+		oldT, _ = args["old_text"].(string)
+	}
+	if oldT == "" {
+		oldT, _ = args["Target"].(string)
+	}
+	newT, _ := args["new_string"].(string)
+	if newT == "" {
+		newT, _ = args["new_text"].(string)
+	}
+	if newT == "" {
+		newT, _ = args["Replacement"].(string)
+	}
+	fn(oldT, newT)
+}
+
 func renderEditDiff(args map[string]any, w int, full bool) []Line {
 	var out []Line
 	maxLines := 12
@@ -595,7 +622,7 @@ func renderEditDiff(args map[string]any, w int, full bool) []Line {
 		out = append(out, Line{S(ansi.Truncate(prefix+" "+strings.ReplaceAll(text, "\t", "  "), w, "…"), st)})
 		return true
 	}
-	emitPair := func(oldText, newText string) {
+	eachEditPair(args, func(oldText, newText string) {
 		if oldText != "" {
 			for _, l := range strings.Split(strings.TrimSuffix(oldText, "\n"), "\n") {
 				if !addLine("-", l, SDanger) {
@@ -610,31 +637,7 @@ func renderEditDiff(args map[string]any, w int, full bool) []Line {
 				}
 			}
 		}
-	}
-	if edits, ok := args["edits"].([]any); ok {
-		for _, e := range edits {
-			m, _ := e.(map[string]any)
-			oldT, _ := m["old_text"].(string)
-			newT, _ := m["new_text"].(string)
-			emitPair(oldT, newT)
-		}
-	} else {
-		oldT, _ := args["old_string"].(string)
-		if oldT == "" {
-			oldT, _ = args["old_text"].(string)
-		}
-		if oldT == "" {
-			oldT, _ = args["Target"].(string)
-		}
-		newT, _ := args["new_string"].(string)
-		if newT == "" {
-			newT, _ = args["new_text"].(string)
-		}
-		if newT == "" {
-			newT, _ = args["Replacement"].(string)
-		}
-		emitPair(oldT, newT)
-	}
+	})
 	return out
 }
 
@@ -870,7 +873,7 @@ func toolSummary(s *step) string {
 func webSearchFields(s *step) map[string]any {
 	merged := map[string]any{}
 	if s.result != nil {
-		for k, v := range readResult(s.result).value {
+		for k, v := range s.resultData().value {
 			merged[k] = v
 		}
 	}
@@ -1099,7 +1102,7 @@ func telling(output []string) string {
 }
 
 func editCounts(args map[string]any) (add, del int) {
-	countPair := func(oldText, newText string) {
+	eachEditPair(args, func(oldText, newText string) {
 		have := map[string]int{}
 		for _, l := range strings.Split(oldText, "\n") {
 			if l != "" {
@@ -1119,31 +1122,7 @@ func editCounts(args map[string]any) (add, del int) {
 		for _, n := range have {
 			del += n
 		}
-	}
-	if edits, ok := args["edits"].([]any); ok {
-		for _, e := range edits {
-			m, _ := e.(map[string]any)
-			oldT, _ := m["old_text"].(string)
-			newT, _ := m["new_text"].(string)
-			countPair(oldT, newT)
-		}
-		return add, del
-	}
-	oldT, _ := args["old_string"].(string)
-	if oldT == "" {
-		oldT, _ = args["old_text"].(string)
-	}
-	if oldT == "" {
-		oldT, _ = args["Target"].(string)
-	}
-	newT, _ := args["new_string"].(string)
-	if newT == "" {
-		newT, _ = args["new_text"].(string)
-	}
-	if newT == "" {
-		newT, _ = args["Replacement"].(string)
-	}
-	countPair(oldT, newT)
+	})
 	return add, del
 }
 

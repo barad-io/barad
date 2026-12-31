@@ -7,8 +7,6 @@ package tui
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"slices"
@@ -43,7 +41,6 @@ type app struct {
 	prefs         prefs.Prefs
 	terminalLight *bool
 	exit          error
-	farewell      string
 
 	// Account state.
 	sessions            []wire.Session
@@ -135,9 +132,6 @@ func Run(client *api.Client, opts Options) error {
 	go a.follow(ctx, p)
 	if _, err := p.Run(); err != nil {
 		return err
-	}
-	if a.farewell != "" {
-		fmt.Println(a.farewell)
 	}
 	return a.exit
 }
@@ -350,7 +344,6 @@ type (
 		err            error
 		relist         bool
 		resync         bool
-		open           string
 		session        *wire.Session
 		detach         bool
 		reloadProjects bool
@@ -635,7 +628,7 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if a.conv != nil {
 			sid = a.conv.id
 		}
-		shouldFlush, cmd := a.sb.onAltExited(msg, sid, a.h)
+		shouldFlush, cmd := a.sb.onAltExited(msg, sid)
 		if shouldFlush {
 			return a, a.flushCommitted()
 		}
@@ -665,7 +658,7 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, nil
 
 	case flushPendingMsg:
-		return a, a.sb.onFlushPending(msg, a.inAltScreen(), a.h)
+		return a, a.sb.onFlushPending(msg, a.inAltScreen())
 
 	case onlineMsg:
 		wasOffline := !a.online
@@ -720,7 +713,7 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			switch {
 			case s.MachineStatus == wire.MachineStatusDeleting:
-			case !s.ArchivedAt.IsZero() || s.MachineStatus == wire.MachineStatusArchived:
+			case sessionutil.IsArchived(s):
 				a.archived = append(a.archived, s)
 			default:
 				a.sessions = append(a.sessions, s)
@@ -994,6 +987,10 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			a.projects = msg.projects
 			a.projectsLoaded = true
 			a.refreshListOverlay(ovProjects, func(*listOverlay) *listOverlay { return a.buildProjectsOverlay() })
+			if a.conv != nil {
+				a.refreshListOverlay(ovSettings, func(*listOverlay) *listOverlay { return a.buildSettingsOverlay(a.conv.session) })
+				a.refreshListOverlay(ovMoveProject, func(*listOverlay) *listOverlay { return a.buildMoveProjectOverlay(a.conv.session) })
+			}
 			return a, a.emitStatus()
 		}
 		return a, nil
@@ -1047,9 +1044,20 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, nil
 
 	case filesLoadedMsg:
+		matchesOverlay := false
+		if msg.openOverlay && a.conv != nil && a.conv.id == msg.sessionID {
+			if lo, ok := a.ov.(*listOverlay); ok && lo.kind == ovFiles && (lo.loadingDir == "" || lo.loadingDir == msg.dir) {
+				matchesOverlay = true
+			}
+		}
 		if msg.err != nil {
-			if msg.openOverlay {
-				a.ov = nil
+			if matchesOverlay {
+				if lo, ok := a.ov.(*listOverlay); ok && len(lo.items) > 0 {
+					lo.loading = ""
+					lo.loadingDir = ""
+				} else {
+					a.ov = nil
+				}
 				a.flash(msg.err.Error(), true)
 			}
 			return a, nil
@@ -1071,7 +1079,7 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 			}
 		}
-		if msg.openOverlay {
+		if matchesOverlay {
 			a.ov = a.buildFilesOverlay(msg.sessionID, msg.dir, msg.entries)
 		}
 		if len(cmds) > 0 {
@@ -1184,7 +1192,7 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.ov = nil
 		a.flash("Share link printed above", false)
 		line := Line{S("Published share link: ", SMuted), S(msg.url, linked(SAgent.Underline(true), msg.url))}.Paint(nil, 0)
-		return a, tea.Println(line)
+		return a, a.sb.queuePrint([]string{"", line})
 
 	case publicationsLoadedMsg:
 		if msg.err != nil {
@@ -1254,18 +1262,14 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.reloadReposFor != "" {
 			cmds = append(cmds, a.loadSessionRepos(msg.reloadReposFor))
 		}
-		if msg.open != "" {
-			for _, s := range a.sessions {
-				if s.SessionID == msg.open {
-					cmds = append(cmds, a.attachSession(s))
-					break
-				}
-			}
-		}
 		return a, tea.Batch(cmds...)
 
 	case tea.PasteMsg:
+		if a.transcript != nil {
+			return a, nil
+		}
 		if a.ov != nil {
+			a.pasteIntoOverlay(msg.Content)
 			return a, nil
 		}
 		pasted := strings.TrimSpace(msg.Content)
@@ -1441,7 +1445,7 @@ func (a *app) handleKey(k tea.KeyPressMsg) tea.Cmd {
 			}
 			return a.openPicker("")
 		}
-		if !a.conv.session.ArchivedAt.IsZero() || a.conv.session.MachineStatus == wire.MachineStatusArchived {
+		if sessionutil.IsArchived(a.conv.session) {
 			return nil
 		}
 		if !a.conv.session.IsV2() {
@@ -1599,7 +1603,43 @@ func (a *app) windowTitle() string {
 	if a.conv == nil {
 		return "barad"
 	}
-	return sessionTitle(a.conv.session) + " · barad"
+	return sessionutil.SanitizeLabel(sessionTitle(a.conv.session), "barad", 128) + " · barad"
+}
+
+func singleLinePaste(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", " ")
+	s = strings.ReplaceAll(s, "\r", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	return s
+}
+
+func (a *app) pasteIntoOverlay(content string) {
+	switch ov := a.ov.(type) {
+	case *pickerOverlay:
+		ov.filter.Insert(singleLinePaste(content))
+		ov.sel = 0
+		ov.selID = ""
+	case *newSessionOverlay:
+		if !ov.editingText {
+			return
+		}
+		switch {
+		case ov.editCustom:
+			ov.customModel.Insert(singleLinePaste(content))
+		case ov.field == 5:
+			ov.name.Insert(singleLinePaste(content))
+		case ov.field == 7:
+			ov.prompt.Insert(content)
+		}
+	case *modelOverlay:
+		if ov.editCustom {
+			ov.custom.Insert(singleLinePaste(content))
+		}
+	case *listOverlay:
+		if ov.input != nil {
+			ov.input.editor.Insert(singleLinePaste(content))
+		}
+	}
 }
 
 // ---------------------------------------------------------------- primary-buffer flushing
@@ -1682,7 +1722,7 @@ func (a *app) flushCommitted() tea.Cmd {
 		return nil
 	}
 	a.sb.flushedWidth = w
-	return a.sb.queuePrint(lines, a.h)
+	return a.sb.queuePrint(lines)
 }
 
 // ---------------------------------------------------------------- actions & API calls
@@ -1823,7 +1863,7 @@ func (a *app) sendMessage() tea.Cmd {
 	c := a.conv
 	text := strings.TrimSpace(a.comp.Value())
 	atts := a.attach
-	reqID := randomID("msg_", 8)
+	reqID := sessionutil.RandomID("msg_", 8)
 	pending := api.PendingMessage{RequestID: reqID, Text: text, Kind: "sending", CreatedAt: a.now}
 	for _, at := range atts {
 		pending.Media = append(pending.Media, wire.PromptMediaRef{Filename: at.Name, MediaType: at.MediaType})
@@ -1847,7 +1887,7 @@ func (a *app) sendMessage() tea.Cmd {
 		defer cancel()
 		var ids []string
 		for _, at := range atts {
-			mid, err := a.api.UploadMedia(ctx, id, reqID, randomID("media_", 10), at.Name, at.MediaType, at.Data)
+			mid, err := a.api.UploadMedia(ctx, id, reqID, sessionutil.RandomID("media_", 10), at.Name, at.MediaType, at.Data)
 			if err != nil {
 				return sentMsg{id, reqID, text, atts, err}
 			}
@@ -1879,7 +1919,7 @@ func (a *app) execShell() tea.Cmd {
 		return nil
 	}
 	s := a.conv.session
-	if !s.ArchivedAt.IsZero() || s.MachineStatus == wire.MachineStatusArchived {
+	if sessionutil.IsArchived(s) {
 		a.flash("Archived session has no workspace VM", true)
 		return nil
 	}
@@ -1893,7 +1933,7 @@ func (a *app) execLogin() tea.Cmd {
 		return nil
 	}
 	s := a.conv.session
-	if !s.ArchivedAt.IsZero() || s.MachineStatus == wire.MachineStatusArchived {
+	if sessionutil.IsArchived(s) {
 		a.flash("Archived session has no workspace VM", true)
 		return nil
 	}
@@ -2046,10 +2086,7 @@ func (a *app) loadEnv(owner api.EnvironmentOwner) tea.Cmd {
 
 func (a *app) loadUsage() tea.Cmd {
 	days := a.usageDays
-	tz := time.Local.String()
-	if tz == "Local" {
-		tz = "UTC"
-	}
+	tz := sessionutil.TimeZone()
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
@@ -2097,6 +2134,9 @@ func (a *app) loadAccountInfo() tea.Cmd {
 }
 
 func (a *app) notifyBackgroundTransitions(prevByID map[string]wire.Session) {
+	if a.prefs.Silent {
+		return
+	}
 	var authNames, failNames, doneNames []string
 	for _, s := range a.sessions {
 		if a.conv != nil && s.SessionID == a.conv.id {
@@ -2134,10 +2174,4 @@ func (a *app) notifyBackgroundTransitions(prevByID map[string]wire.Session) {
 
 func (a *app) flash(msg string, bad bool) {
 	a.toast, a.toastBad, a.toastAt = msg, bad, a.now
-}
-
-func randomID(prefix string, n int) string {
-	b := make([]byte, n)
-	_, _ = rand.Read(b)
-	return prefix + hex.EncodeToString(b)
 }

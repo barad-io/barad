@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"fmt"
 	"image/color"
 	"net/url"
 	"os/exec"
@@ -30,6 +31,16 @@ func S(text string, style lipgloss.Style) Seg { return Seg{Text: text, Style: st
 // PS wraps text already painted by a trusted internal renderer.
 func PS(text string) Seg { return Seg{Text: text, PreStyled: true} }
 
+var utf8C1Replacer = strings.NewReplacer(
+	"\u009b", "\x1b[", // CSI
+	"\u009d", "\x1b]", // OSC
+	"\u0090", "\x1bP", // DCS
+	"\u0098", "\x1bX", // SOS
+	"\u009e", "\x1b^", // PM
+	"\u009f", "\x1b_", // APC
+	"\u009c", "\x1b\\", // ST
+)
+
 // SanitizeTerminalText strips ANSI/OSC/DCS escape sequences and C0/C1 control
 // characters (preserving \n and \t) so untrusted remote text can never inject
 // terminal control sequences (OSC 52 clipboard writes, OSC 8 spoofed links,
@@ -38,18 +49,42 @@ func SanitizeTerminalText(s string) string {
 	if s == "" {
 		return ""
 	}
-	if strings.ContainsAny(s, "\x1b\x9b\x9d\x90\x98\x9e\x9f") {
-		s = ansi.Strip(s)
-	}
+	hasEsc := false
+	hasUTF8C1 := false
 	clean := true
-	for _, r := range s {
-		if r == '\r' || (r < 0x20 && r != '\n' && r != '\t') || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
-			clean = false
-			break
+	for i := 0; i < len(s); {
+		b := s[i]
+		if b < 0x80 {
+			if b == 0x1b {
+				hasEsc = true
+				clean = false
+			} else if b == '\r' || (b < 0x20 && b != '\n' && b != '\t') || b == 0x7f {
+				clean = false
+			}
+			i++
+			continue
 		}
+		r, sz := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && sz == 1 {
+			if b >= 0x80 && b <= 0x9f {
+				hasEsc = true
+				clean = false
+			}
+		} else if r >= 0x80 && r <= 0x9f {
+			hasUTF8C1 = true
+			hasEsc = true
+			clean = false
+		}
+		i += sz
 	}
 	if clean {
 		return s
+	}
+	if hasUTF8C1 {
+		s = utf8C1Replacer.Replace(s)
+	}
+	if hasEsc {
+		s = ansi.Strip(s)
 	}
 	var b strings.Builder
 	b.Grow(len(s))
@@ -237,16 +272,6 @@ func splitKeepSpaces(s string) []string {
 	return out
 }
 
-// Indent prefixes every line with n spaces.
-func Indent(lines []Line, n int) []Line {
-	out := make([]Line, len(lines))
-	pad := strings.Repeat(" ", max(0, n))
-	for i, l := range lines {
-		out[i] = append(Line{S(pad, lipgloss.NewStyle())}, l...)
-	}
-	return out
-}
-
 // PadRight pads s to w cells, or truncates it with an ellipsis.
 func PadRight(s string, w int) string {
 	if w <= 0 {
@@ -312,8 +337,26 @@ func linked(st lipgloss.Style, address string) lipgloss.Style {
 }
 
 func openable(address string) bool {
+	if address == "" {
+		return false
+	}
+	for _, r := range address {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+			return false
+		}
+	}
 	u, err := url.Parse(address)
-	return err == nil && (u.Scheme == "https" || (u.Scheme == "http" && u.Host != "") || u.Scheme == "mailto")
+	if err != nil {
+		return false
+	}
+	switch u.Scheme {
+	case "https", "http":
+		return u.Host != ""
+	case "mailto":
+		return u.Opaque != ""
+	default:
+		return false
+	}
 }
 
 var bareURL = regexp.MustCompile(`https?://[^\s<>"'` + "`" + `]+[^\s<>"'.,;:!?)\]}` + "`" + `]`)
@@ -329,8 +372,11 @@ func linkify(text string, st lipgloss.Style) []Seg {
 	return append(out, S(text[last:], st))
 }
 
-// OpenURL hands a URL to the system's browser. Tests replace it.
+// OpenURL hands a safe URL to the system's browser. Tests replace it.
 var OpenURL = func(address string) error {
+	if !openable(address) {
+		return fmt.Errorf("refusing to open unsupported URL %q", address)
+	}
 	switch runtime.GOOS {
 	case "darwin":
 		return exec.Command("open", address).Start()

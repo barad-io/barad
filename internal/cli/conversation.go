@@ -120,7 +120,7 @@ var sessionsLog = command{
 			}
 			if !c.asJSON {
 				outText := msgs[0].Text
-				if _, tty := c.terminal(); tty {
+				if _, tty := c.outTerminal(); tty {
 					outText = tui.SanitizeTerminalText(outText)
 				}
 				_, err := fmt.Fprintln(c.out, outText)
@@ -191,7 +191,7 @@ func (c *call) print(msgs []tui.Message) {
 		}
 		fmt.Fprintln(c.out, head)
 		text := m.Text
-		if _, tty := c.terminal(); tty {
+		if _, tty := c.outTerminal(); tty {
 			text = tui.SanitizeTerminalText(text)
 		}
 		for _, line := range strings.Split(strings.TrimRight(text, "\n"), "\n") {
@@ -237,10 +237,10 @@ var send = command{
 			return errors.New("missing the message")
 		}
 		before := s.LatestTerminalTurnID
-		id := requestID()
+		id := sessionutil.RandomID("msg_", 8)
 		var media []string
 		for _, f := range files {
-			mid, err := c.api.UploadMedia(c.ctx, s.SessionID, id, "media_"+strings.TrimPrefix(requestID(), "msg_"), f.Name, f.MediaType, f.Data)
+			mid, err := c.api.UploadMedia(c.ctx, s.SessionID, id, sessionutil.RandomID("media_", 8), f.Name, f.MediaType, f.Data)
 			if err != nil {
 				return err
 			}
@@ -260,7 +260,7 @@ var send = command{
 // waitForReply waits for a session to finish a turn after before, then
 // prints its reply. A turn that failed is an error.
 func (c *call) waitForReply(s wire.Session, before string) error {
-	if _, ok := c.terminal(); ok && !c.asJSON {
+	if _, ok := c.outTerminal(); ok && !c.asJSON {
 		fmt.Fprintf(c.out, "Waiting for %s to reply… (Ctrl+C stops waiting; the agent carries on)\n\n", sessionName(s))
 	}
 	for {

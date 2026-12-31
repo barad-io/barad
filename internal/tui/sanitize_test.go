@@ -5,7 +5,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
+	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/barad-io/barad/internal/api"
 	"github.com/barad-io/barad/wire"
@@ -23,6 +25,9 @@ func TestSanitizeTerminalTextStripsUntrustedEscapes(t *testing.T) {
 		{"csi_erase_and_color", "\x1b[2J\x1b[H\x1b[31mred\x1b[0m", "red"},
 		{"dcs_payload", "a\x1bP+q544e\x1b\\b", "ab"},
 		{"c1_8bit_csi", "x\x9b31my\x9b0mz", "xyz"},
+		{"c1_utf8_csi", "x\u009b31my\u009b0mz", "xyz"},
+		{"c1_utf8_osc52", "hi\u009d52;c;cHduZWQ=\u009cthere", "hithere"},
+		{"valid_utf8_with_0x9b_byte", "ś ▸ 日本語 ✓", "ś ▸ 日本語 ✓"},
 		{"cr_and_c0_controls", "line1\r\nline2\t\x00\x07\x08\x7fok", "line1\nline2\tok"},
 	}
 	for _, tc := range cases {
@@ -95,5 +100,103 @@ func TestRegatedCommittedUserItemResetsScrollback(t *testing.T) {
 	}
 	if !a.sb.isClearing() {
 		t.Fatalf("expected scrollback to enter clearing phase after re-gate")
+	}
+}
+
+func TestOpenableRejectsControlsAndUnsafeSchemes(t *testing.T) {
+	for _, good := range []string{"https://app.barad.io/path?a=1", "http://127.0.0.1:3000", "mailto:support@barad.io"} {
+		if !openable(good) {
+			t.Errorf("openable(%q) = false, want true", good)
+		}
+	}
+	for _, bad := range []string{
+		"",
+		"https://",
+		"http://",
+		"mailto:",
+		"file:///etc/passwd",
+		"javascript:alert(1)",
+		"https://example.com\x1b]52;c;YmFk\x07",
+		"https://example.com/\nnewline",
+		"https://example.com/\u009b31m",
+	} {
+		if openable(bad) {
+			t.Errorf("openable(%q) = true, want false", bad)
+		}
+	}
+}
+
+func TestWave5TUIHardeningAndUX(t *testing.T) {
+	// 1. Slash command 3-tier ranking puts exact aliases first.
+	for q, want := range map[string]string{
+		"/n": "/new",
+		"/e": "/edit",
+		"/q": "/quit",
+		"/m": "/model",
+		"/s": "/sessions",
+	} {
+		m := slashMatches(q, false)
+		if len(m) == 0 || m[0].name != want {
+			t.Fatalf("slashMatches(%q)[0] = %v, want %s", q, m, want)
+		}
+	}
+
+	// 2. statusTracker UTF-8-safe truncation never splits multi-byte runes.
+	var st statusTracker
+	longName := strings.Repeat("é", 40) + "\x1b]0;evil\x07"
+	conv := newConversation(wire.Session{SessionID: "ses_1", Name: longName, Agent: "claude", RuntimeVersion: 2})
+	ps := st.compute(conv)
+	if !utf8.ValidString(ps.Title) || len(ps.Title) > 64 || strings.Contains(ps.Title, "\x1b") {
+		t.Fatalf("invalid status title: %q (len=%d)", ps.Title, len(ps.Title))
+	}
+
+	// 3. windowTitle sanitizes control sequences.
+	a, _ := setupApp(t, Options{SessionQuery: "checkout"})
+	a.conv.session.Name = "Fix\x1b]2;pwned\x07\nbug"
+	if wt := a.windowTitle(); strings.Contains(wt, "\x1b") || strings.Contains(wt, "\n") {
+		t.Fatalf("windowTitle leaked control chars: %q", wt)
+	}
+
+	// 4. Paste routes into active overlay editor and is ignored in transcript pager.
+	a.comp.Reset()
+	a.transcript = &transcriptPager{}
+	_, _ = a.Update(tea.PasteMsg{Content: "ignored-in-pager"})
+	if a.comp.Value() != "" {
+		t.Fatalf("paste leaked to composer while in pager: %q", a.comp.Value())
+	}
+	a.transcript = nil
+
+	a.ov = &listOverlay{kind: ovSettings, input: &inputPrompt{label: "Rename:"}}
+	_, _ = a.Update(tea.PasteMsg{Content: "new-name\nline2"})
+	lo := a.ov.(*listOverlay)
+	if got := lo.input.editor.Value(); got != "new-name line2" {
+		t.Fatalf("paste into listOverlay input = %q, want %q", got, "new-name line2")
+	}
+
+	// 5. refreshListOverlay preserves active input/confirm/viewer/parent.
+	parent := &listOverlay{kind: ovProjects}
+	lo.parent = parent
+	a.refreshListOverlay(ovSettings, func(*listOverlay) *listOverlay { return a.buildSettingsOverlay(a.conv.session) })
+	lo2 := a.ov.(*listOverlay)
+	if lo2.input == nil || lo2.input.editor.Value() != "new-name line2" || lo2.parent != parent {
+		t.Fatalf("refreshListOverlay dropped active input or parent: input=%v parent=%v", lo2.input, lo2.parent)
+	}
+
+	// 6. Silent preference suppresses background transition toasts.
+	a.ov = nil
+	a.toast = ""
+	a.prefs.Silent = true
+	prev := map[string]wire.Session{
+		"ses_other": {SessionID: "ses_other", Name: "Other", LatestTerminalTurnID: "t1"},
+	}
+	a.sessions = append(a.sessions, wire.Session{
+		SessionID:                "ses_other",
+		Name:                     "Other",
+		LatestTerminalTurnID:     "t2",
+		LatestTerminalTurnStatus: wire.TurnStatusCompleted,
+	})
+	a.notifyBackgroundTransitions(prev)
+	if a.toast != "" {
+		t.Fatalf("expected silent mode to suppress background toast, got %q", a.toast)
 	}
 }

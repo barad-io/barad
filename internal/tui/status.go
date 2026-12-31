@@ -6,6 +6,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 
+	"github.com/barad-io/barad/internal/sessionutil"
 	"github.com/barad-io/barad/wire"
 )
 
@@ -60,10 +61,7 @@ func (st *statusTracker) compute(c *conversation) ansi.ProgramStatus {
 	}
 	s := c.session
 	id := programStatusID(s.SessionID)
-	title := sessionTitle(s)
-	if len(title) > 64 {
-		title = title[:64]
-	}
+	title := sessionutil.SanitizeLabel(sessionTitle(s), "barad", 64)
 
 	switch {
 	case s.MachineStatus == wire.MachineStatusBroken:

@@ -4,6 +4,8 @@
 package sessionutil
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"mime"
@@ -34,10 +36,108 @@ func WorkspaceAbsPath(p string) string {
 
 // ProjectOf returns s's project ID, defaulting to wire.DefaultProjectID.
 func ProjectOf(s wire.Session) string {
-	if s.ProjectID == "" {
-		return wire.DefaultProjectID
+	if p := strings.TrimSpace(s.ProjectID); p != "" {
+		return p
 	}
-	return s.ProjectID
+	return wire.DefaultProjectID
+}
+
+// IsArchived reports whether s has been archived.
+func IsArchived(s wire.Session) bool {
+	return !s.ArchivedAt.IsZero() || s.MachineStatus == wire.MachineStatusArchived
+}
+
+// OpenProjects returns the Default project first (preserving custom Default
+// metadata if present in projects) followed by all non-closing projects,
+// deduplicated by ProjectID.
+func OpenProjects(projects []wire.Project) []wire.Project {
+	out := []wire.Project{{ProjectID: wire.DefaultProjectID, Name: wire.DefaultProjectName}}
+	seen := map[string]bool{wire.DefaultProjectID: true}
+	for _, p := range projects {
+		if p.ProjectID == wire.DefaultProjectID {
+			out[0] = p
+			continue
+		}
+		if seen[p.ProjectID] || !p.ClosingAt.IsZero() {
+			continue
+		}
+		seen[p.ProjectID] = true
+		out = append(out, p)
+	}
+	return out
+}
+
+// SanitizeLabel strips control characters, collapses whitespace, applies
+// fallback when empty, and truncates UTF-8-safely to at most maxBytes bytes.
+func SanitizeLabel(raw, fallback string, maxBytes int) string {
+	var b strings.Builder
+	b.Grow(len(raw))
+	for _, r := range raw {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+			b.WriteByte(' ')
+			continue
+		}
+		b.WriteRune(r)
+	}
+	clean := strings.Join(strings.Fields(b.String()), " ")
+	if clean == "" {
+		clean = strings.TrimSpace(fallback)
+	}
+	if clean == "" {
+		return "barad"
+	}
+	if maxBytes <= 0 || len(clean) <= maxBytes {
+		return clean
+	}
+	n := 0
+	for i := range clean {
+		_, sz := utf8.DecodeRuneInString(clean[i:])
+		if i+sz > maxBytes {
+			break
+		}
+		n = i + sz
+	}
+	if n == 0 {
+		if fb := strings.TrimSpace(fallback); fb != "" {
+			return fb
+		}
+		return "barad"
+	}
+	return strings.TrimSpace(clean[:n])
+}
+
+// DisplayModel formats a session's model, showing "default (<resolved>)" when
+// using the harness default and the resolved model name is known from agents.
+func DisplayModel(s wire.Session, agents []wire.AgentSpec) string {
+	m := strings.TrimSpace(s.Model)
+	if m != "" && !strings.EqualFold(m, "default") {
+		return m
+	}
+	hid := s.HarnessID()
+	for _, ag := range agents {
+		if strings.EqualFold(ag.ID, hid) {
+			if resolved := ResolvedDefaultModel(ag); resolved != "" {
+				return "default (" + resolved + ")"
+			}
+			break
+		}
+	}
+	return "default"
+}
+
+// TimeZone returns the local IANA time zone name, or "UTC" when unknown.
+func TimeZone() string {
+	if tz := time.Local.String(); tz != "Local" {
+		return tz
+	}
+	return "UTC"
+}
+
+// RandomID returns prefix followed by n random hex-encoded bytes.
+func RandomID(prefix string, n int) string {
+	b := make([]byte, n)
+	_, _ = rand.Read(b)
+	return prefix + hex.EncodeToString(b)
 }
 
 // Activity returns the timestamp that orders a session: the latest real user

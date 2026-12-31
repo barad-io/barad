@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/barad-io/barad/internal/api"
+	"github.com/barad-io/barad/internal/sessionutil"
 	"github.com/barad-io/barad/wire"
 )
 
@@ -57,25 +58,8 @@ func (c *call) project(query string) (wire.Project, error) {
 	if err != nil {
 		return wire.Project{}, err
 	}
-	var open []wire.Project
-	for _, p := range all {
-		if p.ClosingAt.IsZero() {
-			open = append(open, p)
-		}
-	}
-	if !hasDefault(open) {
-		open = append([]wire.Project{{ProjectID: wire.DefaultProjectID, Name: wire.DefaultProjectName}}, open...)
-	}
+	open := sessionutil.OpenProjects(all)
 	return pick("project", query, open, func(p wire.Project) string { return p.ProjectID }, func(p wire.Project) string { return p.Name })
-}
-
-func hasDefault(ps []wire.Project) bool {
-	for _, p := range ps {
-		if p.ProjectID == wire.DefaultProjectID {
-			return true
-		}
-	}
-	return false
 }
 
 // session resolves a session by ID or name (live first, then archived).
@@ -88,7 +72,7 @@ func (c *call) session(query string) (wire.Session, error) {
 	for _, s := range all {
 		switch {
 		case s.MachineStatus == wire.MachineStatusDeleting:
-		case s.ArchivedAt.IsZero() && s.MachineStatus != wire.MachineStatusArchived:
+		case !sessionutil.IsArchived(s):
 			live = append(live, s)
 		default:
 			archived = append(archived, s)
@@ -104,7 +88,7 @@ func (c *call) session(query string) (wire.Session, error) {
 // live resolves an active (non-archived) session.
 func (c *call) live(query string) (wire.Session, error) {
 	s, err := c.session(query)
-	if err == nil && (!s.ArchivedAt.IsZero() || s.MachineStatus == wire.MachineStatusArchived) {
+	if err == nil && sessionutil.IsArchived(s) {
 		return s, fmt.Errorf("%s is archived: its workspace is gone, and it takes no messages", sessionName(s))
 	}
 	return s, err

@@ -57,13 +57,6 @@ func (sb *scrollbackState) recordView(totalLines, chromeLines int) {
 	sb.lastChromeLines = chromeLines
 }
 
-func (sb *scrollbackState) clearPending() {
-	sb.pending = nil
-	if sb.phase == sbShrinking {
-		sb.phase = sbReady
-	}
-}
-
 func (sb *scrollbackState) startClear(sid string) tea.Cmd {
 	sb.phase = sbClearing
 	sb.needsClear = false
@@ -128,7 +121,7 @@ func (sb *scrollbackState) onAltExit(currentSID string) tea.Cmd {
 	})
 }
 
-func (sb *scrollbackState) onAltExited(msg altExitedMsg, currentSID string, termH int) (shouldFlush bool, cmd tea.Cmd) {
+func (sb *scrollbackState) onAltExited(msg altExitedMsg, currentSID string) (shouldFlush bool, cmd tea.Cmd) {
 	if msg.gen != sb.gen {
 		return false, nil
 	}
@@ -142,7 +135,7 @@ func (sb *scrollbackState) onAltExited(msg altExitedMsg, currentSID string, term
 	if len(sb.pending) > 0 {
 		if sb.lastViewLines <= 1 {
 			sb.phase = sbReady
-			return false, sb.drain(termH)
+			return false, sb.drain()
 		}
 		return false, sb.startShrink()
 	}
@@ -167,31 +160,31 @@ func (sb *scrollbackState) onCleared(msg scrollbackClearedMsg, currentSID string
 // 1 line for one tick so Bubble Tea parks y at 0 before streaming; bursts
 // arriving while already shrinking coalesce into the same flush rather than
 // resetting the timer.
-func (sb *scrollbackState) queuePrint(lines []string, termH int) tea.Cmd {
+func (sb *scrollbackState) queuePrint(lines []string) tea.Cmd {
 	if len(lines) == 0 {
 		return nil
 	}
-	if sb.phase == sbReady && len(sb.pending) == 0 && sb.lastViewLines <= 1 {
+	if !sb.wasAlt && sb.phase == sbReady && len(sb.pending) == 0 && sb.lastViewLines <= 1 {
 		clearFirst := sb.needsClear
 		sb.needsClear = false
 		return writeScrollbackRaw(lines, clearFirst)
 	}
 	sb.pending = append(sb.pending, lines...)
-	if sb.phase == sbShrinking {
+	if sb.wasAlt || sb.phase == sbShrinking || sb.phase == sbExitingAlt {
 		return nil
 	}
 	return sb.startShrink()
 }
 
-func (sb *scrollbackState) onFlushPending(msg flushPendingMsg, inAlt bool, termH int) tea.Cmd {
+func (sb *scrollbackState) onFlushPending(msg flushPendingMsg, inAlt bool) tea.Cmd {
 	if msg.gen != sb.gen || len(sb.pending) == 0 || inAlt || sb.phase != sbShrinking {
 		return nil
 	}
 	sb.phase = sbReady
-	return sb.drain(termH)
+	return sb.drain()
 }
 
-func (sb *scrollbackState) drain(termH int) tea.Cmd {
+func (sb *scrollbackState) drain() tea.Cmd {
 	lines := sb.pending
 	sb.pending = nil
 	if len(lines) == 0 {

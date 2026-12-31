@@ -544,17 +544,7 @@ func (a *app) openNewSession(initialPrompt string) tea.Cmd {
 func (n *newSessionOverlay) Title() string { return "New session" }
 
 func (n *newSessionOverlay) projects(a *app) []wire.Project {
-	out := []wire.Project{{ProjectID: wire.DefaultProjectID, Name: wire.DefaultProjectName}}
-	for _, p := range a.projects {
-		if p.ProjectID == wire.DefaultProjectID {
-			out[0] = p
-			continue
-		}
-		if p.ClosingAt.IsZero() {
-			out = append(out, p)
-		}
-	}
-	return out
+	return sessionutil.OpenProjects(a.projects)
 }
 
 func (n *newSessionOverlay) currentAgent(a *app) wire.AgentSpec {
@@ -814,9 +804,21 @@ func (n *newSessionOverlay) submit(a *app) tea.Cmd {
 		projID = ps[n.projectIdx].ProjectID
 	}
 	var repoReqs []api.RepositoryRequest
+	added := map[string]bool{}
 	for _, r := range a.repos {
-		if n.selectedRep[strings.ToLower(r.FullName)] {
+		key := strings.ToLower(r.FullName)
+		if n.selectedRep[key] && !added[key] {
+			added[key] = true
 			repoReqs = append(repoReqs, api.RepositoryRequest{SourceID: r.SourceID, Repository: r.FullName})
+		}
+	}
+	if n.projectIdx < len(ps) {
+		for _, r := range ps[n.projectIdx].Repositories {
+			key := strings.ToLower(r.Repository)
+			if n.selectedRep[key] && !added[key] {
+				added[key] = true
+				repoReqs = append(repoReqs, api.RepositoryRequest{SourceID: r.SourceID, Repository: r.Repository})
+			}
 		}
 	}
 	in := api.NewSession{
@@ -837,7 +839,7 @@ func (n *newSessionOverlay) submit(a *app) tea.Cmd {
 			return nil, err
 		}
 		if prompt != "" {
-			_, _ = a.api.SendMessage(ctx, s.SessionID, randomID("msg_", 8), prompt, nil)
+			_, _ = a.api.SendMessage(ctx, s.SessionID, sessionutil.RandomID("msg_", 8), prompt, nil)
 		}
 		return s, nil
 	}, func(s *wire.Session, err error) tea.Msg {
@@ -893,11 +895,8 @@ func (n *newSessionOverlay) View(a *app, w, maxH int) []Line {
 	ag := n.currentAgent(a)
 	ms := n.currentModel(a)
 	modelVal := formatModelOptionLabel(ag, ms)
-	if n.modelIdx == len(ag.Models) {
-		if n.editCustom {
-			ed := n.customModel.Lines(max(12, w-18), 1, SText, "model-id…", true)
-			modelVal = "custom: " + ed[0].Paint(nil, 0)
-		} else if v := strings.TrimSpace(n.customModel.Value()); v != "" {
+	if n.modelIdx == len(ag.Models) && !n.editCustom {
+		if v := strings.TrimSpace(n.customModel.Value()); v != "" {
 			modelVal = "custom: " + v + " (Enter to edit)"
 		} else {
 			modelVal = "Custom model ID… (Enter to type)"
@@ -953,7 +952,15 @@ func (n *newSessionOverlay) View(a *app, w, maxH int) []Line {
 	var out []Line
 	out = append(out, row(0, "Project", "◂ "+projName+" ▸", false, nil))
 	out = append(out, row(1, "Harness", "◂ "+ag.Label+" ("+ag.ID+") ▸", false, nil))
-	out = append(out, row(2, "Model", "◂ "+modelVal+" ▸", false, nil))
+	if n.editingText && n.editCustom {
+		ed := n.customModel.Lines(max(12, w-28), 1, SText, "model-id…", true)
+		ml := Line{S("▸ ", SAccent), S(PadRight("Model", 12), SAccent.Bold(true)), S("◂ custom: ", SText.Bold(true))}
+		ml = append(ml, ed[0]...)
+		ml = append(ml, S(" ▸", SText.Bold(true)))
+		out = append(out, ml)
+	} else {
+		out = append(out, row(2, "Model", "◂ "+modelVal+" ▸", false, nil))
+	}
 	if ms.SupportsReasoningEffort && len(ms.Efforts) > 0 {
 		out = append(out, row(3, "Effort", "◂ "+effortVal+" ▸", false, nil))
 	}
@@ -1277,18 +1284,5 @@ func formatModelOptionLabel(ag wire.AgentSpec, ms wire.AgentModelSpec) string {
 // showing "default (<resolved>)" when using the harness default and the actual
 // model name is known from GET /agents.
 func (a *app) displayModel(s wire.Session) string {
-	m := strings.TrimSpace(s.Model)
-	if m != "" && !strings.EqualFold(m, "default") {
-		return m
-	}
-	hid := s.HarnessID()
-	for _, ag := range a.agents {
-		if strings.EqualFold(ag.ID, hid) {
-			if resolved := sessionutil.ResolvedDefaultModel(ag); resolved != "" {
-				return "default (" + resolved + ")"
-			}
-			break
-		}
-	}
-	return "default"
+	return sessionutil.DisplayModel(s, a.agents)
 }

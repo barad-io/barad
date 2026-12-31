@@ -7,7 +7,6 @@ import (
 	"image/color"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -159,7 +158,13 @@ func clipboardImage() ([]byte, error) {
 	var cmd *exec.Cmd
 	switch runtime.GOOS {
 	case "darwin":
-		f := filepath.Join(os.TempDir(), "barad-clipboard.png")
+		tmp, err := os.CreateTemp("", "barad-clipboard-*.png")
+		if err != nil {
+			return nil, errors.New("clipboard has no image")
+		}
+		f := tmp.Name()
+		_ = tmp.Close()
+		defer os.Remove(f)
 		script := fmt.Sprintf(`set f to open for access POSIX file %q with write permission
 set eof f to 0
 write (the clipboard as «class PNGf») to f

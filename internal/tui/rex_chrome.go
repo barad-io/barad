@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	tea "charm.land/bubbletea/v2"
 
@@ -64,34 +63,7 @@ func findRexBinary() string {
 }
 
 func sanitizeRexLabel(raw string) string {
-	var b strings.Builder
-	b.Grow(len(raw))
-	for _, r := range raw {
-		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
-			b.WriteByte(' ')
-			continue
-		}
-		b.WriteRune(r)
-	}
-	clean := strings.Join(strings.Fields(b.String()), " ")
-	if clean == "" {
-		return "barad"
-	}
-	if len(clean) <= maxRexLabelBytes {
-		return clean
-	}
-	n := 0
-	for i := range clean {
-		_, sz := utf8.DecodeRuneInString(clean[i:])
-		if i+sz > maxRexLabelBytes {
-			break
-		}
-		n = i + sz
-	}
-	if n == 0 {
-		return "barad"
-	}
-	return strings.TrimSpace(clean[:n])
+	return sessionutil.SanitizeLabel(raw, "barad", maxRexLabelBytes)
 }
 
 // sync emits a non-blocking tea.Cmd that renames the enclosing Rex window

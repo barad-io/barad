@@ -30,7 +30,6 @@ func (w Work) String() string { return [...]string{"folded", "shown", "full"}[w]
 type Prefs struct {
 	Theme       string `json:"theme"`                  // auto, night or paper
 	LastSession string `json:"last_session,omitempty"` // last attached session ID
-	Project     string `json:"project"`                // project filter remembered in session picker
 	Work        Work   `json:"work"`
 	// Reviewed is, for each session, the newest finished turn you have
 	// seen. Nil until the first list arrives, which counts as read: the
@@ -85,14 +84,34 @@ func Update(change func(p *Prefs)) (Prefs, error) {
 	if err != nil {
 		return p, err
 	}
-	if err := os.MkdirAll(filepath.Dir(file), 0o700); err != nil {
+	dir := filepath.Dir(file)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return p, err
 	}
-	tmp := file + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	tmp, err := os.CreateTemp(dir, ".prefs-*.tmp")
+	if err != nil {
 		return p, err
 	}
-	return p, os.Rename(tmp, file)
+	tmpPath := tmp.Name()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return p, err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return p, err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return p, err
+	}
+	if err := os.Rename(tmpPath, file); err != nil {
+		_ = os.Remove(tmpPath)
+		return p, err
+	}
+	return p, nil
 }
 
 // Read records that you have seen these sessions' newest finished turns.

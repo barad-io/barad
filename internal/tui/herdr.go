@@ -11,6 +11,7 @@ import (
 
 	"github.com/charmbracelet/x/ansi"
 
+	"github.com/barad-io/barad/internal/herdr"
 	"github.com/barad-io/barad/internal/sessionutil"
 )
 
@@ -44,6 +45,11 @@ func (a herdrState) equal(b herdrState) bool {
 	return true
 }
 
+type herdrCmd struct {
+	state *herdrState
+	clear bool
+}
+
 // herdrReporter reports live Barad pane status, cloud VM metadata, workspace
 // and tab labels, and restart resume commands to Herdr using Herdr's native
 // agent-reporting CLI. Outside Herdr (HERDR_ENV != 1 or empty HERDR_PANE_ID)
@@ -66,7 +72,7 @@ type herdrReporter struct {
 	lastSpaceTitle   string
 	lastTabTitle     string
 	reportedAgent    string
-	ch               chan herdrState
+	ch               chan herdrCmd
 	stopCh           chan struct{}
 	doneCh           chan struct{}
 	closed           bool
@@ -80,7 +86,7 @@ func newHerdrReporter(singleSession bool) *herdrReporter {
 	if paneID == "" {
 		return &herdrReporter{}
 	}
-	bin := findHerdrBinary()
+	bin := herdr.FindBinary()
 	if bin == "" {
 		return &herdrReporter{}
 	}
@@ -104,25 +110,12 @@ func newHerdrReporterWithRunner(singleSession bool, workspaceID, paneID, tabID s
 		tabID:         tabID,
 		run:           run,
 		seq:           time.Now().UnixMicro(),
-		ch:            make(chan herdrState, 1),
+		ch:            make(chan herdrCmd, 1),
 		stopCh:        make(chan struct{}),
 		doneCh:        make(chan struct{}),
 	}
 	go r.loop()
 	return r
-}
-
-func findHerdrBinary() string {
-	if p := strings.TrimSpace(os.Getenv("HERDR_BIN_PATH")); p != "" {
-		if info, err := os.Stat(p); err == nil && !info.IsDir() {
-			return p
-		}
-	}
-	bin, err := exec.LookPath("herdr")
-	if err != nil {
-		return ""
-	}
-	return bin
 }
 
 func (r *herdrReporter) nextSeq() int64 {
@@ -181,6 +174,22 @@ func (r *herdrReporter) buildState(c *conversation, projectName string, ps ansi.
 	}, true
 }
 
+func (r *herdrReporter) enqueue(cmd herdrCmd) {
+	// Latest-wins 1-slot buffer: drop any superseded queued update.
+	select {
+	case r.ch <- cmd:
+	default:
+		select {
+		case <-r.ch:
+		default:
+		}
+		select {
+		case r.ch <- cmd:
+		default:
+		}
+	}
+}
+
 // sync queues the latest state for the background reporter without blocking the TUI.
 func (r *herdrReporter) sync(c *conversation, projectName string, ps ansi.ProgramStatus) {
 	if r == nil || !r.enabled {
@@ -199,19 +208,7 @@ func (r *herdrReporter) sync(c *conversation, projectName string, ps ansi.Progra
 	r.hasLast = true
 	r.mu.Unlock()
 
-	// Latest-wins 1-slot buffer: drop any superseded queued update.
-	select {
-	case r.ch <- st:
-	default:
-		select {
-		case <-r.ch:
-		default:
-		}
-		select {
-		case r.ch <- st:
-		default:
-		}
-	}
+	r.enqueue(herdrCmd{state: &st})
 }
 
 func (r *herdrReporter) loop() {
@@ -220,8 +217,12 @@ func (r *herdrReporter) loop() {
 		select {
 		case <-r.stopCh:
 			return
-		case st := <-r.ch:
-			r.deliver(st)
+		case cmd := <-r.ch:
+			if cmd.clear {
+				r.releaseAndClear(2 * time.Second)
+			} else if cmd.state != nil {
+				r.deliver(*cmd.state)
+			}
 		}
 	}
 }
@@ -290,36 +291,47 @@ func (r *herdrReporter) deliver(st herdrState) {
 	}
 }
 
-// clear releases Herdr pane agent authority without tearing down the reporter
+func (r *herdrReporter) releaseAndClear(timeout time.Duration) {
+	r.mu.Lock()
+	agent := r.reportedAgent
+	hadMeta := r.lastMetaSID != "" || r.lastMetaPID != "" || r.lastDisplayAgent != ""
+	r.reportedAgent = ""
+	r.lastMetaSID = ""
+	r.lastMetaPID = ""
+	r.lastDisplayAgent = ""
+	r.lastSpaceTitle = ""
+	r.lastTabTitle = ""
+	r.mu.Unlock()
+
+	if agent == "" && !hadMeta {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	if agent != "" {
+		_ = r.run(ctx, "pane", "release-agent", r.paneID, "--source", "barad", "--agent", agent, "--seq", strconv.FormatInt(r.nextSeq(), 10))
+	}
+	if hadMeta {
+		_ = r.run(ctx, "pane", "report-metadata", r.paneID, "--source", "barad", "--clear-display-agent", "--clear-token", "barad_session_id", "--clear-token", "barad_project_id", "--seq", strconv.FormatInt(r.nextSeq(), 10))
+	}
+}
+
+// clear releases Herdr pane agent authority serialized through the worker loop
 // (used when detaching from a session back to the picker).
 func (r *herdrReporter) clear() {
 	if r == nil || !r.enabled {
 		return
 	}
 	r.mu.Lock()
-	agent := r.reportedAgent
-	hadMeta := r.lastMetaSID != "" || r.lastMetaPID != "" || r.lastDisplayAgent != ""
-	r.hasLast = false
-	r.last = herdrState{}
-	r.lastMetaSID = ""
-	r.lastMetaPID = ""
-	r.lastDisplayAgent = ""
-	r.reportedAgent = ""
-	r.mu.Unlock()
-
-	if agent == "" && !hadMeta {
+	if r.closed {
+		r.mu.Unlock()
 		return
 	}
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		if agent != "" {
-			_ = r.run(ctx, "pane", "release-agent", r.paneID, "--source", "barad", "--agent", agent, "--seq", strconv.FormatInt(r.nextSeq(), 10))
-		}
-		if hadMeta {
-			_ = r.run(ctx, "pane", "report-metadata", r.paneID, "--source", "barad", "--clear-display-agent", "--clear-token", "barad_session_id", "--clear-token", "barad_project_id", "--seq", strconv.FormatInt(r.nextSeq(), 10))
-		}
-	}()
+	r.hasLast = false
+	r.last = herdrState{}
+	r.mu.Unlock()
+
+	r.enqueue(herdrCmd{clear: true})
 }
 
 // close stops the background worker and synchronously releases Herdr pane
@@ -338,25 +350,5 @@ func (r *herdrReporter) close() {
 	r.mu.Unlock()
 
 	<-r.doneCh
-
-	r.mu.Lock()
-	agent := r.reportedAgent
-	hadMeta := r.lastMetaSID != "" || r.lastMetaPID != "" || r.lastDisplayAgent != ""
-	r.reportedAgent = ""
-	r.lastMetaSID = ""
-	r.lastMetaPID = ""
-	r.lastDisplayAgent = ""
-	r.mu.Unlock()
-
-	if agent == "" && !hadMeta {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
-	defer cancel()
-	if agent != "" {
-		_ = r.run(ctx, "pane", "release-agent", r.paneID, "--source", "barad", "--agent", agent, "--seq", strconv.FormatInt(r.nextSeq(), 10))
-	}
-	if hadMeta {
-		_ = r.run(ctx, "pane", "report-metadata", r.paneID, "--source", "barad", "--clear-display-agent", "--clear-token", "barad_session_id", "--clear-token", "barad_project_id", "--seq", strconv.FormatInt(r.nextSeq(), 10))
-	}
+	r.releaseAndClear(1500 * time.Millisecond)
 }
