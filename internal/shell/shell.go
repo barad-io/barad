@@ -21,7 +21,6 @@ import (
 
 	"github.com/muesli/cancelreader"
 	"golang.org/x/term"
-	jinn "usejinn.com/go"
 
 	"github.com/barad-io/barad/internal/api"
 	"github.com/barad-io/barad/wire"
@@ -108,16 +107,8 @@ func RunInit(ctx context.Context, client *api.Client, sessionID string, in *os.F
 	if err != nil {
 		cols, rows = 80, 24
 	}
-	priv, pub, err := jinn.NewE2EKeyPair()
-	if err != nil {
-		return 0, err
-	}
-	ticket, err := client.OpenTerminal(ctx, sessionID, rows, cols, pub)
-	if err != nil {
-		return 0, err
-	}
 	dial, cancelDial := context.WithTimeout(ctx, 15*time.Second)
-	pipe, err := jinn.DialE2E(dial, ticket.RelayURL, "terminal", ticket.Run, ticket.Ticket, ticket.HostPublicKey, priv)
+	pipe, err := client.DialPipe(dial, sessionID, "terminal", map[string]any{"rows": rows, "cols": cols})
 	cancelDial()
 	if err != nil {
 		return 0, fmt.Errorf("could not reach the terminal relay: %w", err)
@@ -230,16 +221,8 @@ func RunCommand(ctx context.Context, client *api.Client, sessionID string, cmdAr
 	if len(cmdArgs) == 0 {
 		return 0, errors.New("missing command")
 	}
-	priv, pub, err := jinn.NewE2EKeyPair()
-	if err != nil {
-		return 0, err
-	}
-	ticket, err := client.OpenTerminal(ctx, sessionID, 24, 240, pub)
-	if err != nil {
-		return 0, err
-	}
 	dial, cancelDial := context.WithTimeout(ctx, 15*time.Second)
-	pipe, err := jinn.DialE2E(dial, ticket.RelayURL, "terminal", ticket.Run, ticket.Ticket, ticket.HostPublicKey, priv)
+	pipe, err := client.DialPipe(dial, sessionID, "terminal", map[string]any{"rows": 24, "cols": 240})
 	cancelDial()
 	if err != nil {
 		return 0, fmt.Errorf("could not reach the terminal relay: %w", err)
@@ -332,13 +315,16 @@ func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
-// Command is a session's interactive shell executed via tea.Exec: the TUI steps
-// aside, the shell runs in the real terminal until it exits, and the TUI resumes.
+// Command is a session's interactive shell (or harness login shell when AgentID
+// or LoginCommand is set) executed via tea.Exec: the TUI steps aside, the shell
+// runs in the real terminal until it exits, and the TUI resumes.
 type Command struct {
-	Client  *api.Client
-	Session wire.Session
-	in      io.Reader
-	out     io.Writer
+	Client       *api.Client
+	Session      wire.Session
+	AgentID      string
+	LoginCommand string
+	in           io.Reader
+	out          io.Writer
 }
 
 func (c *Command) SetStdin(r io.Reader)  { c.in = r }
@@ -350,15 +336,38 @@ func (c *Command) Run() error {
 	if !ok {
 		in = os.Stdin
 	}
-	// Run interactive TUI `/shell` on the alternate screen so it gets a clean
-	// full-screen terminal and never leaves a stranded composer or shell output
-	// mixed into the conversation's primary scrollback.
+	// Run on the alternate screen so it gets a clean full-screen terminal and
+	// never leaves a stranded composer or shell output in primary scrollback.
 	_, _ = io.WriteString(c.out, "\x1b[?1049h\x1b[2J\x1b[H")
 	defer io.WriteString(c.out, "\x1b[?1049l")
 	ctx := context.Background()
 	name := c.Session.Name
 	if name == "" {
 		name = c.Session.SessionID
+	}
+	isLogin := c.AgentID != "" || strings.TrimSpace(c.LoginCommand) != ""
+	if isLogin {
+		agentID := c.AgentID
+		if agentID == "" {
+			agentID = c.Session.HarnessID()
+		}
+		loginCmd := strings.TrimSpace(c.LoginCommand)
+		if loginCmd == "" {
+			loginCmd = DefaultLoginCommand(agentID)
+		}
+		fmt.Fprintf(c.out, "Signing in to %s for %s…\r\n\r\n", agentID, name)
+		if err := Wake(ctx, c.Client, c.Session, c.out); err != nil {
+			return err
+		}
+		initCmd := fmt.Sprintf(" %s; barad-tool auth %s --report; __ec=$?; exit $__ec", loginCmd, shellQuote(agentID))
+		status, err := RunInit(ctx, c.Client, c.Session.SessionID, in, c.out, initCmd)
+		if err != nil {
+			return err
+		}
+		if status != 0 {
+			return fmt.Errorf("login exited with status %d", status)
+		}
+		return nil
 	}
 	fmt.Fprintf(c.out, "%s — interactive shell. Type exit to return to barad.\r\n\r\n", name)
 	if err := Wake(ctx, c.Client, c.Session, c.out); err != nil {
@@ -368,54 +377,15 @@ func (c *Command) Run() error {
 	return err
 }
 
-// LoginCommand runs a harness's native login CLI inside the session's machine
-// via tea.Exec, then reports auth status so queued prompts run automatically.
-type LoginCommand struct {
-	Client       *api.Client
-	Session      wire.Session
-	AgentID      string
-	LoginCommand string
-	in           io.Reader
-	out          io.Writer
-}
-
-func (c *LoginCommand) SetStdin(r io.Reader)  { c.in = r }
-func (c *LoginCommand) SetStdout(w io.Writer) { c.out = w }
-func (c *LoginCommand) SetStderr(io.Writer)   {}
-
-func (c *LoginCommand) Run() error {
-	in, ok := c.in.(*os.File)
-	if !ok {
-		in = os.Stdin
+// ResolveLoginCommand selects the login command for agentID from the live
+// catalog when available, falling back to DefaultLoginCommand.
+func ResolveLoginCommand(agentID string, catalog []wire.AgentSpec) string {
+	for _, ag := range catalog {
+		if strings.EqualFold(ag.ID, agentID) && ag.LoginCommand != "" {
+			return ag.LoginCommand
+		}
 	}
-	_, _ = io.WriteString(c.out, "\x1b[?1049h\x1b[2J\x1b[H")
-	defer io.WriteString(c.out, "\x1b[?1049l")
-	ctx := context.Background()
-	agentID := c.AgentID
-	if agentID == "" {
-		agentID = c.Session.HarnessID()
-	}
-	loginCmd := strings.TrimSpace(c.LoginCommand)
-	if loginCmd == "" {
-		loginCmd = DefaultLoginCommand(agentID)
-	}
-	name := c.Session.Name
-	if name == "" {
-		name = c.Session.SessionID
-	}
-	fmt.Fprintf(c.out, "Signing in to %s for %s…\r\n\r\n", agentID, name)
-	if err := Wake(ctx, c.Client, c.Session, c.out); err != nil {
-		return err
-	}
-	initCmd := fmt.Sprintf(" %s; barad-tool auth %s --report; __ec=$?; exit $__ec", loginCmd, shellQuote(agentID))
-	status, err := RunInit(ctx, c.Client, c.Session.SessionID, in, c.out, initCmd)
-	if err != nil {
-		return err
-	}
-	if status != 0 {
-		return fmt.Errorf("login exited with status %d", status)
-	}
-	return nil
+	return DefaultLoginCommand(agentID)
 }
 
 // DefaultLoginCommand returns the fallback native CLI login command for a v2 harness.

@@ -692,8 +692,6 @@ func renderWorkingLine(c *conversation, ex exchange, p part, frame int, now time
 		word = "Stopping"
 	case c.session.MachineStatus == wire.MachineStatusHydrating:
 		word = "Waking workspace"
-	case hasTurn && t.Status == wire.TurnStatusCompacting:
-		word = "Compacting context"
 	case len(activeTools) == 1:
 		if activeTools[0].subStepCount > 0 {
 			word = fmt.Sprintf("Running %s (%d %s)", activeTools[0].kind, activeTools[0].subStepCount, plural(activeTools[0].subStepCount, "step", "steps"))

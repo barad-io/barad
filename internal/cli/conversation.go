@@ -5,15 +5,12 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"net/http"
-	"os"
-	"path/filepath"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/barad-io/barad/internal/api"
 	"github.com/barad-io/barad/internal/prefs"
+	"github.com/barad-io/barad/internal/sessionutil"
 	"github.com/barad-io/barad/internal/tui"
 	"github.com/barad-io/barad/wire"
 )
@@ -60,7 +57,7 @@ var sessionsRead = command{
 				only = p.ProjectID
 			}
 			for _, s := range all {
-				if s.ArchivedAt.IsZero() && api.Unread(s, read[s.SessionID]) && (only == "" || projectOf(s) == only) {
+				if s.ArchivedAt.IsZero() && api.Unread(s, read[s.SessionID]) && (only == "" || sessionutil.ProjectOf(s) == only) {
 					marked = append(marked, s)
 				}
 			}
@@ -230,7 +227,10 @@ var send = command{
 			case text == "" && len(piped) <= wire.MessageTextMaximumBytes:
 				text = piped
 			default:
-				files = append(files, attachment{"stdin.txt", wire.PromptTextType, data})
+				files = append(files, sessionutil.Attachment{Name: "stdin.txt", MediaType: wire.PromptTextType, Data: data})
+				if err := sessionutil.ValidateAttachments(files); err != nil {
+					return err
+				}
 			}
 		}
 		if text == "" && len(files) == 0 {
@@ -240,7 +240,7 @@ var send = command{
 		id := requestID()
 		var media []string
 		for _, f := range files {
-			mid, err := c.api.UploadMedia(c.ctx, s.SessionID, id, "media_"+strings.TrimPrefix(requestID(), "msg_"), f.name, f.mediaType, f.data)
+			mid, err := c.api.UploadMedia(c.ctx, s.SessionID, id, "media_"+strings.TrimPrefix(requestID(), "msg_"), f.Name, f.MediaType, f.Data)
 			if err != nil {
 				return err
 			}
@@ -298,44 +298,19 @@ func (c *call) waitForReply(s wire.Session, before string) error {
 	}
 }
 
-type attachment struct {
-	name, mediaType string
-	data            []byte
-}
-
 // attachments reads files to send: images as themselves, other text as
 // text, within the API's limits.
-func (c *call) attachments(paths []string) ([]attachment, error) {
-	var out []attachment
-	total := 0
+func (c *call) attachments(paths []string) ([]sessionutil.Attachment, error) {
+	out := make([]sessionutil.Attachment, 0, len(paths))
 	for _, p := range paths {
-		data, err := os.ReadFile(p)
+		at, err := sessionutil.ReadAttachment(p)
 		if err != nil {
 			return nil, err
 		}
-		name := filepath.Base(p)
-		mediaType := http.DetectContentType(data)
-		switch {
-		case mediaType == "image/png" || mediaType == "image/jpeg" || mediaType == "image/webp" || mediaType == "image/gif":
-			if len(data) > wire.PromptMediaMaximumBytes {
-				return nil, fmt.Errorf("%s is larger than 20 MB", name)
-			}
-		case utf8.Valid(data):
-			mediaType = wire.PromptTextType
-			if len(data) > wire.PromptTextMaximumBytes {
-				return nil, fmt.Errorf("%s is larger than 1 MB of text", name)
-			}
-		default:
-			return nil, fmt.Errorf("%s is neither an image (PNG, JPEG, WebP, GIF) nor text; put it in the workspace with `barad files put`", name)
-		}
-		total += len(data)
-		out = append(out, attachment{name, mediaType, data})
+		out = append(out, at)
 	}
-	switch {
-	case len(out) > wire.PromptMediaMaximumItems:
-		return nil, fmt.Errorf("a message takes at most %d files", wire.PromptMediaMaximumItems)
-	case total > wire.PromptMediaMaximumTotalBytes:
-		return nil, errors.New("a message's files take at most 50 MB together")
+	if err := sessionutil.ValidateAttachments(out); err != nil {
+		return nil, err
 	}
 	return out, nil
 }

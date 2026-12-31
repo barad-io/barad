@@ -6,12 +6,12 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 
 	"github.com/barad-io/barad/internal/tunnel"
 	"github.com/barad-io/barad/wire"
-	jinn "usejinn.com/go"
 )
 
 type activeTunnel struct {
@@ -92,24 +92,13 @@ func (a *app) startTunnels(rawSpecs []string) tea.Cmd {
 	a.flash("Opening tunnel…", false)
 	apiClient := a.api
 	return func() tea.Msg {
-		ctx := context.Background()
-		priv, pub, err := jinn.NewE2EKeyPair()
+		dialCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		pipe, err := apiClient.DialPipe(dialCtx, sid, "tunnel", nil)
+		cancel()
 		if err != nil {
-			return tunnelOpenedMsg{sessionID: sid, sessionName: name, specs: specs, err: err}
+			return tunnelOpenedMsg{sessionID: sid, sessionName: name, specs: specs, err: fmt.Errorf("could not reach the tunnel relay: %w", err)}
 		}
-		tkt, err := apiClient.OpenTunnel(ctx, sid, pub)
-		if err != nil {
-			return tunnelOpenedMsg{sessionID: sid, sessionName: name, specs: specs, err: err}
-		}
-		sess, err := tunnel.Dial(ctx, tunnel.Ticket{
-			Ticket:        tkt.Ticket,
-			RelayURL:      tkt.RelayURL,
-			HostPublicKey: tkt.HostPublicKey,
-			Run:           tkt.Run,
-		}, priv, tunnel.Options{})
-		if err != nil {
-			return tunnelOpenedMsg{sessionID: sid, sessionName: name, specs: specs, err: err}
-		}
+		sess := tunnel.New(pipe, tunnel.Options{})
 		return tunnelOpenedMsg{sessionID: sid, sessionName: name, sess: sess, specs: specs}
 	}
 }
@@ -235,16 +224,9 @@ func (a *app) openTunnelOverlay() tea.Cmd {
 }
 
 func (a *app) refreshTunnelOverlay() {
-	ov, ok := a.ov.(*listOverlay)
-	if !ok || ov.kind != ovTunnels {
-		return
-	}
-	next := a.buildTunnelOverlay()
-	ov.items = next.items
-	ov.hint = next.hint
-	if ov.sel >= len(ov.items) {
-		ov.sel = max(0, len(ov.items)-1)
-	}
+	a.refreshListOverlay(ovTunnels, func(*listOverlay) *listOverlay {
+		return a.buildTunnelOverlay()
+	})
 }
 
 func (a *app) buildTunnelOverlay() *listOverlay {

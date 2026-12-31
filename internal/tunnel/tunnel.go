@@ -5,7 +5,6 @@ package tunnel
 import (
 	"bytes"
 	"context"
-	"crypto/ecdh"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -16,7 +15,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	jinn "usejinn.com/go"
 )
@@ -195,23 +193,8 @@ type boundForward struct {
 	active atomic.Int32
 }
 
-// Ticket holds the single-use E2E tunnel ticket returned by POST /sessions/{id}/tunnel.
-type Ticket struct {
-	Ticket        string
-	RelayURL      string
-	HostPublicKey string
-	Run           string
-}
-
-// Dial connects to Jinn's blind /pipe relay, verifies the VM's Ed25519 host key,
-// and starts its encrypted multiplex loop.
-func Dial(ctx context.Context, ticket Ticket, priv *ecdh.PrivateKey, opts Options) (*Session, error) {
-	dialCtx, cancelDial := context.WithTimeout(ctx, 15*time.Second)
-	pipe, err := jinn.DialE2E(dialCtx, ticket.RelayURL, "tunnel", ticket.Run, ticket.Ticket, ticket.HostPublicKey, priv)
-	cancelDial()
-	if err != nil {
-		return nil, fmt.Errorf("could not reach the tunnel relay: %w", err)
-	}
+// New starts an encrypted tunnel multiplex loop over an already-dialed E2E pipe.
+func New(pipe *jinn.E2EPipe, opts Options) *Session {
 	sctx, cancel := context.WithCancel(context.Background())
 	s := &Session{
 		ctx:      sctx,
@@ -223,7 +206,7 @@ func Dial(ctx context.Context, ticket Ticket, priv *ecdh.PrivateKey, opts Option
 		done:     make(chan struct{}),
 	}
 	go s.readLoop()
-	return s, nil
+	return s
 }
 
 // Done closes when the tunnel WebSocket disconnects or Close is called.

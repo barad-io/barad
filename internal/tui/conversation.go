@@ -543,7 +543,7 @@ func (c *conversation) deriveBlocks() []scrollBlock {
 func (c *conversation) settle(ex *exchange) {
 	if u := ex.user; u != nil {
 		for _, m := range u.media {
-			if isImage(m.MediaType) && m.MediaID != "" {
+			if strings.HasPrefix(m.MediaType, "image/") && m.MediaID != "" {
 				ex.pics = append(ex.pics, mediaRef(m))
 			}
 		}

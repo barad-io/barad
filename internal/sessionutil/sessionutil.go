@@ -1,0 +1,174 @@
+// Package sessionutil holds small helpers shared by the CLI and TUI so
+// formatting, path resolution, model display, and attachment validation stay
+// consistent across both frontends.
+package sessionutil
+
+import (
+	"errors"
+	"fmt"
+	"mime"
+	"net/http"
+	"os"
+	"path"
+	"path/filepath"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/barad-io/barad/wire"
+)
+
+// WorkspaceAbsPath resolves a path argument to an absolute VM path: empty or "."
+// resolves to "/workspace", relative paths resolve under "/workspace", and
+// absolute paths are cleaned as-is.
+func WorkspaceAbsPath(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" || p == "." {
+		return "/workspace"
+	}
+	if strings.HasPrefix(p, "/") {
+		return path.Clean(p)
+	}
+	return path.Clean("/workspace/" + p)
+}
+
+// ProjectOf returns s's project ID, defaulting to wire.DefaultProjectID.
+func ProjectOf(s wire.Session) string {
+	if s.ProjectID == "" {
+		return wire.DefaultProjectID
+	}
+	return s.ProjectID
+}
+
+// Activity returns the timestamp that orders a session: the latest real user
+// prompt or terminal turn, falling back to CreatedAt for new sessions. Internal
+// server mutations (UpdatedAt) never reorder sessions.
+func Activity(s wire.Session) time.Time {
+	t := s.CreatedAt
+	for _, u := range []time.Time{s.LatestTerminalTurnAt, s.LatestUserPromptAt} {
+		if u.After(t) {
+			t = u
+		}
+	}
+	return t
+}
+
+// ResolvedDefaultModel returns the concrete default model label/ID for a
+// harness from GET /agents when available (either a non-"default" DefaultModel
+// or the first concrete live-discovered model in Models).
+func ResolvedDefaultModel(ag wire.AgentSpec) string {
+	if dm := strings.TrimSpace(ag.DefaultModel); dm != "" && !strings.EqualFold(dm, "default") {
+		for _, m := range ag.Models {
+			if m.ID == dm {
+				if m.Label != "" {
+					return m.Label
+				}
+				return m.ID
+			}
+		}
+		return dm
+	}
+	for _, m := range ag.Models {
+		id := strings.ToLower(strings.TrimSpace(m.ID))
+		if id == "" || id == "default" || id == "opus" || id == "sonnet" || id == "haiku" || id == "fable" {
+			continue
+		}
+		if m.Label != "" {
+			return m.Label
+		}
+		return m.ID
+	}
+	return ""
+}
+
+// Money formats nanodollars as a signed US dollar string (e.g. "$12.50", "-$0.05").
+func Money(nanos int64) string {
+	sign := ""
+	if nanos < 0 {
+		sign, nanos = "-", -nanos
+	}
+	return fmt.Sprintf("%s$%.2f", sign, float64(nanos)/1e9)
+}
+
+// Tokens formats a token count compactly (e.g. "12.4K", "3.1M", "1.2B").
+func Tokens(n int64) string {
+	switch {
+	case n >= 1e9:
+		return fmt.Sprintf("%.1fB", float64(n)/1e9)
+	case n >= 1e6:
+		return fmt.Sprintf("%.1fM", float64(n)/1e6)
+	case n >= 1e3:
+		return fmt.Sprintf("%.1fK", float64(n)/1e3)
+	}
+	return fmt.Sprint(n)
+}
+
+// Attachment is an image or UTF-8 text file queued with a prompt.
+type Attachment struct {
+	Name      string
+	MediaType string
+	Data      []byte
+}
+
+// IsImage reports whether mediaType is one of Barad's accepted image MIME types.
+func IsImage(mediaType string) bool {
+	return mediaType == "image/png" || mediaType == "image/jpeg" || mediaType == "image/webp" || mediaType == "image/gif"
+}
+
+// CleanPastedPath normalizes a drag-dropped or pasted local file path.
+func CleanPastedPath(p string) string {
+	p = strings.TrimSpace(p)
+	p = strings.Trim(p, `"'`)
+	p = strings.ReplaceAll(p, `\ `, " ")
+	p = strings.TrimPrefix(p, "file://")
+	return p
+}
+
+// ReadAttachment reads a local file as an image or UTF-8 text attachment,
+// enforcing per-file byte limits.
+func ReadAttachment(p string) (Attachment, error) {
+	info, err := os.Stat(p)
+	if err != nil {
+		return Attachment{}, err
+	}
+	if info.IsDir() {
+		return Attachment{}, errors.New("not a file")
+	}
+	if info.Size() > wire.PromptMediaMaximumBytes {
+		return Attachment{}, fmt.Errorf("%s is larger than %d MB", filepath.Base(p), wire.PromptMediaMaximumBytes>>20)
+	}
+	data, err := os.ReadFile(p)
+	if err != nil {
+		return Attachment{}, err
+	}
+	name := filepath.Base(p)
+	mt := http.DetectContentType(data)
+	if !IsImage(mt) {
+		if ext := mime.TypeByExtension(filepath.Ext(p)); IsImage(ext) {
+			mt = ext
+		} else if utf8.Valid(data) {
+			if len(data) > wire.PromptTextMaximumBytes {
+				return Attachment{}, fmt.Errorf("%s is larger than %d MB of text", name, wire.PromptTextMaximumBytes>>20)
+			}
+			mt = wire.PromptTextType
+		} else {
+			return Attachment{}, fmt.Errorf("%s is neither an image (PNG, JPEG, WebP, GIF) nor text; put it in the workspace with `barad files put`", name)
+		}
+	}
+	return Attachment{Name: name, MediaType: mt, Data: data}, nil
+}
+
+// ValidateAttachments enforces Barad's per-message attachment count and total size caps.
+func ValidateAttachments(files []Attachment) error {
+	if len(files) > wire.PromptMediaMaximumItems {
+		return fmt.Errorf("a message takes at most %d files", wire.PromptMediaMaximumItems)
+	}
+	total := 0
+	for _, f := range files {
+		total += len(f.Data)
+	}
+	if total > wire.PromptMediaMaximumTotalBytes {
+		return fmt.Errorf("a message's files take at most %d MB together", wire.PromptMediaMaximumTotalBytes>>20)
+	}
+	return nil
+}

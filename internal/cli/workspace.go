@@ -12,10 +12,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/barad-io/barad/internal/sessionutil"
 	"github.com/barad-io/barad/internal/shell"
 	"github.com/barad-io/barad/internal/tunnel"
 	"github.com/barad-io/barad/wire"
-	jinn "usejinn.com/go"
 )
 
 // A session's computer, directly: a shell in it, and its files, as the
@@ -90,29 +90,19 @@ var tunnelCommand = command{
 		if err := shell.Wake(c.ctx, c.api, s, wakeOut); err != nil {
 			return err
 		}
-		priv, pub, err := jinn.NewE2EKeyPair()
+		dialCtx, cancelDial := context.WithTimeout(c.ctx, 15*time.Second)
+		pipe, err := c.api.DialPipe(dialCtx, s.SessionID, "tunnel", nil)
+		cancelDial()
 		if err != nil {
-			return err
+			return fmt.Errorf("could not reach the tunnel relay: %w", err)
 		}
-		ticket, err := c.api.OpenTunnel(c.ctx, s.SessionID, pub)
-		if err != nil {
-			return err
-		}
-		sess, err := tunnel.Dial(c.ctx, tunnel.Ticket{
-			Ticket:        ticket.Ticket,
-			RelayURL:      ticket.RelayURL,
-			HostPublicKey: ticket.HostPublicKey,
-			Run:           ticket.Run,
-		}, priv, tunnel.Options{
+		sess := tunnel.New(pipe, tunnel.Options{
 			OnStreamError: func(port uint16, err error) {
 				if !c.asJSON {
 					fmt.Fprintf(os.Stderr, "tunnel :%d: %v\n", port, err)
 				}
 			},
 		})
-		if err != nil {
-			return err
-		}
 		defer sess.Close()
 
 		forwards := make([]tunnel.Forward, 0, len(specs))
@@ -163,20 +153,15 @@ var loginAgentCommand = command{
 			return errors.New("harness login needs an interactive terminal")
 		}
 		agentID := s.HarnessID()
-		loginCmd := shell.DefaultLoginCommand(agentID)
+		var catalog []wire.AgentSpec
 		if cat, err := c.api.Agents(c.ctx); err == nil {
-			for _, a := range cat.Agents {
-				if strings.EqualFold(a.ID, agentID) && a.LoginCommand != "" {
-					loginCmd = a.LoginCommand
-					break
-				}
-			}
+			catalog = cat.Agents
 		}
-		cmd := &shell.LoginCommand{
+		cmd := &shell.Command{
 			Client:       c.api,
 			Session:      s,
 			AgentID:      agentID,
-			LoginCommand: loginCmd,
+			LoginCommand: shell.ResolveLoginCommand(agentID, catalog),
 		}
 		cmd.SetStdin(in)
 		cmd.SetStdout(c.out)
@@ -197,19 +182,6 @@ func ExitCode(err error) (code int, say bool) {
 		return int(e), false
 	}
 	return 1, true
-}
-
-// workspacePath resolves a path argument to an absolute VM path: relative paths
-// (and empty / ".") are under /workspace; absolute paths are cleaned as-is.
-func workspacePath(p string) string {
-	p = strings.TrimSpace(p)
-	if p == "" || p == "." {
-		return "/workspace"
-	}
-	if strings.HasPrefix(p, "/") {
-		return path.Clean(p)
-	}
-	return path.Clean("/workspace/" + p)
 }
 
 func (c *call) closeFiles(sessionID string) {
@@ -238,7 +210,7 @@ var filesList = command{
 		defer c.closeFiles(s.SessionID)
 		dir := "/workspace"
 		if len(c.args) > 1 {
-			dir = workspacePath(c.args[1])
+			dir = sessionutil.WorkspaceAbsPath(c.args[1])
 		}
 		var all []wire.FileEntry
 		cursor := ""
@@ -280,7 +252,7 @@ var filesCat = command{
 			return err
 		}
 		defer c.closeFiles(s.SessionID)
-		rc, err := c.api.ReadFile(c.ctx, s.SessionID, workspacePath(p), 0)
+		rc, err := c.api.ReadFile(c.ctx, s.SessionID, sessionutil.WorkspaceAbsPath(p), 0)
 		if err != nil {
 			return err
 		}
@@ -306,7 +278,7 @@ var filesGet = command{
 		to := firstNonEmpty(c.str("to"), ".")
 		var got []string
 		for _, raw := range c.args[1:] {
-			remote := workspacePath(raw)
+			remote := sessionutil.WorkspaceAbsPath(raw)
 			base := path.Base(remote)
 			if !filepath.IsLocal(base) {
 				return fmt.Errorf("unexpected file name %q", raw)
@@ -368,7 +340,7 @@ var filesPut = command{
 			}
 			files = append(files, uploadedFile{Name: filepath.Base(p), Bytes: info.Size()})
 		}
-		dir := workspacePath(c.str("to"))
+		dir := sessionutil.WorkspaceAbsPath(c.str("to"))
 		overwrite := c.flag("overwrite")
 		for i, p := range c.args[1:] {
 			f, err := os.Open(p)

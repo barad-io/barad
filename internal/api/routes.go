@@ -141,16 +141,15 @@ func (c *Client) UpdateSettings(ctx context.Context, sessionID string, in Settin
 
 // NewSession is what a session starts with.
 type NewSession struct {
-	Name               string                     `json:"name,omitempty"` // blank: the API names it, as "brisk otter 482913"
-	Agent              string                     `json:"agent,omitempty"`
-	ProviderResourceID string                     `json:"provider_resource_id,omitempty"`
-	Model              string                     `json:"model,omitempty"`
-	ReasoningEffort    wire.ReasoningEffort       `json:"reasoning_effort,omitempty"`
-	FastMode           bool                       `json:"fast_mode,omitempty"`
-	Size               string                     `json:"size,omitempty"`
-	ProjectID          string                     `json:"project_id,omitempty"`
-	Repositories       []RepositoryRequest        `json:"repositories,omitempty"`
-	Environment        []wire.EnvironmentVariable `json:"environment,omitempty"`
+	Name            string                     `json:"name,omitempty"` // blank: the API names it, as "brisk otter 482913"
+	Agent           string                     `json:"agent,omitempty"`
+	Model           string                     `json:"model,omitempty"`
+	ReasoningEffort wire.ReasoningEffort       `json:"reasoning_effort,omitempty"`
+	FastMode        bool                       `json:"fast_mode,omitempty"`
+	Size            string                     `json:"size,omitempty"`
+	ProjectID       string                     `json:"project_id,omitempty"`
+	Repositories    []RepositoryRequest        `json:"repositories,omitempty"`
+	Environment     []wire.EnvironmentVariable `json:"environment,omitempty"`
 }
 
 func (c *Client) CreateSession(ctx context.Context, in NewSession) (*wire.Session, error) {
@@ -408,7 +407,7 @@ type Publication struct {
 	PublishedAt time.Time `json:"published_at"`
 }
 
-func (c *Client) Share(ctx context.Context, sessionID, _ string) (*Share, error) {
+func (c *Client) Share(ctx context.Context, sessionID string) (*Share, error) {
 	var out Share
 	err := c.Do(ctx, http.MethodPost, "/sessions/"+escape(sessionID)+"/publications/transcript", map[string]any{}, &out)
 	return &out, err

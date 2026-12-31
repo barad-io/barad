@@ -359,7 +359,7 @@ func (a *app) renderComposer(w int) []Line {
 			if i > 0 {
 				chips = append(chips, S("  ", SText))
 			}
-			chips = append(chips, S("["+attachMark(at.mediaType)+at.name+"]", SAgent))
+			chips = append(chips, S("["+attachMark(at.MediaType)+at.Name+"]", SAgent))
 		}
 		chips = append(chips, S("  (Backspace removes)", SFaint))
 		out = append(out, chips)

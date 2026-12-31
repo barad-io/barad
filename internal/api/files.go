@@ -215,15 +215,6 @@ type filesSession struct {
 	conn *filesConn
 }
 
-// OpenFiles mints a single-use E2E ticket for a hydrated session's files pipe.
-func (c *Client) OpenFiles(ctx context.Context, sessionID, clientPubKey string) (*wire.FilesTicket, error) {
-	var out wire.FilesTicket
-	err := c.Do(ctx, http.MethodPost, "/sessions/"+escape(sessionID)+"/files", map[string]any{
-		"client_pubkey": clientPubKey,
-	}, &out)
-	return &out, err
-}
-
 func (c *Client) filesSessionFor(sessionID string) *filesSession {
 	c.filesMu.Lock()
 	defer c.filesMu.Unlock()
@@ -249,15 +240,7 @@ func (c *Client) ensureFilesConn(ctx context.Context, sessionID string, stale *f
 		s.conn.close()
 		s.conn = nil
 	}
-	priv, pub, err := jinn.NewE2EKeyPair()
-	if err != nil {
-		return nil, err
-	}
-	ticket, err := c.OpenFiles(ctx, sessionID, pub)
-	if err != nil {
-		return nil, err
-	}
-	pipe, err := jinn.DialE2E(ctx, ticket.RelayURL, "files", ticket.Run, ticket.Ticket, ticket.HostPublicKey, priv)
+	pipe, err := c.DialPipe(ctx, sessionID, "files", nil)
 	if err != nil {
 		return nil, err
 	}

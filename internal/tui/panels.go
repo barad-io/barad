@@ -4,20 +4,18 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"os"
 	"path"
-	"path/filepath"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
-	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 
 	"github.com/barad-io/barad/internal/api"
 	"github.com/barad-io/barad/internal/prefs"
+	"github.com/barad-io/barad/internal/sessionutil"
 	"github.com/barad-io/barad/wire"
 )
 
@@ -97,6 +95,26 @@ func (o *listOverlay) Title() string {
 func (o *listOverlay) push(child *listOverlay) *listOverlay {
 	child.parent = o
 	return child
+}
+
+// refreshListOverlay rebuilds the active listOverlay in place when it matches
+// kind, preserving its parent navigation stack and clamped selection index.
+func (a *app) refreshListOverlay(kind overlayKind, rebuild func(cur *listOverlay) *listOverlay) {
+	lo, ok := a.ov.(*listOverlay)
+	if !ok || lo.kind != kind {
+		return
+	}
+	next := rebuild(lo)
+	if next == nil {
+		return
+	}
+	next.parent = lo.parent
+	if len(next.items) > 0 {
+		next.sel = min(lo.sel, len(next.items)-1)
+	} else {
+		next.sel = 0
+	}
+	a.ov = next
 }
 
 func (o *listOverlay) Key(a *app, k tea.KeyPressMsg) tea.Cmd {
@@ -274,7 +292,7 @@ func (a *app) openSettingsOverlay() tea.Cmd {
 func (a *app) buildSettingsOverlay(s wire.Session) *listOverlay {
 	projName := wire.DefaultProjectName
 	for _, p := range a.projects {
-		if p.ProjectID == projectOfSession(s) {
+		if p.ProjectID == sessionutil.ProjectOf(s) {
 			projName = p.Name
 			break
 		}
@@ -336,7 +354,7 @@ func (a *app) buildSettingsOverlay(s wire.Session) *listOverlay {
 				seen[p.ProjectID] = true
 				pr := p
 				mark := ""
-				if pr.ProjectID == projectOfSession(s) {
+				if pr.ProjectID == sessionutil.ProjectOf(s) {
 					mark = "current"
 				}
 				sub.items = append(sub.items, listItem{label: pr.Name, value: mark, run: func(a *app) tea.Cmd {
@@ -580,7 +598,7 @@ func (a *app) buildPublicationsOverlay(sessionID string, pubs []api.Publication)
 	ov.items = append(ov.items, listItem{label: "+ Publish transcript link", value: "read-only snapshot", run: func(a *app) tea.Cmd {
 		ov.loading = "Publishing share link…"
 		return call(func(ctx context.Context) (*api.Share, error) {
-			return a.api.Share(ctx, sessionID, "")
+			return a.api.Share(ctx, sessionID)
 		}, func(sh *api.Share, err error) tea.Msg {
 			if err != nil {
 				return doneMsg{err: err}
@@ -638,26 +656,15 @@ func (a *app) openFilesOverlay(dir string) tea.Cmd {
 		a.flash("Workspace is asleep — wake it first (/settings → Wake)", true)
 		return nil
 	}
-	absDir := workspaceAbsPath(dir)
+	absDir := sessionutil.WorkspaceAbsPath(dir)
 	ov := &listOverlay{kind: ovFiles, title: "Files · " + absDir, loading: "Loading " + absDir + "…", hint: "Esc cancel"}
 	a.ov = ov
 	return a.fetchFiles(a.conv.id, absDir, true)
 }
 
-func workspaceAbsPath(dir string) string {
-	dir = strings.TrimSpace(dir)
-	if dir == "" || dir == "." {
-		return "/workspace"
-	}
-	if strings.HasPrefix(dir, "/") {
-		return path.Clean(dir)
-	}
-	return path.Clean("/workspace/" + dir)
-}
-
 func (a *app) fetchFiles(sessionID, dir string, forOverlay bool) tea.Cmd {
 	return call(func(ctx context.Context) ([]wire.FileEntry, error) {
-		absDir := workspaceAbsPath(dir)
+		absDir := sessionutil.WorkspaceAbsPath(dir)
 		var all []wire.FileEntry
 		cursor := ""
 		for {
@@ -677,7 +684,7 @@ func (a *app) fetchFiles(sessionID, dir string, forOverlay bool) tea.Cmd {
 }
 
 func (a *app) buildFilesOverlay(sessionID, dir string, entries []wire.FileEntry) *listOverlay {
-	absDir := workspaceAbsPath(dir)
+	absDir := sessionutil.WorkspaceAbsPath(dir)
 	ov := &listOverlay{
 		kind:  ovFiles,
 		title: "Files · " + absDir,
@@ -926,12 +933,12 @@ func (a *app) buildUsageOverlay() *listOverlay {
 			}
 			bal := "—"
 			if a.balance != nil {
-				bal = formatMoney(a.balance.BalanceUSDNanos)
+				bal = sessionutil.Money(a.balance.BalanceUSDNanos)
 			}
 			t, m := a.workspace.Totals, a.usage.Totals
 			lines := []Line{
-				{S("  Compute:   ", SMuted), S(formatMoney(t.ChargedUSDNanos), SText.Bold(true)), S(fmt.Sprintf("  (%dh %02dm · %d runs · %s balance)", t.BilledMinutes/60, t.BilledMinutes%60, t.Runs, bal), SFaint)},
-				{S("  Inference: ", SMuted), S(formatTokens(m.ProcessedTokens)+" tokens", SText.Bold(true)), S(fmt.Sprintf("  (%s API equiv)", formatMoney(m.APIEquivalentCost.Nanodollars())), SFaint)},
+				{S("  Compute:   ", SMuted), S(sessionutil.Money(t.ChargedUSDNanos), SText.Bold(true)), S(fmt.Sprintf("  (%dh %02dm · %d runs · %s balance)", t.BilledMinutes/60, t.BilledMinutes%60, t.Runs, bal), SFaint)},
+				{S("  Inference: ", SMuted), S(sessionutil.Tokens(m.ProcessedTokens)+" tokens", SText.Bold(true)), S(fmt.Sprintf("  (%s API equiv)", sessionutil.Money(m.APIEquivalentCost.Nanodollars())), SFaint)},
 			}
 			if a.usageTab == 0 {
 				lines = append(lines, Line{S("  By model (Tab for sessions):", SFaint)})
@@ -941,7 +948,7 @@ func (a *app) buildUsageOverlay() *listOverlay {
 					}
 					lines = append(lines, spread(
 						Line{S("    "+b.Model, SSec)},
-						Line{S(formatTokens(b.Metrics.ProcessedTokens)+" tok · "+formatMoney(b.Metrics.APIEquivalentCost.Nanodollars()), SFaint)}, w))
+						Line{S(sessionutil.Tokens(b.Metrics.ProcessedTokens)+" tok · "+sessionutil.Money(b.Metrics.APIEquivalentCost.Nanodollars()), SFaint)}, w))
 				}
 			} else {
 				lines = append(lines, Line{S("  By session (Tab for models):", SFaint)})
@@ -958,7 +965,7 @@ func (a *app) buildUsageOverlay() *listOverlay {
 					}
 					lines = append(lines, spread(
 						Line{S("    "+ansi.Truncate(name, max(12, w/2), "…"), SSec)},
-						Line{S(fmt.Sprintf("%dm · %s", ws.BilledMinutes, formatMoney(ws.ChargedUSDNanos)), SFaint)}, w))
+						Line{S(fmt.Sprintf("%dm · %s", ws.BilledMinutes, sessionutil.Money(ws.ChargedUSDNanos)), SFaint)}, w))
 				}
 			}
 			return lines
@@ -982,7 +989,7 @@ func (a *app) buildUsageOverlay() *listOverlay {
 				if ranges[i] != a.usageDays {
 					a.usageDays = ranges[i]
 					a.usage, a.workspace = nil, nil
-					a.ov = a.buildUsageOverlay()
+					a.refreshListOverlay(ovUsage, func(*listOverlay) *listOverlay { return a.buildUsageOverlay() })
 					return a.loadUsage(), true
 				}
 				return nil, true
@@ -1014,7 +1021,7 @@ func (a *app) buildBillingOverlay() *listOverlay {
 				terms = "not accepted"
 			}
 			return []Line{
-				{S("  Balance: ", SMuted), S(formatMoney(a.balance.BalanceUSDNanos), SOk.Bold(true)), S("  ·  rate "+formatMoney(a.balance.WorkspaceRateUSDNanosPerHour)+"/hr awake", SFaint)},
+				{S("  Balance: ", SMuted), S(sessionutil.Money(a.balance.BalanceUSDNanos), SOk.Bold(true)), S("  ·  rate "+sessionutil.Money(a.balance.WorkspaceRateUSDNanosPerHour)+"/hr awake", SFaint)},
 				{S("  Terms:   ", SMuted), S(terms, SSec)},
 			}
 		},
@@ -1058,7 +1065,7 @@ func (a *app) buildBillingOverlay() *listOverlay {
 				lines = append(lines, Line{
 					S(PadRight(e.EffectiveAt.Local().Format("2 Jan 15:04"), 14), SFaint),
 					S(PadRight(e.Kind, 20), SSec),
-					S(formatMoney(e.AmountUSDNanos), SText),
+					S(sessionutil.Money(e.AmountUSDNanos), SText),
 				})
 			}
 			if len(lines) == 0 {
@@ -1115,17 +1122,17 @@ func (a *app) buildAccountOverlay() *listOverlay {
 				next := Themes[(i+1)%len(Themes)]
 				a.updatePrefs(func(p *prefs.Prefs) { p.Theme = next })
 				applyTheme(resolveTheme(a.prefs.Theme, a.terminalLight))
-				a.ov = a.buildAccountOverlay()
+				a.refreshListOverlay(ovAccount, func(*listOverlay) *listOverlay { return a.buildAccountOverlay() })
 				return nil
 			}},
 			{label: "Composer Enter key", value: enterMode, run: func(a *app) tea.Cmd {
 				a.updatePrefs(func(p *prefs.Prefs) { p.Newline = !p.Newline })
-				a.ov = a.buildAccountOverlay()
+				a.refreshListOverlay(ovAccount, func(*listOverlay) *listOverlay { return a.buildAccountOverlay() })
 				return nil
 			}},
 			{label: "Tool output verbosity (Ctrl+T)", value: a.prefs.Work.String(), run: func(a *app) tea.Cmd {
 				cmd := a.cycleWork()
-				a.ov = a.buildAccountOverlay()
+				a.refreshListOverlay(ovAccount, func(*listOverlay) *listOverlay { return a.buildAccountOverlay() })
 				return cmd
 			}},
 			{label: "GitHub", valueFn: func(a *app) string {
@@ -1160,46 +1167,4 @@ func (a *app) buildAccountOverlay() *listOverlay {
 		},
 	}
 	return ov
-}
-
-func formatMoney(nanos int64) string {
-	sign := ""
-	if nanos < 0 {
-		sign, nanos = "-", -nanos
-	}
-	return fmt.Sprintf("%s$%.2f", sign, float64(nanos)/1e9)
-}
-
-func formatTokens(n int64) string {
-	switch {
-	case n >= 1e9:
-		return fmt.Sprintf("%.1fB", float64(n)/1e9)
-	case n >= 1e6:
-		return fmt.Sprintf("%.1fM", float64(n)/1e6)
-	case n >= 1e3:
-		return fmt.Sprintf("%.1fK", float64(n)/1e3)
-	}
-	return fmt.Sprint(n)
-}
-
-// sessionActivity mirrors the web app's sessionActivityAt: only real user
-// prompts and completed turns advance a session's activity timestamp, falling
-// back to CreatedAt for new sessions. Internal server mutations (UpdatedAt
-// from heartbeats, wakes, sleeps, auth checks) never reorder the session list.
-func sessionActivity(s wire.Session) time.Time {
-	prompted := s.LatestUserPromptAt
-	terminal := s.LatestTerminalTurnAt
-	if !prompted.IsZero() && (terminal.IsZero() || prompted.After(terminal)) {
-		return prompted
-	}
-	if !terminal.IsZero() {
-		return terminal
-	}
-	return s.CreatedAt
-}
-
-func init() {
-	// Ensure filepath is kept imported for future local file download support.
-	_ = filepath.Clean
-	_ = os.ErrNotExist
 }

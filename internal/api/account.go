@@ -8,6 +8,7 @@ import (
 	"net/url"
 
 	"github.com/barad-io/barad/wire"
+	jinn "usejinn.com/go"
 )
 
 // The account's routes: source control, billing, credentials, and terminal access.
@@ -32,20 +33,20 @@ func Identity(s wire.GitSettings) (author, committer string) {
 
 // Connections are Git sources ("git-sources"): rename, list their sessions, and remove.
 
-func (c *Client) RenameConnection(ctx context.Context, route, resourceID, name string) error {
-	return c.Do(ctx, http.MethodPatch, "/account/"+route+"/"+escape(resourceID), map[string]string{"name": name}, nil)
+func (c *Client) RenameConnection(ctx context.Context, resourceID, name string) error {
+	return c.Do(ctx, http.MethodPatch, "/account/git-sources/"+escape(resourceID), map[string]string{"name": name}, nil)
 }
 
-func (c *Client) RemoveConnection(ctx context.Context, route, resourceID string) error {
-	return c.Do(ctx, http.MethodDelete, "/account/"+route+"/"+escape(resourceID), nil, nil)
+func (c *Client) RemoveConnection(ctx context.Context, resourceID string) error {
+	return c.Do(ctx, http.MethodDelete, "/account/git-sources/"+escape(resourceID), nil, nil)
 }
 
 // ConnectionUsers is the sessions using a connection.
-func (c *Client) ConnectionUsers(ctx context.Context, route, resourceID string) ([]wire.ResourceDependency, error) {
+func (c *Client) ConnectionUsers(ctx context.Context, resourceID string) ([]wire.ResourceDependency, error) {
 	var out struct {
 		Sessions []wire.ResourceDependency `json:"sessions"`
 	}
-	err := c.Do(ctx, http.MethodGet, "/account/"+route+"/"+escape(resourceID)+"/dependencies", nil, &out)
+	err := c.Do(ctx, http.MethodGet, "/account/git-sources/"+escape(resourceID)+"/dependencies", nil, &out)
 	return out.Sessions, err
 }
 
@@ -163,40 +164,32 @@ func (c *Client) ChangePassword(ctx context.Context, previous, proposed string) 
 	return err
 }
 
-// TerminalTicket is a single-use ticket for an E2E encrypted shell over Jinn's blind /pipe relay.
-type TerminalTicket struct {
+// PipeTicket is a single-use ticket for an E2E encrypted pipe ("terminal", "files", or "tunnel")
+// over Jinn's blind /pipe relay.
+type PipeTicket struct {
 	Ticket        string `json:"ticket"`
 	RelayURL      string `json:"relay_url"`
 	HostPublicKey string `json:"host_pubkey"`
 	Run           string `json:"run"`
 }
 
-// OpenTerminal asks for an E2E encrypted login shell in an awake session's computer.
-func (c *Client) OpenTerminal(ctx context.Context, sessionID string, rows, cols int, clientPubKey string) (*TerminalTicket, error) {
-	var out TerminalTicket
-	err := c.Do(ctx, http.MethodPost, "/sessions/"+escape(sessionID)+"/terminal", map[string]any{
-		"rows":          rows,
-		"cols":          cols,
-		"client_pubkey": clientPubKey,
-	}, &out)
-	return &out, err
-}
-
-// TunnelTicket is a single-use ticket for E2E encrypted loopback TCP port forwarding.
-type TunnelTicket struct {
-	Ticket        string `json:"ticket"`
-	RelayURL      string `json:"relay_url"`
-	HostPublicKey string `json:"host_pubkey"`
-	Run           string `json:"run"`
-}
-
-// OpenTunnel mints a single-use E2E tunnel ticket for an awake session.
-func (c *Client) OpenTunnel(ctx context.Context, sessionID, clientPubKey string) (*TunnelTicket, error) {
-	var out TunnelTicket
-	err := c.Do(ctx, http.MethodPost, "/sessions/"+escape(sessionID)+"/tunnel", map[string]any{
-		"client_pubkey": clientPubKey,
-	}, &out)
-	return &out, err
+// DialPipe generates an ephemeral P-256 keypair, mints a single-use E2E ticket
+// via POST /sessions/{id}/{kind}, verifies the VM's Ed25519 ServerHello, and
+// returns the encrypted pipe.
+func (c *Client) DialPipe(ctx context.Context, sessionID, kind string, extra map[string]any) (*jinn.E2EPipe, error) {
+	priv, pub, err := jinn.NewE2EKeyPair()
+	if err != nil {
+		return nil, err
+	}
+	body := map[string]any{"client_pubkey": pub}
+	for k, v := range extra {
+		body[k] = v
+	}
+	var ticket PipeTicket
+	if err := c.Do(ctx, http.MethodPost, "/sessions/"+escape(sessionID)+"/"+kind, body, &ticket); err != nil {
+		return nil, err
+	}
+	return jinn.DialE2E(ctx, ticket.RelayURL, kind, ticket.Run, ticket.Ticket, ticket.HostPublicKey, priv)
 }
 
 // Activity keeps an awake session awake while you type, in its terminal or

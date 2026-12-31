@@ -76,12 +76,8 @@ func (st *statusTracker) compute(c *conversation) ansi.ProgramStatus {
 		}
 	case s.CurrentTurnID != "":
 		msg := "Running"
-		if t, ok := c.turns[s.CurrentTurnID]; ok {
-			if t.Status == wire.TurnStatusCompacting {
-				msg = "Compacting context"
-			} else if t.Origin == wire.TurnOriginAutonomous {
-				msg = "Working in background"
-			}
+		if t, ok := c.turns[s.CurrentTurnID]; ok && t.Origin == wire.TurnOriginAutonomous {
+			msg = "Working in background"
 		}
 		if s.MachineStatus == wire.MachineStatusHydrating {
 			msg = "Waking workspace"

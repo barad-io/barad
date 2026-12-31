@@ -1132,7 +1132,7 @@ func TestComposerDraftsAreSessionSpecificAndPersist(t *testing.T) {
 	// Draft text, non-end cursor position, and an attachment in ses_checkout.
 	a.comp.Insert("investigate retry bug")
 	a.comp.Pos = 11
-	a.attach = []attachment{{name: "trace.png", mediaType: "image/png", data: []byte("png")}}
+	a.attach = []attachment{{Name: "trace.png", MediaType: "image/png", Data: []byte("png")}}
 
 	// Switch to ses_sdk: composer must be clean and NOT carry ses_checkout's draft.
 	runCmd(a, a.attachSession(sdkSession))
@@ -1173,7 +1173,7 @@ func TestComposerDraftsAreSessionSpecificAndPersist(t *testing.T) {
 	if a.comp.Pos != 11 {
 		t.Fatalf("expected cursor pos 11 restored, got %d", a.comp.Pos)
 	}
-	if len(a.attach) != 1 || a.attach[0].name != "trace.png" {
+	if len(a.attach) != 1 || a.attach[0].Name != "trace.png" {
 		t.Fatalf("expected attachment restored, got %+v", a.attach)
 	}
 
@@ -1183,7 +1183,7 @@ func TestComposerDraftsAreSessionSpecificAndPersist(t *testing.T) {
 		id:        "ses_other",
 		requestID: "req_1",
 		text:      "failed prompt text",
-		attach:    []attachment{{name: "shot.png", mediaType: "image/png", data: []byte("x")}},
+		attach:    []attachment{{Name: "shot.png", MediaType: "image/png", Data: []byte("x")}},
 		err:       errors.New("network error"),
 	})
 	if a.comp.Value() != "investigate retry bug" {

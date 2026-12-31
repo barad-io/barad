@@ -276,16 +276,42 @@ func (f *API) respond(id string, msg api.PendingMessage) {
 		fs.Tool(turn, "edit", map[string]any{"file_path": "/workspace/web/README.md", "edits": []any{map[string]any{"old_text": "Old line", "new_text": "New line\nAnother line"}}}, map[string]any{"output": "Edited"}, time.Now(), 80*time.Millisecond)
 	})
 	words := strings.Fields("Done. I made the change and ran the tests; everything passes. The README now describes the new behaviour.")
-	stream := "stream_" + turn
+	var streamSeq int64
+	var acc string
 	for i := 0; i < len(words); i += 3 {
-		chunk := strings.Join(words[i:min(len(words), i+3)], " ") + " "
+		if acc != "" {
+			acc += " "
+		}
+		acc += strings.Join(words[i:min(len(words), i+3)], " ")
+		text := acc
 		step(func(fs *Session) {
-			fs.Event(turn, stream, wire.EventKindModelDelta, map[string]any{"delta": chunk})
+			if streamSeq == 0 {
+				it := fs.add(wire.TranscriptItem{
+					TurnID:    turn,
+					Kind:      wire.ItemKindAssistant,
+					Streaming: true,
+					Payload:   raw(map[string]any{"text": text}),
+					CreatedAt: time.Now(),
+				})
+				streamSeq = it.Sequence
+			} else {
+				for idx := len(fs.Items) - 1; idx >= 0; idx-- {
+					if fs.Items[idx].Sequence == streamSeq {
+						fs.Items[idx].Payload = raw(map[string]any{"text": text})
+						break
+					}
+				}
+			}
 		})
 	}
 	step(func(fs *Session) {
-		fs.add(wire.TranscriptItem{TurnID: turn, StreamID: stream, Kind: wire.ItemKindProviderOutput,
-			Payload: raw(map[string]any{"type": "message", "content": []any{map[string]any{"type": "output_text", "text": strings.Join(words, " ")}}}), CreatedAt: time.Now()})
+		for idx := len(fs.Items) - 1; idx >= 0; idx-- {
+			if fs.Items[idx].Sequence == streamSeq {
+				fs.Items[idx].Streaming = false
+				fs.Items[idx].Payload = raw(map[string]any{"text": strings.Join(words, " ")})
+				break
+			}
+		}
 		fs.Finish(turn, wire.TurnStatusCompleted, nil, time.Now())
 		fs.S.LatestProviderUsage.ContextTokens += 4_000
 	})
@@ -794,7 +820,12 @@ func (f *API) sync(fs *Session, r *http.Request, reply func(int, any)) {
 		}
 	}
 	if n := len(out.Items); n > 0 {
-		out.TranscriptNextCursor = out.Items[n-1].Sequence
+		last := out.Items[n-1]
+		if last.Streaming {
+			out.TranscriptNextCursor = last.Sequence - 1
+		} else {
+			out.TranscriptNextCursor = last.Sequence
+		}
 	}
 	for _, e := range fs.Events {
 		if e.Sequence > afterEvent {

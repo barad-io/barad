@@ -5,8 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"image/color"
-	"mime"
-	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,11 +12,10 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"charm.land/lipgloss/v2"
 
-	"github.com/barad-io/barad/wire"
+	"github.com/barad-io/barad/internal/sessionutil"
 )
 
 // Terminal-native palette aligned with Barad's Anodized Carbon Dark and Ceramic
@@ -140,16 +137,10 @@ func harnessMark(id string) (string, color.Color) {
 var Spinner = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
 
 // An attachment is an image or text file queued with the next prompt.
-type attachment struct {
-	name      string
-	data      []byte
-	mediaType string
-}
-
-func isImage(mediaType string) bool { return strings.HasPrefix(mediaType, "image/") }
+type attachment = sessionutil.Attachment
 
 func attachMark(mediaType string) string {
-	if isImage(mediaType) {
+	if sessionutil.IsImage(mediaType) {
 		return "▣ "
 	}
 	return "▤ "
@@ -158,37 +149,7 @@ func attachMark(mediaType string) string {
 // readAttachment reads a local file path (drag-dropped or referenced) as an
 // image or UTF-8 text attachment respecting Barad's upload limits.
 func readAttachment(p string) (attachment, error) {
-	p = strings.TrimSpace(p)
-	p = strings.Trim(p, `"'`)
-	p = strings.ReplaceAll(p, `\ `, " ")
-	if strings.HasPrefix(p, "file://") {
-		p = strings.TrimPrefix(p, "file://")
-	}
-	info, err := os.Stat(p)
-	if err != nil || info.IsDir() {
-		return attachment{}, errors.New("not a file")
-	}
-	if info.Size() > wire.PromptMediaMaximumBytes {
-		return attachment{}, fmt.Errorf("%s exceeds %d MB limit", filepath.Base(p), wire.PromptMediaMaximumBytes>>20)
-	}
-	data, err := os.ReadFile(p)
-	if err != nil {
-		return attachment{}, err
-	}
-	mt := http.DetectContentType(data)
-	if !isImage(mt) {
-		if ext := mime.TypeByExtension(filepath.Ext(p)); isImage(ext) {
-			mt = ext
-		} else if utf8.Valid(data) {
-			if len(data) > wire.PromptTextMaximumBytes {
-				return attachment{}, fmt.Errorf("%s exceeds text limit", filepath.Base(p))
-			}
-			mt = wire.PromptTextType
-		} else {
-			return attachment{}, fmt.Errorf("%s is not an image or UTF-8 text file", filepath.Base(p))
-		}
-	}
-	return attachment{name: filepath.Base(p), data: data, mediaType: mt}, nil
+	return sessionutil.ReadAttachment(sessionutil.CleanPastedPath(p))
 }
 
 // clipboardImage reads a PNG image from the host clipboard without hanging.

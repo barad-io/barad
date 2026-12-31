@@ -123,15 +123,19 @@ func TestSessionDynamicForwardsAndFlowControl(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	sess, err := Dial(context.Background(), Ticket{
-		Ticket:        ticketID,
-		RelayURL:      "ws" + strings.TrimPrefix(srv.URL, "http") + "/pipe",
-		HostPublicKey: hostPubStr,
-		Run:           runID,
-	}, cPriv, Options{})
+	pipe, err := jinn.DialE2E(
+		context.Background(),
+		"ws"+strings.TrimPrefix(srv.URL, "http")+"/pipe",
+		"tunnel",
+		runID,
+		ticketID,
+		hostPubStr,
+		cPriv,
+	)
 	if err != nil {
 		t.Fatal(err)
 	}
+	sess := New(pipe, Options{})
 	defer sess.Close()
 
 	f1, err := sess.Add(Spec{BindHost: "127.0.0.1", LocalPort: 0, RemotePort: 3000})

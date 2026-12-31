@@ -10,6 +10,8 @@ import (
 	"unicode/utf8"
 
 	tea "charm.land/bubbletea/v2"
+
+	"github.com/barad-io/barad/internal/sessionutil"
 )
 
 const maxRexLabelBytes = 128
@@ -100,7 +102,7 @@ func (rc *rexChrome) sync(c *conversation) tea.Cmd {
 		return nil
 	}
 	title := sanitizeRexLabel(sessionTitle(c.session))
-	pid := projectOfSession(c.session)
+	pid := sessionutil.ProjectOf(c.session)
 
 	var needRename bool
 	if rc.run != nil && title != "" && title != rc.lastTitle {

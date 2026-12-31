@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/charmbracelet/x/ansi"
+
+	"github.com/barad-io/barad/internal/sessionutil"
 )
 
 // herdrState is the subset of pane + tab state pushed to Herdr when barad runs
@@ -168,7 +170,7 @@ func (r *herdrReporter) buildState(c *conversation, projectName string, ps ansi.
 	}
 	return herdrState{
 		sessionID:    sid,
-		projectID:    projectOfSession(c.session),
+		projectID:    sessionutil.ProjectOf(c.session),
 		spaceTitle:   "☁  " + sanitizeRexLabel(sessionTitle(c.session)),
 		tabTitle:     sanitizeRexLabel(agentName),
 		agent:        agentName,

@@ -212,7 +212,7 @@ var gitRename = command{
 		if err != nil {
 			return err
 		}
-		if err := c.api.RenameConnection(c.ctx, "git-sources", s.ResourceID, name); err != nil {
+		if err := c.api.RenameConnection(c.ctx, s.ResourceID, name); err != nil {
 			return err
 		}
 		return c.say(s, "Renamed %s to %s.", s.Name, name)
@@ -227,7 +227,7 @@ var gitRemove = command{
 		if err != nil {
 			return err
 		}
-		users, err := c.api.ConnectionUsers(c.ctx, "git-sources", s.ResourceID)
+		users, err := c.api.ConnectionUsers(c.ctx, s.ResourceID)
 		if err != nil {
 			return err
 		}
@@ -238,7 +238,7 @@ var gitRemove = command{
 		if err := c.confirm(question); err != nil {
 			return err
 		}
-		if err := c.api.RemoveConnection(c.ctx, "git-sources", s.ResourceID); err != nil {
+		if err := c.api.RemoveConnection(c.ctx, s.ResourceID); err != nil {
 			return err
 		}
 		return c.say(s, "Disconnected %s.", s.Name)

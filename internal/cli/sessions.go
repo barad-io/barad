@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/barad-io/barad/internal/api"
+	"github.com/barad-io/barad/internal/sessionutil"
 	"github.com/barad-io/barad/wire"
 )
 
@@ -74,7 +75,7 @@ var sessionsList = command{
 		for _, s := range all {
 			switch {
 			case s.MachineStatus == wire.MachineStatusDeleting, s.ArchivedAt.IsZero() == archived:
-			case only != "" && projectOf(s) != only:
+			case only != "" && sessionutil.ProjectOf(s) != only:
 			case c.flag("unread") && !api.Unread(s, read[s.SessionID]):
 			default:
 				list = append(list, s)
@@ -88,7 +89,7 @@ var sessionsList = command{
 			if gi != gj {
 				return gi < gj
 			}
-			return activity(list[i]).After(activity(list[j]))
+			return sessionutil.Activity(list[i]).After(sessionutil.Activity(list[j]))
 		})
 		if c.asJSON && c.flag("with-projects") {
 			return c.json(map[string]any{
@@ -98,11 +99,11 @@ var sessionsList = command{
 		}
 		var rows [][]string
 		for _, s := range list {
-			word, when := api.StandingOf(s, read[s.SessionID], false).Word, ago(activity(s))
+			word, when := api.StandingOf(s, read[s.SessionID], false).Word, ago(sessionutil.Activity(s))
 			if archived {
 				when = ago(s.ArchivedAt)
 			}
-			rows = append(rows, []string{sessionName(s), word, s.HarnessID(), s.Model, names[projectOf(s)], when, s.SessionID})
+			rows = append(rows, []string{sessionName(s), word, s.HarnessID(), s.Model, names[sessionutil.ProjectOf(s)], when, s.SessionID})
 		}
 		if len(rows) == 0 && c.flag("unread") && !c.asJSON {
 			_, err := fmt.Fprintln(c.out, "Nothing unread.")
@@ -134,7 +135,7 @@ var sessionsShow = command{
 		if c.asJSON {
 			return c.json(map[string]any{"session": s, "repositories": repos, "environment": env.Variables})
 		}
-		project, err := c.project(projectOf(s))
+		project, err := c.project(sessionutil.ProjectOf(s))
 		if err != nil {
 			return err
 		}
@@ -157,7 +158,7 @@ var sessionsShow = command{
 				hid := s.HarnessID()
 				for _, ag := range cat.Agents {
 					if strings.EqualFold(ag.ID, hid) {
-						if resolved := resolvedDefaultModelName(ag); resolved != "" {
+						if resolved := sessionutil.ResolvedDefaultModel(ag); resolved != "" {
 							modelLabel = "default (" + resolved + ")"
 						}
 						break
@@ -183,7 +184,7 @@ var sessionsShow = command{
 			{"state", state}, {"agent", s.HarnessID()}, {"model", modelLabel}, {"effort", effort},
 			{"auth", auth}, {"project", project.Name},
 			{"repositories", repo}, {"environment", describeEnv(env.Variables)},
-			{"created", s.CreatedAt.Local().Format("2 Jan 2006 15:04")}, {"active", ago(activity(s))},
+			{"created", s.CreatedAt.Local().Format("2 Jan 2006 15:04")}, {"active", ago(sessionutil.Activity(s))},
 		} {
 			fmt.Fprintf(c.out, "  %-13s %s\n", kv[0], kv[1])
 		}
@@ -476,7 +477,7 @@ var sessionsShare = command{
 		if err != nil {
 			return err
 		}
-		sh, err := c.api.Share(c.ctx, s.SessionID, "")
+		sh, err := c.api.Share(c.ctx, s.SessionID)
 		if err != nil {
 			return err
 		}
@@ -537,23 +538,6 @@ func (c *call) sessionArg(live bool) (wire.Session, error) {
 		return c.live(q)
 	}
 	return c.session(q)
-}
-
-func projectOf(s wire.Session) string {
-	if s.ProjectID == "" {
-		return wire.DefaultProjectID
-	}
-	return s.ProjectID
-}
-
-func activity(s wire.Session) time.Time {
-	t := s.CreatedAt
-	for _, u := range []time.Time{s.LatestTerminalTurnAt, s.LatestUserPromptAt} {
-		if u.After(t) {
-			t = u
-		}
-	}
-	return t
 }
 
 func ago(t time.Time) string {

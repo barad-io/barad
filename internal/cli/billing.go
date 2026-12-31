@@ -9,19 +9,12 @@ import (
 	"strings"
 	"time"
 
+	"github.com/barad-io/barad/internal/sessionutil"
 	"github.com/barad-io/barad/wire"
 )
 
 // Billing and usage. Barad charges for workspace time from prepaid
 // credits; model providers bill inference themselves.
-
-func money(nanos int64) string {
-	sign := ""
-	if nanos < 0 {
-		sign, nanos = "-", -nanos
-	}
-	return fmt.Sprintf("%s$%.2f", sign, float64(nanos)/1e9)
-}
 
 var billingStatus = command{
 	usage: "billing [status]",
@@ -39,7 +32,7 @@ var billingStatus = command{
 			terms = "not accepted yet: barad billing terms --accept"
 		}
 		fmt.Fprintf(c.out, "Credits     %s left\nWorkspaces  %s an hour while awake; asleep they are free\nTerms       %s, %s\n            %s\n",
-			money(b.BalanceUSDNanos), money(b.WorkspaceRateUSDNanosPerHour), b.TermsVersion, terms, b.TermsURL)
+			sessionutil.Money(b.BalanceUSDNanos), sessionutil.Money(b.WorkspaceRateUSDNanosPerHour), b.TermsVersion, terms, b.TermsURL)
 		return nil
 	},
 }
@@ -63,7 +56,7 @@ var billingHistory = command{
 		}
 		var rows [][]string
 		for _, e := range all {
-			rows = append(rows, []string{e.EffectiveAt.Local().Format("2 Jan 2006 15:04"), entryKind(e.Kind), money(e.AmountUSDNanos), e.SessionID})
+			rows = append(rows, []string{e.EffectiveAt.Local().Format("2 Jan 2006 15:04"), entryKind(e.Kind), sessionutil.Money(e.AmountUSDNanos), e.SessionID})
 		}
 		return c.table(all, []string{"WHEN", "WHAT", "AMOUNT", "SESSION"}, rows)
 	},
@@ -98,7 +91,7 @@ var billingBuy = command{
 			return err
 		}
 		if cents < b.MinimumPurchaseUSDCents || cents > b.MaximumPurchaseUSDCents {
-			return fmt.Errorf("buy between %s and %s", money(b.MinimumPurchaseUSDCents*1e7), money(b.MaximumPurchaseUSDCents*1e7))
+			return fmt.Errorf("buy between %s and %s", sessionutil.Money(b.MinimumPurchaseUSDCents*1e7), sessionutil.Money(b.MaximumPurchaseUSDCents*1e7))
 		}
 		if err := c.acceptTerms(b, c.flag("accept-terms")); err != nil {
 			return err
@@ -110,7 +103,7 @@ var billingBuy = command{
 		if c.asJSON {
 			return c.json(out)
 		}
-		fmt.Fprintf(c.out, "Pay %s in your browser. Barad starts serving you as soon as you pay.\n", money(cents*1e7))
+		fmt.Fprintf(c.out, "Pay %s in your browser. Barad starts serving you as soon as you pay.\n", sessionutil.Money(cents*1e7))
 		c.browse(out.URL)
 		for until := time.Now().Add(30 * time.Minute); time.Now().Before(until); {
 			select {
@@ -123,7 +116,7 @@ var billingBuy = command{
 				return err
 			}
 			if now.BalanceUSDNanos > b.BalanceUSDNanos {
-				fmt.Fprintf(c.out, "Paid: you have %s of credits.\n", money(now.BalanceUSDNanos))
+				fmt.Fprintf(c.out, "Paid: you have %s of credits.\n", sessionutil.Money(now.BalanceUSDNanos))
 				return nil
 			}
 		}
@@ -191,18 +184,6 @@ func timeZone() string {
 	return "UTC"
 }
 
-func tokens(n int64) string {
-	switch {
-	case n >= 1e9:
-		return fmt.Sprintf("%.1fB", float64(n)/1e9)
-	case n >= 1e6:
-		return fmt.Sprintf("%.1fM", float64(n)/1e6)
-	case n >= 1e3:
-		return fmt.Sprintf("%.1fK", float64(n)/1e3)
-	}
-	return fmt.Sprint(n)
-}
-
 func minutes(m int64) string { return fmt.Sprintf("%dh %02dm", m/60, m%60) }
 
 var usageSummary = command{
@@ -231,8 +212,8 @@ var usageSummary = command{
 		}
 		t, m := ws.Totals, inf.Totals
 		fmt.Fprintf(c.out, "The last %d days\n\nBARAD       %s of credits for %s of workspace time, %s  ·  %s left\nINFERENCE   %s tokens  ·  %s direct API cost  ·  %s at API prices (billed by your providers)\n",
-			days, money(t.ChargedUSDNanos), minutes(t.BilledMinutes), count(int(t.Runs), "run"), money(b.BalanceUSDNanos),
-			tokens(m.ProcessedTokens), money(m.ActualCost.Nanodollars()), money(m.APIEquivalentCost.Nanodollars()))
+			days, sessionutil.Money(t.ChargedUSDNanos), minutes(t.BilledMinutes), count(int(t.Runs), "run"), sessionutil.Money(b.BalanceUSDNanos),
+			sessionutil.Tokens(m.ProcessedTokens), sessionutil.Money(m.ActualCost.Nanodollars()), sessionutil.Money(m.APIEquivalentCost.Nanodollars()))
 		fmt.Fprintln(c.out, "\nMore: barad usage sessions | providers | models | daily")
 		return nil
 	},
@@ -261,7 +242,7 @@ var usageSessions = command{
 		}
 		var rows [][]string
 		for _, w := range ws.Workspaces {
-			rows = append(rows, []string{firstNonEmpty(names[w.SessionID], "a deleted session"), minutes(w.BilledMinutes), money(w.ChargedUSDNanos), fmt.Sprint(w.Runs), ago(w.LastUsedAt), w.SessionID})
+			rows = append(rows, []string{firstNonEmpty(names[w.SessionID], "a deleted session"), minutes(w.BilledMinutes), sessionutil.Money(w.ChargedUSDNanos), fmt.Sprint(w.Runs), ago(w.LastUsedAt), w.SessionID})
 		}
 		return c.table(ws.Workspaces, []string{"SESSION", "TIME", "CREDITS", "RUNS", "LAST", "ID"}, rows)
 	},
@@ -295,7 +276,7 @@ func usageBuckets(models bool) command {
 				if models {
 					name = b.Model
 				}
-				rows = append(rows, []string{name, tokens(b.Metrics.ProcessedTokens), money(b.Metrics.ActualCost.Nanodollars()), money(b.Metrics.APIEquivalentCost.Nanodollars())})
+				rows = append(rows, []string{name, sessionutil.Tokens(b.Metrics.ProcessedTokens), sessionutil.Money(b.Metrics.ActualCost.Nanodollars()), sessionutil.Money(b.Metrics.APIEquivalentCost.Nanodollars())})
 			}
 			return c.table(list, []string{strings.ToUpper(what), "TOKENS", "DIRECT COST", "AT API PRICES"}, rows)
 		},
@@ -335,7 +316,7 @@ var usageDaily = command{
 		for _, d := range ws.Daily {
 			m := byDay[d.Date]
 			out = append(out, day{d.Date, d.WorkspaceTime, m})
-			rows = append(rows, []string{d.Date, minutes(d.BilledMinutes), money(d.ChargedUSDNanos), tokens(m.ProcessedTokens), money(m.ActualCost.Nanodollars())})
+			rows = append(rows, []string{d.Date, minutes(d.BilledMinutes), sessionutil.Money(d.ChargedUSDNanos), sessionutil.Tokens(m.ProcessedTokens), sessionutil.Money(m.ActualCost.Nanodollars())})
 		}
 		return c.table(out, []string{"DAY", "WORKSPACE TIME", "CREDITS", "TOKENS", "DIRECT COST"}, rows)
 	},

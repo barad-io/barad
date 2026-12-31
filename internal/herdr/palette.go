@@ -861,7 +861,7 @@ func executeOutcome(ctx context.Context, client *api.Client, hc *Client, out *pa
 		}
 		return OpenSession(ctx, hc, *moved, projects, true)
 	case entryShare:
-		shared, err := client.Share(ctx, out.session.SessionID, "")
+		shared, err := client.Share(ctx, out.session.SessionID)
 		if err != nil {
 			_ = hc.Notify(ctx, "Barad", "Share failed: "+err.Error())
 			return err

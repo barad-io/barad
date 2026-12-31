@@ -12,6 +12,7 @@ import (
 
 	"github.com/barad-io/barad/internal/api"
 	"github.com/barad-io/barad/internal/prefs"
+	"github.com/barad-io/barad/internal/sessionutil"
 	"github.com/barad-io/barad/wire"
 )
 
@@ -150,7 +151,7 @@ func (p *pickerOverlay) filtered(a *app) []wire.Session {
 	q := strings.TrimSpace(p.filter.Value())
 	var out []wire.Session
 	for _, s := range src {
-		if tab.id != "" && tab.id != "__archived__" && projectOfSession(s) != tab.id {
+		if tab.id != "" && tab.id != "__archived__" && sessionutil.ProjectOf(s) != tab.id {
 			continue
 		}
 		if q != "" {
@@ -179,7 +180,7 @@ func (p *pickerOverlay) filtered(a *app) []wire.Session {
 		if gi != gj {
 			return gi < gj
 		}
-		ai, aj := sessionActivity(out[i]), sessionActivity(out[j])
+		ai, aj := sessionutil.Activity(out[i]), sessionutil.Activity(out[j])
 		if !ai.Equal(aj) {
 			return ai.After(aj)
 		}
@@ -463,9 +464,9 @@ func (p *pickerOverlay) View(a *app, w, maxH int) []Line {
 		}
 		metaStr := standing.Word
 		if w >= 66 {
-			metaStr = spec + " · " + standing.Word + " · " + ago(sessionActivity(s), a.now)
+			metaStr = spec + " · " + standing.Word + " · " + ago(sessionutil.Activity(s), a.now)
 		} else if w >= 48 {
-			metaStr = standing.Word + " · " + ago(sessionActivity(s), a.now)
+			metaStr = standing.Word + " · " + ago(sessionutil.Activity(s), a.now)
 		}
 		var right Line
 		if a.hasDraft(s.SessionID) {
@@ -1256,41 +1257,6 @@ func (m *modelOverlay) View(a *app, w, maxH int) []Line {
 	return out
 }
 
-func projectOfSession(s wire.Session) string {
-	if s.ProjectID == "" {
-		return wire.DefaultProjectID
-	}
-	return s.ProjectID
-}
-
-// resolvedDefaultModel returns the concrete default model name for a harness
-// from GET /agents when available (either a non-"default" DefaultModel or the
-// first concrete live-discovered model in Models).
-func resolvedDefaultModel(ag wire.AgentSpec) string {
-	if dm := strings.TrimSpace(ag.DefaultModel); dm != "" && !strings.EqualFold(dm, "default") {
-		for _, m := range ag.Models {
-			if m.ID == dm {
-				if m.Label != "" {
-					return m.Label
-				}
-				return m.ID
-			}
-		}
-		return dm
-	}
-	for _, m := range ag.Models {
-		id := strings.ToLower(strings.TrimSpace(m.ID))
-		if id == "" || id == "default" || id == "opus" || id == "sonnet" || id == "haiku" || id == "fable" {
-			continue
-		}
-		if m.Label != "" {
-			return m.Label
-		}
-		return m.ID
-	}
-	return ""
-}
-
 // formatModelOptionLabel renders a catalog model option, annotating "default"
 // with the actual resolved model name in parentheses when known
 // (e.g. "CLI Default (gemini-4-neon)").
@@ -1300,7 +1266,7 @@ func formatModelOptionLabel(ag wire.AgentSpec, ms wire.AgentModelSpec) string {
 		lbl = ms.ID
 	}
 	if strings.EqualFold(ms.ID, "default") {
-		if resolved := resolvedDefaultModel(ag); resolved != "" {
+		if resolved := sessionutil.ResolvedDefaultModel(ag); resolved != "" {
 			return lbl + " (" + resolved + ")"
 		}
 	}
@@ -1318,7 +1284,7 @@ func (a *app) displayModel(s wire.Session) string {
 	hid := s.HarnessID()
 	for _, ag := range a.agents {
 		if strings.EqualFold(ag.ID, hid) {
-			if resolved := resolvedDefaultModel(ag); resolved != "" {
+			if resolved := sessionutil.ResolvedDefaultModel(ag); resolved != "" {
 				return "default (" + resolved + ")"
 			}
 			break

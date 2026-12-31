@@ -20,6 +20,7 @@ import (
 
 	"github.com/barad-io/barad/internal/api"
 	"github.com/barad-io/barad/internal/prefs"
+	"github.com/barad-io/barad/internal/sessionutil"
 	"github.com/barad-io/barad/internal/shell"
 	"github.com/barad-io/barad/internal/update"
 	"github.com/barad-io/barad/wire"
@@ -500,7 +501,7 @@ func (a *app) emitStatus() tea.Cmd {
 	ps := a.status.compute(a.conv)
 	projName := ""
 	if a.conv != nil {
-		pid := projectOfSession(a.conv.session)
+		pid := sessionutil.ProjectOf(a.conv.session)
 		for _, p := range a.projects {
 			if p.ProjectID == pid {
 				projName = p.Name
@@ -992,9 +993,7 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.err == nil {
 			a.projects = msg.projects
 			a.projectsLoaded = true
-			if lo, ok := a.ov.(*listOverlay); ok && lo.kind == ovProjects {
-				a.ov = a.buildProjectsOverlay()
-			}
+			a.refreshListOverlay(ovProjects, func(*listOverlay) *listOverlay { return a.buildProjectsOverlay() })
 			return a, a.emitStatus()
 		}
 		return a, nil
@@ -1008,11 +1007,8 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			a.reposLoaded = true
 			a.reposErr = ""
 		}
-		if lo, ok := a.ov.(*listOverlay); ok && lo.kind == ovRepos && a.conv != nil {
-			parent := lo.parent
-			next := a.buildReposOverlay(a.conv.session)
-			next.parent = parent
-			a.ov = next
+		if a.conv != nil {
+			a.refreshListOverlay(ovRepos, func(*listOverlay) *listOverlay { return a.buildReposOverlay(a.conv.session) })
 		}
 		return a, nil
 
@@ -1021,19 +1017,9 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.err == nil {
 			a.sessionRepos[msg.id] = msg.repos
 			a.sessionReposLoaded[msg.id] = true
-			if lo, ok := a.ov.(*listOverlay); ok && a.conv != nil && a.conv.id == msg.id {
-				switch lo.kind {
-				case ovSettings:
-					sel := lo.sel
-					next := a.buildSettingsOverlay(a.conv.session)
-					next.sel = min(sel, max(0, len(next.items)-1))
-					a.ov = next
-				case ovRepos:
-					parent := lo.parent
-					next := a.buildReposOverlay(a.conv.session)
-					next.parent = parent
-					a.ov = next
-				}
+			if a.conv != nil && a.conv.id == msg.id {
+				a.refreshListOverlay(ovSettings, func(*listOverlay) *listOverlay { return a.buildSettingsOverlay(a.conv.session) })
+				a.refreshListOverlay(ovRepos, func(*listOverlay) *listOverlay { return a.buildReposOverlay(a.conv.session) })
 			}
 		}
 		return a, nil
@@ -1051,23 +1037,13 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.saved {
 			a.flash("Environment updated", false)
 		}
-		if lo, ok := a.ov.(*listOverlay); ok {
-			switch lo.kind {
-			case ovSettings:
-				if a.conv != nil {
-					sel := lo.sel
-					next := a.buildSettingsOverlay(a.conv.session)
-					next.sel = min(sel, max(0, len(next.items)-1))
-					a.ov = next
-				}
-			case ovEnv:
-				kind, id, _ := strings.Cut(msg.key, "/")
-				parent := lo.parent
-				next := a.buildEnvOverlay(api.EnvironmentOwner{Kind: kind, ID: id}, lo.title)
-				next.parent = parent
-				a.ov = next
-			}
+		if a.conv != nil {
+			a.refreshListOverlay(ovSettings, func(*listOverlay) *listOverlay { return a.buildSettingsOverlay(a.conv.session) })
 		}
+		a.refreshListOverlay(ovEnv, func(cur *listOverlay) *listOverlay {
+			kind, id, _ := strings.Cut(msg.key, "/")
+			return a.buildEnvOverlay(api.EnvironmentOwner{Kind: kind, ID: id}, cur.title)
+		})
 		return a, nil
 
 	case filesLoadedMsg:
@@ -1133,17 +1109,13 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return a, nil
 		}
 		a.balance, a.history = msg.balance, msg.history
-		if lo, ok := a.ov.(*listOverlay); ok && lo.kind == ovBilling {
-			a.ov = a.buildBillingOverlay()
-		}
+		a.refreshListOverlay(ovBilling, func(*listOverlay) *listOverlay { return a.buildBillingOverlay() })
 		return a, nil
 
 	case accountInfoMsg:
 		if msg.err == nil {
 			a.github, a.identity = msg.github, msg.identity
-			if lo, ok := a.ov.(*listOverlay); ok && lo.kind == ovAccount {
-				a.ov = a.buildAccountOverlay()
-			}
+			a.refreshListOverlay(ovAccount, func(*listOverlay) *listOverlay { return a.buildAccountOverlay() })
 		}
 		return a, nil
 
@@ -1152,11 +1124,16 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			a.flash(msg.err.Error(), true)
 			return a, nil
 		}
-		a.attach = append(a.attach, attachment{
-			name:      fmt.Sprintf("clipboard-%s.png", a.now.Format("150405")),
-			data:      msg.data,
-			mediaType: "image/png",
-		})
+		at := attachment{
+			Name:      fmt.Sprintf("clipboard-%s.png", a.now.Format("150405")),
+			Data:      msg.data,
+			MediaType: "image/png",
+		}
+		if err := sessionutil.ValidateAttachments(append(slices.Clone(a.attach), at)); err != nil {
+			a.flash(err.Error(), true)
+			return a, nil
+		}
+		a.attach = append(a.attach, at)
 		a.flash("Attached clipboard image", false)
 		return a, nil
 
@@ -1217,12 +1194,7 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return a, nil
 		}
-		if lo, ok := a.ov.(*listOverlay); ok && lo.kind == ovPublications {
-			parent := lo.parent
-			next := a.buildPublicationsOverlay(msg.sessionID, msg.pubs)
-			next.parent = parent
-			a.ov = next
-		}
+		a.refreshListOverlay(ovPublications, func(*listOverlay) *listOverlay { return a.buildPublicationsOverlay(msg.sessionID, msg.pubs) })
 		return a, nil
 
 	case doneMsg:
@@ -1242,12 +1214,7 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if c := a.chrome.sync(a.conv); c != nil {
 				cmds = append(cmds, c)
 			}
-			if lo, ok := a.ov.(*listOverlay); ok && lo.kind == ovSettings {
-				sel := lo.sel
-				next := a.buildSettingsOverlay(a.conv.session)
-				next.sel = min(sel, max(0, len(next.items)-1))
-				a.ov = next
-			}
+			a.refreshListOverlay(ovSettings, func(*listOverlay) *listOverlay { return a.buildSettingsOverlay(a.conv.session) })
 		}
 		if msg.detach {
 			if a.conv != nil {
@@ -1304,12 +1271,12 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		pasted := strings.TrimSpace(msg.Content)
 		if pasted != "" && !strings.Contains(pasted, "\n") {
 			if at, err := readAttachment(pasted); err == nil {
-				if len(a.attach) >= wire.PromptMediaMaximumItems {
-					a.flash("Maximum attachments reached", true)
+				if err := sessionutil.ValidateAttachments(append(slices.Clone(a.attach), at)); err != nil {
+					a.flash(err.Error(), true)
 					return a, nil
 				}
 				a.attach = append(a.attach, at)
-				a.flash("Attached "+at.name, false)
+				a.flash("Attached "+at.Name, false)
 				return a, nil
 			}
 		}
@@ -1859,7 +1826,7 @@ func (a *app) sendMessage() tea.Cmd {
 	reqID := randomID("msg_", 8)
 	pending := api.PendingMessage{RequestID: reqID, Text: text, Kind: "sending", CreatedAt: a.now}
 	for _, at := range atts {
-		pending.Media = append(pending.Media, wire.PromptMediaRef{Filename: at.name, MediaType: at.mediaType})
+		pending.Media = append(pending.Media, wire.PromptMediaRef{Filename: at.Name, MediaType: at.MediaType})
 	}
 	c.sending = append(c.sending, pending)
 	c.changed()
@@ -1880,7 +1847,7 @@ func (a *app) sendMessage() tea.Cmd {
 		defer cancel()
 		var ids []string
 		for _, at := range atts {
-			mid, err := a.api.UploadMedia(ctx, id, reqID, randomID("media_", 10), at.name, at.mediaType, at.data)
+			mid, err := a.api.UploadMedia(ctx, id, reqID, randomID("media_", 10), at.Name, at.MediaType, at.Data)
 			if err != nil {
 				return sentMsg{id, reqID, text, atts, err}
 			}
@@ -1931,18 +1898,11 @@ func (a *app) execLogin() tea.Cmd {
 		return nil
 	}
 	agentID := s.HarnessID()
-	loginCmd := shell.DefaultLoginCommand(agentID)
-	for _, ag := range a.agents {
-		if strings.EqualFold(ag.ID, agentID) && ag.LoginCommand != "" {
-			loginCmd = ag.LoginCommand
-			break
-		}
-	}
-	cmd := &shell.LoginCommand{
+	cmd := &shell.Command{
 		Client:       a.api,
 		Session:      s,
 		AgentID:      agentID,
-		LoginCommand: loginCmd,
+		LoginCommand: shell.ResolveLoginCommand(agentID, a.agents),
 	}
 	return tea.Exec(cmd, func(err error) tea.Msg { return execDoneMsg{kind: "login", err: err} })
 }
