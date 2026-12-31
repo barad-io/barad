@@ -45,9 +45,15 @@ func Run(ctx context.Context, client *api.Client, args []string, loginFn func(*a
 		if pluginID == "" {
 			pluginID = "barad.cloud"
 		}
+		if !ValidSessionIDArg(pluginID) {
+			return fmt.Errorf("invalid plugin id %q", pluginID)
+		}
 		entrypoint := "palette"
 		if len(rest) > 0 && strings.TrimSpace(rest[0]) != "" {
 			entrypoint = strings.TrimSpace(rest[0])
+		}
+		if !ValidSessionIDArg(entrypoint) {
+			return fmt.Errorf("invalid entrypoint %q", entrypoint)
 		}
 		return hc.OpenPluginPane(ctx, pluginID, entrypoint)
 	}
@@ -116,8 +122,9 @@ func runOpen(ctx context.Context, client *api.Client, hc *Client, rawTarget stri
 	}
 	sess, ok := matchSession(sessions, query)
 	if !ok {
-		_ = hc.Notify(ctx, "Barad session not found", query)
-		return fmt.Errorf("no Barad session matching %q", query)
+		safeQuery := sessionutil.SanitizeLabel(query, "session", 128)
+		_ = hc.Notify(ctx, "Barad session not found", safeQuery)
+		return fmt.Errorf("no Barad session matching %q", safeQuery)
 	}
 	return OpenSession(ctx, hc, sess, true)
 }

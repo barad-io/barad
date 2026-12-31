@@ -124,6 +124,9 @@ func (r *herdrReporter) buildState(c *conversation, projectName string, ps ansi.
 		return herdrState{}, false
 	}
 	sid := strings.TrimSpace(c.session.SessionID)
+	if !herdr.ValidSessionIDArg(sid) {
+		return herdrState{}, false
+	}
 	agentName := herdr.TabLabel(c.session)
 	displayAgent := "cloud VM"
 	if p := strings.TrimSpace(projectName); p != "" && !strings.EqualFold(p, "default") {

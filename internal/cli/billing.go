@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/barad-io/barad/internal/sessionutil"
+	"github.com/barad-io/barad/internal/tui"
 	"github.com/barad-io/barad/wire"
 )
 
@@ -32,7 +33,8 @@ var billingStatus = command{
 			terms = "not accepted yet: barad billing terms --accept"
 		}
 		fmt.Fprintf(c.out, "Credits     %s left\nWorkspaces  %s an hour while awake; asleep they are free\nTerms       %s, %s\n            %s\n",
-			sessionutil.Money(b.BalanceUSDNanos), sessionutil.Money(b.WorkspaceRateUSDNanosPerHour), b.TermsVersion, terms, b.TermsURL)
+			sessionutil.Money(b.BalanceUSDNanos), sessionutil.Money(b.WorkspaceRateUSDNanosPerHour),
+			tui.SanitizeTerminalText(b.TermsVersion), terms, tui.SanitizeTerminalText(b.TermsURL))
 		return nil
 	},
 }

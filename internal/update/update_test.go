@@ -37,9 +37,9 @@ func TestNewer(t *testing.T) {
 // release serves a release the way GitHub does, signed with a key of its
 // own that the test makes barad trust.
 type release struct {
-	tag          string
-	binary, sums []byte
-	sig          string
+	tag                     string
+	binary, sums, installSh []byte
+	sig                     string
 }
 
 func serve(t *testing.T, r *release) {
@@ -58,6 +58,12 @@ func serve(t *testing.T, r *release) {
 			w.Write(r.sums)
 		case base + "SHA256SUMS.sig":
 			w.Write([]byte(r.sig))
+		case base + "install.sh":
+			if len(r.installSh) == 0 {
+				http.NotFound(w, req)
+				return
+			}
+			w.Write(r.installSh)
 		case base + name:
 			w.Write(r.binary)
 		default:
@@ -82,7 +88,7 @@ func signed(t *testing.T, binary []byte) *release {
 	if runtime.GOOS == "windows" {
 		name += ".exe"
 	}
-	sums := []byte(fmt.Sprintf("%s  install.sh\n%s  %s\n", strings.Repeat("0", 64), hex.EncodeToString(sum[:]), name))
+	sums := []byte(fmt.Sprintf("# version: v9.9.9\n%s  install.sh\n%s  %s\n", strings.Repeat("0", 64), hex.EncodeToString(sum[:]), name))
 	return &release{tag: "v9.9.9", binary: binary, sums: sums, sig: base64.StdEncoding.EncodeToString(ed25519.Sign(priv, sums)) + "\n"}
 }
 
@@ -145,5 +151,48 @@ func TestInstallRefusesWhatTheSignatureDoesNotVouchFor(t *testing.T) {
 func TestTheShippedKeyIsAnEd25519Key(t *testing.T) {
 	if err := verify([]byte("x"), []byte(base64.StdEncoding.EncodeToString(make([]byte, 64)))); err == nil || !strings.Contains(err.Error(), "not signed") {
 		t.Fatalf("verify with the shipped key: %v", err)
+	}
+}
+
+// Medium: A validly signed older SHA256SUMS replayed under a newer release tag
+// must be refused (both for header-tagged and legacy install.sh-tagged releases).
+func TestInstallRefusesVersionRollbackReplay(t *testing.T) {
+	// 1. Header-tagged SHA256SUMS for v1.0.0 served under v9.9.9 must fail.
+	r := signed(t, []byte("old vulnerable barad"))
+	r.tag = "v9.9.10" // signed header inside r.sums says v9.9.9
+	serve(t, r)
+	exe := installed(t)
+	if err := Install(context.Background(), "v9.9.10", exe); err == nil || !strings.Contains(err.Error(), "v9.9.9") {
+		t.Fatalf("header rollback replay: err=%v, want version mismatch error", err)
+	}
+
+	// 2. Legacy release without `# version:` header binds version via signed install.sh.
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	der, _ := x509.MarshalPKIXPublicKey(pub)
+	prev := signingKey
+	signingKey = pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der})
+	t.Cleanup(func() { signingKey = prev })
+
+	bin := []byte("legacy barad")
+	binSum := sha256.Sum256(bin)
+	script := []byte("#!/bin/sh\nVERSION=\"v1.2.3\"\n")
+	scriptSum := sha256.Sum256(script)
+	name := "barad-" + runtime.GOOS + "-" + runtime.GOARCH
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	legacySums := []byte(fmt.Sprintf("%s  install.sh\n%s  %s\n", hex.EncodeToString(scriptSum[:]), hex.EncodeToString(binSum[:]), name))
+	legacySig := base64.StdEncoding.EncodeToString(ed25519.Sign(priv, legacySums)) + "\n"
+
+	// Replayed under v2.0.0 -> refused.
+	serve(t, &release{tag: "v2.0.0", binary: bin, sums: legacySums, installSh: script, sig: legacySig})
+	if err := Install(context.Background(), "v2.0.0", exe); err == nil {
+		t.Fatal("legacy rollback replay succeeded, want error")
+	}
+
+	// Served under its true tag v1.2.3 -> succeeds.
+	serve(t, &release{tag: "v1.2.3", binary: bin, sums: legacySums, installSh: script, sig: legacySig})
+	if err := Install(context.Background(), "v1.2.3", exe); err != nil {
+		t.Fatalf("valid legacy release failed: %v", err)
 	}
 }

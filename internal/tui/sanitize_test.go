@@ -2,6 +2,8 @@ package tui
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -223,5 +225,72 @@ func TestWave5TUIHardeningAndUX(t *testing.T) {
 	clearGen := sb.gen
 	if cmd := sb.queuePrint([]string{"deferred"}); cmd != nil || sb.phase != sbClearing || sb.gen != clearGen || len(sb.pending) != 1 {
 		t.Fatalf("queuePrint during sbClearing clobbered state: phase=%v gen=%d/%d pending=%v", sb.phase, sb.gen, clearGen, sb.pending)
+	}
+}
+
+// Medium: Pasting bare relative paths or arbitrary local text/secret files must NOT
+// silently read and attach local files; only explicit file:// URIs or absolute image
+// paths pasted into an empty composer auto-attach.
+func TestPasteDoesNotExfiltrateLocalFiles(t *testing.T) {
+	a, _ := setupApp(t, Options{SessionQuery: "checkout"})
+	a.ov = nil
+	a.transcript = nil
+
+	dir := t.TempDir()
+	secretPath := filepath.Join(dir, ".env")
+	if err := os.WriteFile(secretPath, []byte("SECRET_KEY=supersecret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pngPath := filepath.Join(dir, "shot.png")
+	// Minimal valid PNG header so http.DetectContentType identifies image/png.
+	pngBytes := []byte("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde")
+	if err := os.WriteFile(pngPath, pngBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Bare relative filename in CWD must NOT attach.
+	origWD, _ := os.Getwd()
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	a.comp.Reset()
+	a.attach = nil
+	_, _ = a.Update(tea.PasteMsg{Content: ".env"})
+	if len(a.attach) != 0 || a.comp.Value() != ".env" {
+		t.Fatalf("relative paste auto-attached: attach=%d comp=%q", len(a.attach), a.comp.Value())
+	}
+
+	// 2. Absolute path to local text/secret file must NOT attach.
+	a.comp.Reset()
+	a.attach = nil
+	_, _ = a.Update(tea.PasteMsg{Content: secretPath})
+	if len(a.attach) != 0 || a.comp.Value() != secretPath {
+		t.Fatalf("absolute text paste auto-attached: attach=%d comp=%q", len(a.attach), a.comp.Value())
+	}
+
+	// 3. Absolute path to image when composer is non-empty must NOT attach.
+	a.comp.Reset()
+	a.comp.Insert("see ")
+	a.attach = nil
+	_, _ = a.Update(tea.PasteMsg{Content: pngPath})
+	if len(a.attach) != 0 {
+		t.Fatalf("mid-sentence image paste auto-attached: attach=%d", len(a.attach))
+	}
+
+	// 4. Absolute path to image into empty composer DOES attach.
+	a.comp.Reset()
+	a.attach = nil
+	_, _ = a.Update(tea.PasteMsg{Content: pngPath})
+	if len(a.attach) != 1 || a.attach[0].Name != "shot.png" {
+		t.Fatalf("absolute image drop into empty composer failed: attach=%+v", a.attach)
+	}
+
+	// 5. Explicit file:// URI DOES attach.
+	a.comp.Reset()
+	a.attach = nil
+	_, _ = a.Update(tea.PasteMsg{Content: "file://" + secretPath})
+	if len(a.attach) != 1 || a.attach[0].Name != ".env" {
+		t.Fatalf("file:// drag-and-drop failed: attach=%+v", a.attach)
 	}
 }

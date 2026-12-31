@@ -15,7 +15,17 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+
+	"github.com/barad-io/barad/internal/sessionutil"
 )
+
+func safeFlagArg(s, fallback string, maxBytes int) string {
+	clean := sessionutil.SanitizeLabel(s, fallback, maxBytes)
+	if strings.HasPrefix(clean, "-") {
+		clean = "· " + clean
+	}
+	return clean
+}
 
 // Runner executes one herdr CLI invocation and returns stdout bytes.
 type Runner func(ctx context.Context, args ...string) ([]byte, error)
@@ -196,10 +206,11 @@ func (c *Client) FocusTab(ctx context.Context, tabID string) error {
 }
 
 func (c *Client) SplitPane(ctx context.Context, paneID, direction string) (Pane, error) {
-	if direction == "" {
-		direction = "right"
+	dir, err := validDirection(direction)
+	if err != nil {
+		return Pane{}, err
 	}
-	raw, err := c.run(ctx, "pane", "split", paneID, "--direction", direction, "--focus")
+	raw, err := c.run(ctx, "pane", "split", paneID, "--direction", dir, "--focus")
 	if err != nil {
 		return Pane{}, err
 	}
@@ -252,7 +263,7 @@ func (c *Client) ReportAgent(ctx context.Context, paneID, agent, state, sessionI
 		"--agent-session-id", sessionID,
 	}
 	if message != "" {
-		args = append(args, "--message", message)
+		args = append(args, "--message", safeFlagArg(message, "Barad", 256))
 	}
 	if len(resumeArgs) > 0 {
 		args = append(args, "--")
@@ -268,9 +279,9 @@ func (c *Client) ReleaseAgent(ctx context.Context, paneID, agent string) error {
 }
 
 func (c *Client) Notify(ctx context.Context, title, body string) error {
-	args := []string{"notification", "show", title}
+	args := []string{"notification", "show", safeFlagArg(title, "Barad", 128)}
 	if strings.TrimSpace(body) != "" {
-		args = append(args, "--body", body)
+		args = append(args, "--body", safeFlagArg(body, "", 256))
 	}
 	_, err := c.run(ctx, args...)
 	return err
@@ -282,8 +293,9 @@ func (c *Client) OpenPluginPane(ctx context.Context, pluginID, entrypoint string
 }
 
 func (c *Client) OpenSplitPluginPane(ctx context.Context, pluginID, entrypoint, targetPane, direction string, env []string) error {
-	if direction == "" {
-		direction = "right"
+	dir, err := validDirection(direction)
+	if err != nil {
+		return err
 	}
 	args := []string{
 		"plugin", "pane", "open",
@@ -291,12 +303,12 @@ func (c *Client) OpenSplitPluginPane(ctx context.Context, pluginID, entrypoint, 
 		"--entrypoint", entrypoint,
 		"--placement", "split",
 		"--target-pane", targetPane,
-		"--direction", direction,
+		"--direction", dir,
 		"--focus",
 	}
 	for _, kv := range env {
 		args = append(args, "--env", kv)
 	}
-	_, err := c.run(ctx, args...)
+	_, err = c.run(ctx, args...)
 	return err
 }

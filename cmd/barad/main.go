@@ -183,11 +183,12 @@ func login(client *api.Client) error {
 	if err != nil {
 		return fmt.Errorf("could not start signing in: %w", err)
 	}
-	fmt.Printf("Sign in to Barad in your browser and approve this code:\n\n    %s\n\n", started.UserCode)
+	fmt.Printf("Sign in to Barad in your browser and approve this code:\n\n    %s\n\n", tui.SanitizeTerminalText(started.UserCode))
+	safeURL := tui.SanitizeTerminalText(started.VerificationURL)
 	if tui.OpenURL(started.VerificationURL) == nil {
-		fmt.Printf("If no browser opened, go to %s\n", started.VerificationURL)
+		fmt.Printf("If no browser opened, go to %s\n", safeURL)
 	} else {
-		fmt.Printf("Open %s\n", started.VerificationURL)
+		fmt.Printf("Open %s\n", safeURL)
 	}
 	fmt.Println("Waiting for you to approve it…")
 	if err := client.FinishSignIn(ctx, started); err != nil {
@@ -197,7 +198,7 @@ func login(client *api.Client) error {
 		return err
 	}
 	if email := client.Email(); email != "" {
-		fmt.Printf("Signed in as %s.\n", email)
+		fmt.Printf("Signed in as %s.\n", tui.SanitizeTerminalText(email))
 	} else {
 		fmt.Println("Signed in.")
 	}

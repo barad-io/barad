@@ -304,10 +304,11 @@ func (c *call) outTerminal() (int, bool) {
 
 // browse opens a page in the browser, and prints the URL if none opened.
 func (c *call) browse(page string) {
+	safe := tui.SanitizeTerminalText(page)
 	if tui.OpenURL(page) == nil {
-		fmt.Fprintf(c.out, "If no browser opened, go to %s\n", page)
+		fmt.Fprintf(c.out, "If no browser opened, go to %s\n", safe)
 	} else {
-		fmt.Fprintf(c.out, "Open %s\n", page)
+		fmt.Fprintf(c.out, "Open %s\n", safe)
 	}
 	fmt.Fprintln(c.out, "Waiting for you…")
 }

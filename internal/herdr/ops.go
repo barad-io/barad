@@ -5,8 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"regexp"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/barad-io/barad/internal/sessionutil"
 	"github.com/barad-io/barad/wire"
@@ -16,6 +16,11 @@ const (
 	defaultProjectID = wire.DefaultProjectID
 	maxLabelBytes    = 128
 )
+
+// sessionIDArgRe restricts session IDs passed to Herdr panes, shell commands,
+// and resume args to safe identifier characters across POSIX, fish, nushell,
+// PowerShell, and cmd.exe (no quotes, backslashes, whitespace, or leading '-').
+var sessionIDArgRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`)
 
 // PluginContext captures the subset of HERDR_PLUGIN_CONTEXT_JSON we consume.
 type PluginContext struct {
@@ -160,7 +165,11 @@ func SpaceLabel(s wire.Session) string {
 // TabLabel returns the Herdr tab label for a Barad session.
 func TabLabel(s wire.Session) string {
 	if h := strings.TrimSpace(s.HarnessID()); h != "" {
-		return sanitizeLabel(h, "barad")
+		clean := strings.TrimLeft(sanitizeLabel(h, "barad"), "-")
+		clean = strings.TrimSpace(clean)
+		if clean != "" {
+			return clean
+		}
 	}
 	return "barad"
 }
@@ -174,16 +183,23 @@ func findSessionPane(snap Snapshot, sessionID string) (Pane, bool) {
 	return Pane{}, false
 }
 
-func validSessionIDArg(s string) bool {
-	if s == "" || strings.HasPrefix(s, "-") || !utf8.ValidString(s) {
-		return false
+// ValidSessionIDArg reports whether s is a safe Barad session identifier that
+// cannot inject flags or shell metacharacters in any host shell (including fish).
+func ValidSessionIDArg(s string) bool {
+	return sessionIDArgRe.MatchString(s)
+}
+
+func validDirection(dir string) (string, error) {
+	dir = strings.ToLower(strings.TrimSpace(dir))
+	if dir == "" {
+		return "right", nil
 	}
-	for _, r := range s {
-		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
-			return false
-		}
+	switch dir {
+	case "left", "right", "up", "down":
+		return dir, nil
+	default:
+		return "", fmt.Errorf("invalid split direction %q (must be left, right, up, or down)", dir)
 	}
-	return true
 }
 
 // OpenSession maps each Barad cloud VM session 1:1 to its own Herdr workspace
@@ -191,7 +207,7 @@ func validSessionIDArg(s string) bool {
 // already open, it reconciles the space/tab labels and focuses it; otherwise
 // it creates a dedicated space labeled "☁ <session>" and runs `barad --single`.
 func OpenSession(ctx context.Context, hc *Client, sess wire.Session, focus bool) error {
-	if !validSessionIDArg(sess.SessionID) {
+	if !ValidSessionIDArg(sess.SessionID) {
 		return fmt.Errorf("invalid Barad session id %q", sess.SessionID)
 	}
 	snap, err := hc.Snapshot(ctx)
@@ -246,12 +262,19 @@ func OpenSession(ctx context.Context, hc *Client, sess wire.Session, focus bool)
 // OpenShell opens a direct plugin-owned split pane running `barad herdr run-shell`
 // (no intermediate local shell process), scoped to the target session's cloud VM.
 func OpenShell(ctx context.Context, hc *Client, paneID, sessionID, direction string) error {
-	return hc.OpenSplitPluginPane(ctx, "barad.cloud", "shell", paneID, direction, []string{"BARAD_HERDR_SESSION=" + sessionID})
+	if !ValidSessionIDArg(sessionID) {
+		return fmt.Errorf("invalid Barad session id %q", sessionID)
+	}
+	dir, err := validDirection(direction)
+	if err != nil {
+		return err
+	}
+	return hc.OpenSplitPluginPane(ctx, "barad.cloud", "shell", paneID, dir, []string{"BARAD_HERDR_SESSION=" + sessionID})
 }
 
 // OpenAgentLogin splits the target pane right and runs `barad login-agent <sessionID>`.
 func OpenAgentLogin(ctx context.Context, hc *Client, paneID, sessionID string) error {
-	if !validSessionIDArg(sessionID) {
+	if !ValidSessionIDArg(sessionID) {
 		return fmt.Errorf("invalid Barad session id %q", sessionID)
 	}
 	splitPane, err := hc.SplitPane(ctx, paneID, "right")

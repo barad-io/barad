@@ -190,3 +190,55 @@ func joinCalls(calls [][]string) string {
 	}
 	return strings.Join(lines, "\n")
 }
+
+// High #6 & Medium: Herdr commands must reject shell-escaping session IDs (including
+// fish backslash-quote injection), reject invalid directions, and prevent flag injection.
+func TestHerdrHardeningBlocksShellAndFlagInjection(t *testing.T) {
+	var calls [][]string
+	hc := NewClientWithRunner(func(_ context.Context, args ...string) ([]byte, error) {
+		calls = append(calls, slices.Clone(args))
+		return []byte(`{"result":{}}`), nil
+	})
+
+	for _, badID := range []string{
+		"",
+		"-flag",
+		"ses\\';id #",
+		"ses;id",
+		"ses$(id)",
+		"ses id",
+		"ses\nid",
+	} {
+		if ValidSessionIDArg(badID) {
+			t.Fatalf("ValidSessionIDArg(%q) = true, want false", badID)
+		}
+		if err := OpenSession(context.Background(), hc, wire.Session{SessionID: badID}, true); err == nil {
+			t.Fatalf("OpenSession(%q) succeeded, want error", badID)
+		}
+		if err := OpenAgentLogin(context.Background(), hc, "w1:p1", badID); err == nil {
+			t.Fatalf("OpenAgentLogin(%q) succeeded, want error", badID)
+		}
+		if err := OpenShell(context.Background(), hc, "w1:p1", badID, "right"); err == nil {
+			t.Fatalf("OpenShell(%q) succeeded, want error", badID)
+		}
+	}
+	if err := OpenShell(context.Background(), hc, "w1:p1", "session-1", "--evil"); err == nil {
+		t.Fatal("OpenShell accepted invalid direction --evil")
+	}
+	if len(calls) != 0 {
+		t.Fatalf("rejected calls still invoked herdr: %v", calls)
+	}
+
+	if got := TabLabel(wire.Session{Agent: "--inject"}); strings.HasPrefix(got, "-") || got != "inject" {
+		t.Fatalf("TabLabel(--inject) = %q, want %q", got, "inject")
+	}
+	if err := hc.Notify(context.Background(), "--title", "--body\x1b]52;c;abc\x07"); err != nil {
+		t.Fatalf("Notify: %v", err)
+	}
+	if len(calls) != 1 {
+		t.Fatalf("expected 1 Notify call, got %v", calls)
+	}
+	if strings.HasPrefix(calls[0][2], "-") || strings.HasPrefix(calls[0][4], "-") || strings.Contains(calls[0][4], "\x1b") {
+		t.Fatalf("Notify allowed leading dash or escape: %v", calls[0])
+	}
+}

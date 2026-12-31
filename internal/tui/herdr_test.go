@@ -114,4 +114,10 @@ func TestHerdrReporterLifecycleAndResumeArgs(t *testing.T) {
 	if !strings.Contains(c6, "--clear-display-agent") || !strings.Contains(c6, "--clear-token barad_session_id") || !strings.Contains(c6, "--clear-token barad_project_id") {
 		t.Fatalf("unexpected metadata clear call: %q", c6)
 	}
+
+	// buildState must reject shell-escaping or flag-like session IDs.
+	badConv := newConversation(wire.Session{SessionID: `ses\';id`, Agent: "codex", RuntimeVersion: 2})
+	if _, ok := r.buildState(badConv, "Core", st.compute(badConv)); ok {
+		t.Fatal("buildState accepted unsafe session ID")
+	}
 }

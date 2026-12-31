@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -1136,14 +1137,21 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		pasted := strings.TrimSpace(msg.Content)
 		if pasted != "" && !strings.Contains(pasted, "\n") {
-			if at, err := readAttachment(pasted); err == nil {
-				if err := sessionutil.ValidateAttachments(append(slices.Clone(a.attach), at)); err != nil {
-					a.flash(err.Error(), true)
+			// Auto-attach pasted paths only for explicit drag-and-drop file:// URIs
+			// or absolute paths to image files pasted into an empty composer. Never
+			// auto-read bare CWD-relative names or local text/secret files pasted as text.
+			isFileURI := strings.HasPrefix(strings.Trim(pasted, `"'`), "file://")
+			cleaned := sessionutil.CleanPastedPath(pasted)
+			if isFileURI || (a.comp.Value() == "" && filepath.IsAbs(cleaned)) {
+				if at, err := sessionutil.ReadAttachment(cleaned); err == nil && (isFileURI || sessionutil.IsImage(at.MediaType)) {
+					if err := sessionutil.ValidateAttachments(append(slices.Clone(a.attach), at)); err != nil {
+						a.flash(err.Error(), true)
+						return a, nil
+					}
+					a.attach = append(a.attach, at)
+					a.flash("Attached "+at.Name, false)
 					return a, nil
 				}
-				a.attach = append(a.attach, at)
-				a.flash("Attached "+at.Name, false)
-				return a, nil
 			}
 		}
 		a.comp.Insert(msg.Content)

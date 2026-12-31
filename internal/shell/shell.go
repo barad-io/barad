@@ -48,7 +48,7 @@ func Wake(ctx context.Context, client *api.Client, s wire.Session, out io.Writer
 	if sessionutil.IsArchived(s) {
 		return errors.New("an archived session has no workspace machine")
 	}
-	fmt.Fprintf(out, "Waking %s…\n", s.SessionID)
+	fmt.Fprintf(out, "Waking %s…\n", sessionutil.SanitizeLabel(s.SessionID, "session", 128))
 	if s.MachineStatus != wire.MachineStatusHydrating {
 		if err := client.Wake(ctx, s.SessionID); err != nil {
 			return err

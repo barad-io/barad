@@ -89,6 +89,12 @@ func TestAShellInASessionsComputer(t *testing.T) {
 	if err := Wake(context.Background(), client, wire.Session{SessionID: "ses_search", ArchivedAt: time.Now()}, &out); err == nil {
 		t.Fatal("an archived session woke")
 	}
+	// Wake must sanitize control/escape sequences in session IDs written to out.
+	var wakeOut bytes.Buffer
+	_ = Wake(context.Background(), client, wire.Session{SessionID: "ses_1\x1b]52;c;abc\x07", MachineStatus: wire.MachineStatusDehydrated}, &wakeOut)
+	if strings.Contains(wakeOut.String(), "\x1b") {
+		t.Fatalf("Wake leaked escape sequence: %q", wakeOut.String())
+	}
 }
 
 func TestOnlyAPersonsInputIsActivity(t *testing.T) {
