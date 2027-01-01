@@ -85,6 +85,7 @@ type app struct {
 	histDraft   string
 	compSel     int
 	modals      []overlay
+	modalReqGen uint64
 
 	toast         string
 	toastBad      bool
@@ -167,10 +168,22 @@ func (a *app) pushModal(m overlay) {
 	a.modals = append(a.modals, m)
 }
 
+func (a *app) nextReqGen() uint64 {
+	a.modalReqGen++
+	return a.modalReqGen
+}
+
+func (a *app) ensureModalOrSession() {
+	if len(a.modals) == 0 && a.conv == nil && !a.quitting && !a.opts.SingleSession {
+		a.modals = []overlay{&pickerOverlay{}}
+	}
+}
+
 func (a *app) popModal() {
 	if len(a.modals) > 0 {
 		a.modals = a.modals[:len(a.modals)-1]
 	}
+	a.ensureModalOrSession()
 }
 
 func (a *app) closeModals() {
@@ -181,9 +194,10 @@ func (a *app) closeModal(target overlay) {
 	for i := len(a.modals) - 1; i >= 0; i-- {
 		if a.modals[i] == target {
 			a.modals = slices.Delete(a.modals, i, i+1)
-			return
+			break
 		}
 	}
+	a.ensureModalOrSession()
 }
 
 func (a *app) inAltScreen() bool {
@@ -258,10 +272,12 @@ type (
 		err                 error
 	}
 	sessionCreatedMsg struct {
+		reqGen  uint64
 		session *wire.Session
 		err     error
 	}
 	sessionMutatedMsg struct {
+		reqGen  uint64
 		say     string
 		session *wire.Session
 		err     error
@@ -273,23 +289,27 @@ type (
 		err       error
 	}
 	projectMutatedMsg struct {
+		reqGen    uint64
 		say       string
 		deletedID string
 		err       error
 	}
 	repoMutatedMsg struct {
+		reqGen    uint64
 		sessionID string
 		say       string
 		err       error
 	}
 	openURLMsg struct {
-		url string
-		say string
-		err error
+		reqGen uint64
+		url    string
+		say    string
+		err    error
 	}
 	sharePublishedMsg struct {
-		url string
-		err error
+		reqGen uint64
+		url    string
+		err    error
 	}
 	cancelTurnDoneMsg struct {
 		turnID    string
@@ -324,10 +344,11 @@ type (
 		err   error
 	}
 	envLoadedMsg struct {
-		key   string
-		view  *wire.EnvironmentView
-		err   error
-		saved bool
+		reqGen uint64
+		key    string
+		view   *wire.EnvironmentView
+		err    error
+		saved  bool
 	}
 	filesLoadedMsg struct {
 		sessionID string
@@ -660,7 +681,7 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, tea.Batch(cmds...)
 
 	case sbSettleMsg:
-		if a.sb.onSettle(msg.gen) {
+		if a.sb.onSettle(msg.gen, a.inAltScreen()) {
 			return a, a.reconcileScrollback()
 		}
 		return a, nil
@@ -1026,7 +1047,7 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			a.flash(msg.err.Error(), true)
 			return a, modalCmd
 		}
-		if _, ok := a.topModal().(*publicationsModal); ok {
+		if pm, ok := a.topModal().(*publicationsModal); ok && (msg.reqGen == 0 || pm.reqGen == msg.reqGen) {
 			a.closeModals()
 		}
 		a.flash("Share link printed above", false)
@@ -1560,7 +1581,7 @@ func (a *app) renderSessionHeader(w int) []string {
 // WITHOUT marking blocks committed; committed/headerPrinted flip only on the
 // actual write so terminal scrollback and state can never diverge.
 func (a *app) reconcileScrollback() tea.Cmd {
-	if a.inAltScreen() || a.sb.phase != sbReady {
+	if a.inAltScreen() || a.sb.wasAlt || a.sb.phase != sbReady {
 		return nil
 	}
 	if a.sb.clearAfterAlt {

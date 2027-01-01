@@ -186,7 +186,10 @@ func TestHerdrHardeningBlocksShellAndFlagInjection(t *testing.T) {
 	if got := TabLabel(wire.Session{Agent: "--inject"}); strings.HasPrefix(got, "-") || got != "inject" {
 		t.Fatalf("TabLabel(--inject) = %q, want %q", got, "inject")
 	}
-	if err := hc.Notify(context.Background(), "--title", "--body\x1b]52;c;abc\x07"); err != nil {
+	if got := TabLabel(wire.Session{Agent: "- --evil"}); strings.HasPrefix(got, "-") || got != "evil" {
+		t.Fatalf("TabLabel(- --evil) = %q, want %q", got, "evil")
+	}
+	if err := hc.Notify(context.Background(), "--title", "- --body\x1b]52;c;abc\x07"); err != nil {
 		t.Fatalf("Notify: %v", err)
 	}
 	if len(calls) != 1 {
@@ -194,6 +197,20 @@ func TestHerdrHardeningBlocksShellAndFlagInjection(t *testing.T) {
 	}
 	if strings.HasPrefix(calls[0][2], "-") || strings.HasPrefix(calls[0][4], "-") || strings.Contains(calls[0][4], "\x1b") {
 		t.Fatalf("Notify allowed leading dash or escape: %v", calls[0])
+	}
+	calls = nil
+	if err := hc.ReportAgent(context.Background(), "w1:p1", "--evil", "working", "s1", "hi", nil); err != nil {
+		t.Fatalf("ReportAgent: %v", err)
+	}
+	if err := hc.ReleaseAgent(context.Background(), "w1:p1", "--evil"); err != nil {
+		t.Fatalf("ReleaseAgent: %v", err)
+	}
+	for _, args := range calls {
+		for i, a := range args {
+			if a == "--agent" && i+1 < len(args) && strings.HasPrefix(args[i+1], "-") {
+				t.Fatalf("agent value allowed leading dash: %v", args)
+			}
+		}
 	}
 
 	// Notify with control-only body must omit --body rather than sending "--body barad".

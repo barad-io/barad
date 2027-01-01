@@ -88,4 +88,16 @@ func TestPalettePasteAndRenameBlankAndTrailingSpace(t *testing.T) {
 	if !strings.Contains(view, "my box ") {
 		t.Fatalf("rename view dropped trailing space: %q", view)
 	}
+
+	// Moving cursor left in browse query renders via Editor.Lines (not pinned to end).
+	m.mode = modeBrowse
+	m.queryEd.Set("abc")
+	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyLeft})
+	m = next.(paletteModel)
+	if m.queryEd.Pos != 2 {
+		t.Fatalf("queryEd.Pos = %d, want 2", m.queryEd.Pos)
+	}
+	if !strings.Contains(m.View().Content, "ab") {
+		t.Fatalf("browse view missing query text: %q", m.View().Content)
+	}
 }

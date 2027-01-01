@@ -257,6 +257,15 @@ func Plain(sess wire.Session, items []wire.TranscriptItem, turns []wire.Turn) []
 	}
 	sort.Slice(ended, func(i, j int) bool { return ended[i].CreatedAt.Before(ended[j].CreatedAt) })
 
+	backfillAgentAt := func(msgs []PlainMessage, at time.Time) {
+		for i := len(msgs) - 1; i >= 0 && msgs[i].From != "you"; i-- {
+			if msgs[i].From == "agent" && msgs[i].At.IsZero() {
+				msgs[i].At = at
+				break
+			}
+		}
+	}
+
 	extraAfter := map[int][]PlainMessage{}
 	var orphan []PlainMessage
 	applyEnd := func(msgs *[]PlainMessage, t wire.Turn) {
@@ -270,12 +279,7 @@ func Plain(sess wire.Session, items []wire.TranscriptItem, turns []wire.Turn) []
 		case wire.TurnStatusCancelled:
 			*msgs = append(*msgs, PlainMessage{From: "stopped", Text: "Stopped.", At: t.CompletedAt})
 		}
-		for i := len(*msgs) - 1; i >= 0 && (*msgs)[i].From != "you"; i-- {
-			if (*msgs)[i].From == "agent" && (*msgs)[i].At.IsZero() {
-				(*msgs)[i].At = t.CompletedAt
-				break
-			}
-		}
+		backfillAgentAt(*msgs, t.CompletedAt)
 	}
 
 	for _, t := range ended {
@@ -285,6 +289,9 @@ func Plain(sess wire.Session, items []wire.TranscriptItem, turns []wire.Turn) []
 		case hasTB && (!hasItem || tbIdx >= itemIdx):
 			applyEnd(&segs[tbIdx].msgs, t)
 		case hasItem:
+			if hasTB {
+				backfillAgentAt(segs[tbIdx].msgs, t.CompletedAt)
+			}
 			var extra []PlainMessage
 			applyEnd(&extra, t)
 			extraAfter[itemIdx] = append(extraAfter[itemIdx], extra...)

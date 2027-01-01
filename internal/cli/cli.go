@@ -97,7 +97,7 @@ func Known(name string) bool { return lookup(name, "") != nil }
 
 // Run runs `barad NOUN [VERB] ARGS…`, reading from in (a value to set, an
 // answer to a question) and printing to out.
-func Run(ctx context.Context, client *api.Client, args []string, in io.Reader, out io.Writer) error {
+func Run(ctx context.Context, client *api.Client, args []string, in io.Reader, out io.Writer) (err error) {
 	noun, rest := args[0], args[1:]
 	if len(rest) > 0 && (rest[0] == "help" || rest[0] == "-h" || rest[0] == "--help") {
 		return Help(out, noun)
@@ -125,7 +125,11 @@ func Run(ctx context.Context, client *api.Client, args []string, in io.Reader, o
 		if _, tty := c.outTerminal(); tty {
 			sw := &sanitizingWriter{dst: c.out}
 			c.out = sw
-			defer sw.Flush()
+			defer func() {
+				if ferr := sw.Flush(); ferr != nil && err == nil {
+					err = ferr
+				}
+			}()
 		}
 	}
 	return cmd.run(c)
@@ -144,14 +148,16 @@ func (w *sanitizingWriter) Write(p []byte) (int, error) {
 	w.buf = append(w.buf, p...)
 	if nl := bytes.LastIndexByte(w.buf, '\n'); nl >= 0 {
 		if err := w.writeClean(w.buf[:nl+1]); err != nil {
+			w.buf = w.buf[:0]
 			return 0, err
 		}
-		w.buf = w.buf[nl+1:]
+		w.buf = append(w.buf[:0], w.buf[nl+1:]...)
 	}
 	// Flush interactive prompts without a trailing newline (e.g. "[y/N] ")
 	// immediately when they contain no pending escape introducer or partial rune.
 	if len(w.buf) > 0 && !bytes.ContainsAny(w.buf, "\x1b\r") && utf8.Valid(w.buf) && !hasC1Rune(w.buf) {
 		if err := w.writeClean(w.buf); err != nil {
+			w.buf = w.buf[:0]
 			return 0, err
 		}
 		w.buf = w.buf[:0]
@@ -277,7 +283,16 @@ func (c *call) say(value any, format string, args ...any) error {
 }
 
 func (c *call) safeCell(s string) string {
+	if _, tty := c.outTerminal(); tty {
+		s = sessionutil.SanitizeText(s)
+	}
 	return strings.NewReplacer("\t", " ", "\r", " ", "\n", " ").Replace(s)
+}
+
+func (c *call) flush() {
+	if sw, ok := c.out.(*sanitizingWriter); ok {
+		_ = sw.Flush()
+	}
 }
 
 // arg is the i-th positional argument, named for the error when it is missing.
@@ -298,6 +313,7 @@ func (c *call) confirm(question string) error {
 		return errors.New(question + " Run again with --yes to confirm.")
 	}
 	fmt.Fprint(c.out, question+" [y/N] ")
+	c.flush()
 	line, _ := bufio.NewReader(c.in).ReadString('\n')
 	if a := strings.ToLower(strings.TrimSpace(line)); a != "y" && a != "yes" {
 		return errors.New("nothing changed")
@@ -351,7 +367,11 @@ func (c *call) terminal() (int, bool) {
 
 // outTerminal is the output's terminal, if it is one.
 func (c *call) outTerminal() (int, bool) {
-	f, ok := c.out.(*os.File)
+	out := c.out
+	if sw, ok := out.(*sanitizingWriter); ok {
+		out = sw.dst
+	}
+	f, ok := out.(*os.File)
 	if !ok || !term.IsTerminal(int(f.Fd())) {
 		return 0, false
 	}

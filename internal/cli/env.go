@@ -139,6 +139,7 @@ func (c *call) readValue(name string, secret bool) (string, error) {
 		return strings.TrimSuffix(strings.TrimSuffix(string(data), "\n"), "\r"), err
 	}
 	fmt.Fprintf(c.out, "%s: ", name)
+	c.flush()
 	if secret {
 		b, err := term.ReadPassword(fd)
 		fmt.Fprintln(c.out)

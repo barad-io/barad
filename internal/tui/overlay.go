@@ -520,6 +520,7 @@ type newSessionModal struct {
 	touched     bool
 	errMsg      string
 	busy        string
+	reqGen      uint64
 	nav         listNav
 	pr          promptState
 }
@@ -540,7 +541,11 @@ func (a *app) openNewSession(initialPrompt string) tea.Cmd {
 	if !a.repos.loaded {
 		cmds = append(cmds, a.loadRepos())
 	}
-	a.openModal(m)
+	if _, ok := a.topModal().(*pickerOverlay); ok {
+		a.pushModal(m)
+	} else {
+		a.openModal(m)
+	}
 	return tea.Batch(cmds...)
 }
 
@@ -720,6 +725,9 @@ func (m *newSessionModal) rows(a *app) ([]newSessionField, []modalRow) {
 
 func (m *newSessionModal) Update(a *app, msg tea.Msg) tea.Cmd {
 	if cm, ok := msg.(sessionCreatedMsg); ok {
+		if cm.reqGen != m.reqGen {
+			return nil
+		}
 		m.busy = ""
 		if cm.err != nil {
 			m.errMsg = cm.err.Error()
@@ -899,6 +907,8 @@ func (m *newSessionModal) submit(a *app) tea.Cmd {
 	prompt := strings.TrimSpace(m.promptText)
 	m.errMsg = ""
 	m.busy = "Creating session…"
+	m.reqGen = a.nextReqGen()
+	gen := m.reqGen
 	return call(func(ctx context.Context) (*wire.Session, error) {
 		s, err := a.api.CreateSession(ctx, in)
 		if err != nil {
@@ -909,7 +919,7 @@ func (m *newSessionModal) submit(a *app) tea.Cmd {
 		}
 		return s, nil
 	}, func(s *wire.Session, err error) tea.Msg {
-		return sessionCreatedMsg{session: s, err: err}
+		return sessionCreatedMsg{reqGen: gen, session: s, err: err}
 	})
 }
 
@@ -1028,6 +1038,7 @@ type modelModal struct {
 	pr     promptState
 	busy   string
 	errMsg string
+	reqGen uint64
 }
 
 func (m *modelModal) Animating(a *app) bool {
@@ -1086,15 +1097,20 @@ func (m *modelModal) save(a *app, modelID string, effort wire.ReasoningEffort, f
 	st.FastMode = fast
 	m.errMsg = ""
 	m.busy = "Saving model settings…"
+	m.reqGen = a.nextReqGen()
+	gen := m.reqGen
 	return call(func(ctx context.Context) (*wire.Session, error) {
 		return a.api.UpdateSettings(ctx, cur.SessionID, st)
 	}, func(updated *wire.Session, err error) tea.Msg {
-		return sessionMutatedMsg{say: "Updated model settings", session: updated, err: err, relist: true}
+		return sessionMutatedMsg{reqGen: gen, say: "Updated model settings", session: updated, err: err, relist: true}
 	})
 }
 
 func (m *modelModal) Update(a *app, msg tea.Msg) tea.Cmd {
 	if sm, ok := msg.(sessionMutatedMsg); ok {
+		if m.reqGen == 0 || sm.reqGen != m.reqGen {
+			return nil
+		}
 		m.busy = ""
 		if sm.err != nil {
 			m.errMsg = sm.err.Error()

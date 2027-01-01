@@ -49,9 +49,10 @@ const (
 )
 
 type settingsModal struct {
-	nav  listNav
-	pr   promptState
-	busy string
+	nav    listNav
+	pr     promptState
+	busy   string
+	reqGen uint64
 }
 
 func (m *settingsModal) Animating(a *app) bool {
@@ -118,7 +119,10 @@ func (m *settingsModal) entries(a *app) ([]settingsAction, []modalRow) {
 }
 
 func (m *settingsModal) Update(a *app, msg tea.Msg) tea.Cmd {
-	if _, ok := msg.(sessionMutatedMsg); ok {
+	if sm, ok := msg.(sessionMutatedMsg); ok {
+		if m.reqGen != 0 && sm.reqGen != m.reqGen {
+			return nil
+		}
 		m.busy = ""
 		return nil
 	}
@@ -160,10 +164,12 @@ func (m *settingsModal) Update(a *app, msg tea.Msg) tea.Cmd {
 			st := api.SettingsOf(live)
 			st.Name = val
 			m.busy = "Renaming session…"
+			m.reqGen = a.nextReqGen()
+			gen := m.reqGen
 			return call(func(ctx context.Context) (*wire.Session, error) {
 				return a.api.UpdateSettings(ctx, live.SessionID, st)
 			}, func(u *wire.Session, err error) tea.Msg {
-				return sessionMutatedMsg{say: "Renamed session", err: err, session: u, relist: true}
+				return sessionMutatedMsg{reqGen: gen, say: "Renamed session", err: err, session: u, relist: true}
 			})
 		})
 	case setMoveProject:
@@ -293,6 +299,7 @@ type reposModal struct {
 	sessionID string
 	nav       listNav
 	busy      string
+	reqGen    uint64
 }
 
 func (m *reposModal) Animating(a *app) bool {
@@ -323,7 +330,10 @@ func (m *reposModal) entries(a *app) ([]wire.SessionGitRepository, []api.Reposit
 }
 
 func (m *reposModal) Update(a *app, msg tea.Msg) tea.Cmd {
-	if _, ok := msg.(repoMutatedMsg); ok {
+	if rm, ok := msg.(repoMutatedMsg); ok {
+		if rm.sessionID != m.sessionID || (m.reqGen != 0 && rm.reqGen != m.reqGen) {
+			return nil
+		}
 		m.busy = ""
 		return nil
 	}
@@ -351,18 +361,22 @@ func (m *reposModal) Update(a *app, msg tea.Msg) tea.Cmd {
 	if m.nav.sel < len(attached) {
 		repo := attached[m.nav.sel]
 		m.busy = "Removing " + repo.CanonicalPath + "…"
+		m.reqGen = a.nextReqGen()
+		gen := m.reqGen
 		return call(func(ctx context.Context) (struct{}, error) {
 			return struct{}{}, a.api.RemoveRepository(ctx, sid, repo)
 		}, func(_ struct{}, err error) tea.Msg {
-			return repoMutatedMsg{sessionID: sid, say: "Removed " + repo.CanonicalPath, err: err}
+			return repoMutatedMsg{reqGen: gen, sessionID: sid, say: "Removed " + repo.CanonicalPath, err: err}
 		})
 	}
 	repo := avail[m.nav.sel-len(attached)]
 	m.busy = "Granting " + repo.FullName + "…"
+	m.reqGen = a.nextReqGen()
+	gen := m.reqGen
 	return call(func(ctx context.Context) (struct{}, error) {
 		return struct{}{}, a.api.AddRepository(ctx, sid, repo.SourceID, repo.FullName)
 	}, func(_ struct{}, err error) tea.Msg {
-		return repoMutatedMsg{sessionID: sid, say: "Granted " + repo.FullName, err: err}
+		return repoMutatedMsg{reqGen: gen, sessionID: sid, say: "Granted " + repo.FullName, err: err}
 	})
 }
 
@@ -390,11 +404,12 @@ func (m *reposModal) View(a *app, w, h int) []string {
 // ---------------------------------------------------------------- env vars
 
 type envModal struct {
-	owner api.EnvironmentOwner
-	title string
-	nav   listNav
-	pr    promptState
-	busy  string
+	owner  api.EnvironmentOwner
+	title  string
+	nav    listNav
+	pr     promptState
+	busy   string
+	reqGen uint64
 }
 
 func (m *envModal) key() string { return m.owner.Kind + "/" + m.owner.ID }
@@ -425,7 +440,9 @@ func (m *envModal) vars(a *app) ([]wire.EnvironmentVariable, []modalRow) {
 
 func (m *envModal) Update(a *app, msg tea.Msg) tea.Cmd {
 	if em, ok := msg.(envLoadedMsg); ok && em.key == m.key() {
-		m.busy = ""
+		if em.saved && (m.reqGen == 0 || em.reqGen == m.reqGen) {
+			m.busy = ""
+		}
 		return nil
 	}
 	if cmd, handled := m.pr.update(a, msg, m.busy != ""); handled {
@@ -465,13 +482,15 @@ func (m *envModal) Update(a *app, msg tea.Msg) tea.Cmd {
 				return nil
 			}
 			m.busy = "Saving variables…"
-			return a.mutateEnv(m.owner, []wire.EnvironmentVariable{{Name: strings.TrimSpace(name), Value: v, Secret: secret}}, nil)
+			m.reqGen = a.nextReqGen()
+			return a.mutateEnv(m.owner, m.reqGen, []wire.EnvironmentVariable{{Name: strings.TrimSpace(name), Value: v, Secret: secret}}, nil)
 		})
 	default:
 		vr := vars[m.nav.sel-2]
 		m.pr.openConfirm("Remove variable "+vr.Name+"?", func(a *app) tea.Cmd {
 			m.busy = "Removing " + vr.Name + "…"
-			return a.mutateEnv(m.owner, nil, []string{vr.Name})
+			m.reqGen = a.nextReqGen()
+			return a.mutateEnv(m.owner, m.reqGen, nil, []string{vr.Name})
 		})
 	}
 	return nil
@@ -489,7 +508,7 @@ func (m *envModal) View(a *app, w, h int) []string {
 		"Enter to edit/remove · Esc back", w, h)
 }
 
-func (a *app) mutateEnv(owner api.EnvironmentOwner, set []wire.EnvironmentVariable, remove []string) tea.Cmd {
+func (a *app) mutateEnv(owner api.EnvironmentOwner, reqGen uint64, set []wire.EnvironmentVariable, remove []string) tea.Cmd {
 	return call(func(ctx context.Context) (*wire.EnvironmentView, error) {
 		cur, err := a.api.Environment(ctx, owner)
 		if err != nil {
@@ -499,7 +518,7 @@ func (a *app) mutateEnv(owner api.EnvironmentOwner, set []wire.EnvironmentVariab
 			ExpectedRevision: cur.Revision, SetVariables: set, RemoveVariables: remove,
 		})
 	}, func(view *wire.EnvironmentView, err error) tea.Msg {
-		return envLoadedMsg{key: owner.Kind + "/" + owner.ID, view: view, err: err, saved: true}
+		return envLoadedMsg{reqGen: reqGen, key: owner.Kind + "/" + owner.ID, view: view, err: err, saved: true}
 	})
 }
 
@@ -524,14 +543,14 @@ type publicationsModal struct {
 }
 
 func (a *app) openPublicationsOverlay(sessionID, titleSuffix string) tea.Cmd {
+	gen := a.nextReqGen()
 	m := &publicationsModal{
 		sessionID: sessionID,
 		title:     "Published links · " + titleSuffix,
 		loading:   "Loading published links…",
-		reqGen:    1,
+		reqGen:    gen,
 	}
 	a.pushModal(m)
-	gen := m.reqGen
 	return call(func(ctx context.Context) ([]api.Publication, error) {
 		return a.api.Publications(ctx, sessionID)
 	}, func(list []api.Publication, err error) tea.Msg {
@@ -572,6 +591,9 @@ func (m *publicationsModal) Update(a *app, msg tea.Msg) tea.Cmd {
 		m.loaded = true
 		return nil
 	case sharePublishedMsg:
+		if msg.reqGen != m.reqGen {
+			return nil
+		}
 		m.busy = ""
 		return nil
 	}
@@ -601,7 +623,7 @@ func (m *publicationsModal) Update(a *app, msg tea.Msg) tea.Cmd {
 			pub := m.pubs[m.nav.sel-1]
 			m.pr.openConfirm("Unpublish "+pub.ID+" ("+pub.URL+")? Its link will stop working.", func(a *app) tea.Cmd {
 				m.busy = "Unpublishing " + pub.ID + "…"
-				m.reqGen++
+				m.reqGen = a.nextReqGen()
 				gen := m.reqGen
 				sid := m.sessionID
 				return call(func(ctx context.Context) ([]api.Publication, error) {
@@ -617,6 +639,8 @@ func (m *publicationsModal) Update(a *app, msg tea.Msg) tea.Cmd {
 	case "enter":
 		if m.nav.sel == 0 {
 			m.busy = "Publishing share link…"
+			m.reqGen = a.nextReqGen()
+			gen := m.reqGen
 			sid := m.sessionID
 			return call(func(ctx context.Context) (*api.Share, error) {
 				return a.api.Share(ctx, sid)
@@ -625,7 +649,7 @@ func (m *publicationsModal) Update(a *app, msg tea.Msg) tea.Cmd {
 				if sh != nil {
 					url = sh.URL
 				}
-				return sharePublishedMsg{url: url, err: err}
+				return sharePublishedMsg{reqGen: gen, url: url, err: err}
 			})
 		}
 		pub := m.pubs[m.nav.sel-1]
@@ -675,14 +699,15 @@ func (a *app) openFilesOverlay(dir string) tea.Cmd {
 		return nil
 	}
 	absDir := sessionutil.WorkspaceAbsPath(dir)
+	gen := a.nextReqGen()
 	m := &filesModal{
 		sessionID: a.conv.id,
 		dir:       absDir,
 		loading:   "Loading " + absDir + "…",
-		reqGen:    1,
+		reqGen:    gen,
 	}
 	a.openModal(m)
-	return a.fetchFilesForModal(a.conv.id, absDir, m.reqGen)
+	return a.fetchFilesForModal(a.conv.id, absDir, gen)
 }
 
 func (a *app) fetchFiles(sessionID, dir string) tea.Cmd {
@@ -813,7 +838,7 @@ func (m *filesModal) Update(a *app, msg tea.Msg) tea.Cmd {
 	case "enter":
 		if hasParent && m.nav.sel == 0 {
 			parent := path.Dir(m.dir)
-			m.reqGen++
+			m.reqGen = a.nextReqGen()
 			m.busy = "Loading " + parent + "…"
 			return a.fetchFilesForModal(m.sessionID, parent, m.reqGen)
 		}
@@ -824,11 +849,11 @@ func (m *filesModal) Update(a *app, msg tea.Msg) tea.Cmd {
 		entry := m.entries[idx]
 		full := path.Join(m.dir, entry.Name)
 		if entry.Type == "directory" {
-			m.reqGen++
+			m.reqGen = a.nextReqGen()
 			m.busy = "Loading " + full + "…"
 			return a.fetchFilesForModal(m.sessionID, full, m.reqGen)
 		}
-		m.reqGen++
+		m.reqGen = a.nextReqGen()
 		gen := m.reqGen
 		sid := m.sessionID
 		m.busy = "Reading " + full + "…"
@@ -973,9 +998,10 @@ func (a *app) openProjectsOverlay() tea.Cmd {
 }
 
 type projectsModal struct {
-	nav  listNav
-	pr   promptState
-	busy string
+	nav    listNav
+	pr     promptState
+	busy   string
+	reqGen uint64
 }
 
 func (m *projectsModal) Animating(a *app) bool {
@@ -997,7 +1023,10 @@ func (m *projectsModal) entries(a *app) ([]wire.Project, []modalRow) {
 }
 
 func (m *projectsModal) Update(a *app, msg tea.Msg) tea.Cmd {
-	if _, ok := msg.(projectMutatedMsg); ok {
+	if pm, ok := msg.(projectMutatedMsg); ok {
+		if m.reqGen != 0 && pm.reqGen != m.reqGen {
+			return nil
+		}
 		m.busy = ""
 		return nil
 	}
@@ -1030,10 +1059,12 @@ func (m *projectsModal) Update(a *app, msg tea.Msg) tea.Cmd {
 				return nil
 			}
 			m.busy = "Creating project " + name + "…"
+			m.reqGen = a.nextReqGen()
+			gen := m.reqGen
 			return call(func(ctx context.Context) (*wire.Project, error) {
 				return a.api.CreateProject(ctx, api.ProjectSettings{Name: name, Repositories: []wire.ProjectRepository{}})
 			}, func(_ *wire.Project, err error) tea.Msg {
-				return projectMutatedMsg{say: "Created project " + name, err: err}
+				return projectMutatedMsg{reqGen: gen, say: "Created project " + name, err: err}
 			})
 		})
 		return nil
@@ -1057,6 +1088,7 @@ type projectDetailModal struct {
 	nav       listNav
 	pr        promptState
 	busy      string
+	reqGen    uint64
 }
 
 func (m *projectDetailModal) Animating(*app) bool { return m.busy != "" }
@@ -1087,6 +1119,9 @@ func (m *projectDetailModal) rows(pr *wire.Project) []modalRow {
 
 func (m *projectDetailModal) Update(a *app, msg tea.Msg) tea.Cmd {
 	if pm, ok := msg.(projectMutatedMsg); ok {
+		if m.reqGen != 0 && pm.reqGen != m.reqGen {
+			return nil
+		}
 		m.busy = ""
 		if pm.err == nil && pm.deletedID == m.projectID {
 			a.popModal()
@@ -1135,20 +1170,24 @@ func (m *projectDetailModal) Update(a *app, msg tea.Msg) tea.Cmd {
 			in := api.SettingsOfProject(proj)
 			in.Name = name
 			m.busy = "Renaming project…"
+			m.reqGen = a.nextReqGen()
+			gen := m.reqGen
 			return call(func(ctx context.Context) (*wire.Project, error) {
 				return a.api.UpdateProject(ctx, proj.ProjectID, in)
 			}, func(_ *wire.Project, err error) tea.Msg {
-				return projectMutatedMsg{say: "Renamed project", err: err}
+				return projectMutatedMsg{reqGen: gen, say: "Renamed project", err: err}
 			})
 		})
 	case 2:
 		proj := *pr
 		m.pr.openConfirm("Delete project "+proj.Name+"? Sessions move to Default.", func(a *app) tea.Cmd {
 			m.busy = "Deleting project " + proj.Name + "…"
+			m.reqGen = a.nextReqGen()
+			gen := m.reqGen
 			return call(func(ctx context.Context) (struct{}, error) {
 				return struct{}{}, a.api.DeleteProject(ctx, proj.ProjectID)
 			}, func(_ struct{}, err error) tea.Msg {
-				return projectMutatedMsg{say: "Deleted project " + proj.Name, err: err, deletedID: proj.ProjectID}
+				return projectMutatedMsg{reqGen: gen, say: "Deleted project " + proj.Name, err: err, deletedID: proj.ProjectID}
 			})
 		})
 	}
@@ -1196,7 +1235,7 @@ func (m *usageModal) Animating(*app) bool { return m.loading != "" }
 func (m *usageModal) load(a *app) tea.Cmd {
 	days := m.days
 	tz := sessionutil.TimeZone()
-	m.reqGen++
+	m.reqGen = a.nextReqGen()
 	gen := m.reqGen
 	m.loading = "Loading usage…"
 	return func() tea.Msg {
@@ -1309,14 +1348,18 @@ type billingLoadedMsg struct {
 	err     error
 }
 
-type termsAcceptedMsg struct{ err error }
+type termsAcceptedMsg struct {
+	reqGen uint64
+	err    error
+}
 
 type billingModal struct {
 	balance *wire.BillingAccount
 	history []wire.BillingEntry
 	loaded  bool
 	loadErr string
-	reqGen  uint64
+	loadGen uint64
+	busyGen uint64
 	loading string
 	busy    string
 	nav     listNav
@@ -1334,8 +1377,8 @@ func (m *billingModal) Animating(*app) bool {
 }
 
 func (m *billingModal) load(a *app) tea.Cmd {
-	m.reqGen++
-	gen := m.reqGen
+	m.loadGen = a.nextReqGen()
+	gen := m.loadGen
 	m.loading = "Loading billing…"
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -1373,7 +1416,7 @@ func (m *billingModal) rows(a *app) []modalRow {
 func (m *billingModal) Update(a *app, msg tea.Msg) tea.Cmd {
 	switch msg := msg.(type) {
 	case billingLoadedMsg:
-		if msg.gen != m.reqGen {
+		if msg.gen != m.loadGen {
 			return nil
 		}
 		m.loading = ""
@@ -1386,9 +1429,15 @@ func (m *billingModal) Update(a *app, msg tea.Msg) tea.Cmd {
 		m.balance, m.history, m.loadErr = msg.balance, msg.history, ""
 		return nil
 	case openURLMsg:
+		if m.busyGen == 0 || msg.reqGen != m.busyGen {
+			return nil
+		}
 		m.busy = ""
 		return nil
 	case termsAcceptedMsg:
+		if m.busyGen == 0 || msg.reqGen != m.busyGen {
+			return nil
+		}
 		m.busy = ""
 		if msg.err != nil {
 			a.flash(msg.err.Error(), true)
@@ -1438,6 +1487,8 @@ func (m *billingModal) Update(a *app, msg tea.Msg) tea.Cmd {
 				ver = m.balance.TermsVersion
 			}
 			m.busy = "Opening checkout…"
+			m.busyGen = a.nextReqGen()
+			gen := m.busyGen
 			return call(func(ctx context.Context) (*wire.Checkout, error) {
 				return a.api.Checkout(ctx, sessionutil.RandomID("cli_", 8), cents, ver)
 			}, func(ch *wire.Checkout, err error) tea.Msg {
@@ -1445,7 +1496,7 @@ func (m *billingModal) Update(a *app, msg tea.Msg) tea.Cmd {
 				if ch != nil {
 					url = ch.URL
 				}
-				return openURLMsg{url: url, say: "Checkout opened: " + url, err: err}
+				return openURLMsg{reqGen: gen, url: url, say: "Checkout opened: " + url, err: err}
 			})
 		})
 	case 1:
@@ -1465,10 +1516,12 @@ func (m *billingModal) Update(a *app, msg tea.Msg) tea.Cmd {
 		if m.balance != nil {
 			ver := m.balance.TermsVersion
 			m.busy = "Accepting Terms of Service…"
+			m.busyGen = a.nextReqGen()
+			gen := m.busyGen
 			return call(func(ctx context.Context) (struct{}, error) {
 				return struct{}{}, a.api.AcceptTerms(ctx, ver)
 			}, func(_ struct{}, err error) tea.Msg {
-				return termsAcceptedMsg{err: err}
+				return termsAcceptedMsg{reqGen: gen, err: err}
 			})
 		}
 	}
@@ -1500,6 +1553,7 @@ func (m *billingModal) View(a *app, w, h int) []string {
 // ---------------------------------------------------------------- /account
 
 type accountLoadedMsg struct {
+	gen      uint64
 	github   *wire.GitHubAccount
 	identity *wire.GitSettings
 	err      error
@@ -1510,13 +1564,16 @@ type accountModal struct {
 	identity *wire.GitSettings
 	loaded   bool
 	loadErr  string
+	loadGen  uint64
+	busyGen  uint64
 	loading  string
 	busy     string
 	nav      listNav
 }
 
 func (a *app) openAccountOverlay() tea.Cmd {
-	m := &accountModal{loading: "Loading account info…"}
+	gen := a.nextReqGen()
+	m := &accountModal{loading: "Loading account info…", loadGen: gen}
 	a.openModal(m)
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -1526,7 +1583,7 @@ func (a *app) openAccountOverlay() tea.Cmd {
 		if err == nil {
 			id, _ = a.api.GitSettings(ctx)
 		}
-		return accountLoadedMsg{github: gh, identity: id, err: err}
+		return accountLoadedMsg{gen: gen, github: gh, identity: id, err: err}
 	}
 }
 
@@ -1565,6 +1622,9 @@ func (m *accountModal) rows(a *app) []modalRow {
 func (m *accountModal) Update(a *app, msg tea.Msg) tea.Cmd {
 	switch msg := msg.(type) {
 	case accountLoadedMsg:
+		if msg.gen != m.loadGen {
+			return nil
+		}
 		m.loading = ""
 		m.loaded = true
 		if msg.err != nil {
@@ -1574,6 +1634,9 @@ func (m *accountModal) Update(a *app, msg tea.Msg) tea.Cmd {
 		}
 		return nil
 	case openURLMsg:
+		if m.busyGen == 0 || msg.reqGen != m.busyGen {
+			return nil
+		}
 		m.busy = ""
 		return nil
 	case tea.KeyPressMsg:
@@ -1609,6 +1672,8 @@ func (m *accountModal) Update(a *app, msg tea.Msg) tea.Cmd {
 			return a.cycleWork()
 		case 3:
 			m.busy = "Starting GitHub sign-in…"
+			m.busyGen = a.nextReqGen()
+			gen := m.busyGen
 			return call(func(ctx context.Context) (*wire.GitHubLink, error) {
 				return a.api.GitHubSignIn(ctx)
 			}, func(l *wire.GitHubLink, err error) tea.Msg {
@@ -1616,7 +1681,7 @@ func (m *accountModal) Update(a *app, msg tea.Msg) tea.Cmd {
 				if l != nil {
 					url = l.URL
 				}
-				return openURLMsg{url: url, say: "Opened GitHub sign-in: " + url, err: err}
+				return openURLMsg{reqGen: gen, url: url, say: "Opened GitHub sign-in: " + url, err: err}
 			})
 		case 4:
 			a.flash("Edit with: barad git identity --name … --email …", false)

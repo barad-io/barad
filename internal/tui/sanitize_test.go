@@ -414,4 +414,56 @@ func TestModalRegressions(t *testing.T) {
 	if strings.Contains(a.toast, "\n") {
 		t.Fatalf("flash toast leaked newline: %q", a.toast)
 	}
+
+	// 7. sharePublishedMsg closing publicationsModal must defer scrollback emission
+	//    until alt-screen exit settles (never emit while sb.wasAlt is true).
+	a.sb = newScrollbackState()
+	a.sb.headerPrinted = true
+	a.conv.initialized = true
+	_ = a.openPublicationsOverlay(a.conv.id, "Test")
+	pm := a.topModal().(*publicationsModal)
+	_, _ = a.Update(sharePublishedMsg{reqGen: pm.reqGen, url: "https://app.barad.io/s/pub_1"})
+	if a.inAltScreen() {
+		t.Fatalf("sharePublishedMsg did not close publicationsModal")
+	}
+	if len(a.sb.adHoc) != 2 {
+		t.Fatalf("expected share link queued in sb.adHoc while exiting alt-screen, got %v", a.sb.adHoc)
+	}
+	if a.sb.phase != sbExitingAlt {
+		t.Fatalf("expected sbExitingAlt after closing modal, got %v", a.sb.phase)
+	}
+	_, _ = a.Update(sbSettleMsg{gen: a.sb.gen})
+	if len(a.sb.adHoc) != 0 {
+		t.Fatalf("expected share link flushed after alt-screen settle, got %v", a.sb.adHoc)
+	}
+
+	// 8. Dismissing /new opened from startup picker (conv == nil) returns to pickerOverlay.
+	a0 := newApp(a.api, Options{})
+	if _, ok := a0.topModal().(*pickerOverlay); !ok {
+		t.Fatalf("expected initial pickerOverlay, got %T", a0.topModal())
+	}
+	_ = a0.openNewSession("")
+	if _, ok := a0.topModal().(*newSessionModal); !ok {
+		t.Fatalf("expected newSessionModal, got %T", a0.topModal())
+	}
+	_, _ = a0.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	if _, ok := a0.topModal().(*pickerOverlay); !ok {
+		t.Fatalf("Esc from /new with conv==nil left %T, want *pickerOverlay", a0.topModal())
+	}
+
+	// 9. Stale modal async responses (wrong reqGen or non-save envLoadedMsg) never corrupt/close active modals.
+	_ = a.openModelOverlay()
+	mActive := a.topModal().(*modelModal)
+	mActive.busy = "Saving…"
+	mActive.reqGen = a.nextReqGen()
+	_, _ = a.Update(sessionMutatedMsg{reqGen: mActive.reqGen - 1, say: "stale"})
+	if a.topModal() != mActive || mActive.busy == "" {
+		t.Fatalf("stale sessionMutatedMsg corrupted/closed modelModal")
+	}
+	emActive := &envModal{owner: api.EnvironmentOwner{Kind: "sessions", ID: a.conv.id}, busy: "Saving…", reqGen: a.nextReqGen()}
+	a.openModal(emActive)
+	_, _ = a.Update(envLoadedMsg{key: emActive.key(), saved: false})
+	if emActive.busy == "" {
+		t.Fatalf("background envLoadedMsg (saved=false) cleared envModal busy state")
+	}
 }

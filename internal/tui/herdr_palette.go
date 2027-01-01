@@ -128,9 +128,18 @@ func runHerdrOpen(ctx context.Context, client *api.Client, hc *herdr.Client, raw
 	if err != nil {
 		return err
 	}
-	sess, _, ok := sessionutil.MatchSession(sessions, query)
+	sess, amb, ok := sessionutil.MatchSession(sessions, query)
 	if !ok {
 		safeQuery := sessionutil.SanitizeLabel(query, "session", 128)
+		if len(amb) > 1 {
+			names := make([]string, 0, min(len(amb), 4))
+			for _, s := range amb[:min(len(amb), 4)] {
+				names = append(names, herdr.SessionLabel(s))
+			}
+			detail := fmt.Sprintf("%d sessions match %q (%s)", len(amb), safeQuery, strings.Join(names, ", "))
+			_ = hc.Notify(ctx, "Ambiguous Barad session", detail)
+			return errors.New(detail)
+		}
 		_ = hc.Notify(ctx, "Barad session not found", safeQuery)
 		return fmt.Errorf("no Barad session matching %q", safeQuery)
 	}
@@ -637,12 +646,8 @@ func (m paletteModel) View() tea.View {
 	switch m.mode {
 	case modeBrowse:
 		b.WriteString(pad + paletteRule("Barad · Sessions & Actions", width) + "\n\n")
-		q := m.queryEd.Value()
-		if q == "" {
-			b.WriteString(pad + Line{S("/ ", SAccent), S(" ", SCursor), S(" Filter sessions or actions…", SFaint)}.Paint(nil, 0) + "\n\n")
-		} else {
-			b.WriteString(pad + Line{S("/ ", SAccent), S(q, SText), S(" ", SCursor)}.Paint(nil, 0) + "\n\n")
-		}
+		ed := m.queryEd.Lines(max(12, width-2), 1, SText, "Filter sessions or actions…", true)
+		b.WriteString(pad + append(Line{S("/ ", SAccent)}, ed[0]...).Paint(nil, 0) + "\n\n")
 		entries := m.entries()
 		if len(entries) == 0 {
 			b.WriteString(pad + Line{S("  No matching sessions or actions.", SFaint)}.Paint(nil, 0) + "\n")
@@ -673,7 +678,8 @@ func (m paletteModel) View() tea.View {
 
 	case modeRename:
 		b.WriteString(pad + paletteRule("Rename Session", width) + "\n\n")
-		b.WriteString(pad + Line{S("Name: ", SFaint), S(m.renameEd.Value(), SText), S(" ", SCursor)}.Paint(nil, 0) + "\n\n")
+		ed := m.renameEd.Lines(max(12, width-6), 1, SText, "", true)
+		b.WriteString(pad + append(Line{S("Name: ", SFaint)}, ed[0]...).Paint(nil, 0) + "\n\n")
 		b.WriteString(pad + Line{S("Enter save · Esc cancel", SFaint)}.Paint(nil, 0))
 
 	case modeArchiveConfirm:

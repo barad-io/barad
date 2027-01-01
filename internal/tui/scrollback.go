@@ -110,11 +110,11 @@ func (sb *scrollbackState) onAltExit() tea.Cmd {
 }
 
 // onSettle advances out of any settling phase when gen matches.
-func (sb *scrollbackState) onSettle(gen uint64) bool {
+func (sb *scrollbackState) onSettle(gen uint64, inAlt bool) bool {
 	if gen != sb.gen {
 		return false
 	}
-	if sb.phase == sbShrinking || sb.phase == sbClearing {
+	if !inAlt && (sb.phase == sbShrinking || sb.phase == sbClearing) {
 		sb.lastViewLines = 1
 	}
 	sb.phase = sbReady

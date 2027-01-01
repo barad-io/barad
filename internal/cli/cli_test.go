@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"slices"
 	"strings"
 	"testing"
@@ -235,5 +236,47 @@ func TestHelpListsEveryCommand(t *testing.T) {
 		if !strings.Contains(out.String(), "barad "+v.cmd.usage) {
 			t.Fatalf("help leaves out %s %s", v.noun, v.verb)
 		}
+	}
+}
+
+type failOnceWriter struct {
+	failed bool
+	writes []string
+}
+
+func (w *failOnceWriter) Write(p []byte) (int, error) {
+	w.writes = append(w.writes, string(p))
+	if !w.failed {
+		w.failed = true
+		return 0, io.ErrClosedPipe
+	}
+	return len(p), nil
+}
+
+func TestSanitizingWriterPromptFlushAndErrorReset(t *testing.T) {
+	// Prompt containing an escape sequence flushes explicitly via c.flush() before stdin read.
+	var dst bytes.Buffer
+	sw := &sanitizingWriter{dst: &dst}
+	c := &call{out: sw}
+	_, _ = sw.Write([]byte("Delete \x1b[31mfoo\x1b[0m? [y/N] "))
+	if dst.Len() != 0 {
+		t.Fatalf("expected buffered escape-containing prompt before flush, got %q", dst.String())
+	}
+	c.flush()
+	if got := dst.String(); got != "Delete foo? [y/N] " {
+		t.Fatalf("flushed prompt = %q, want %q", got, "Delete foo? [y/N] ")
+	}
+
+	// Write error clears w.buf so deferred Flush does not double-write the failed chunk.
+	fw := &failOnceWriter{}
+	sw2 := &sanitizingWriter{dst: fw}
+	if _, err := sw2.Write([]byte("hello\n")); err == nil {
+		t.Fatal("expected Write error")
+	}
+	if err := sw2.Flush(); err != nil {
+		t.Fatalf("Flush after Write error = %v", err)
+	}
+	if len(fw.writes) != 1 {
+		t.Fatalf("Flush double-wrote failed chunk: %v", fw.writes)
 	}
 }

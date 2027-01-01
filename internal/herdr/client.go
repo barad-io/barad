@@ -257,7 +257,7 @@ func (c *Client) ReportAgent(ctx context.Context, paneID, agent, state, sessionI
 	args := []string{
 		"pane", "report-agent", paneID,
 		"--source", "barad",
-		"--agent", agent,
+		"--agent", safeFlagArg(agent, "barad", 64),
 		"--state", state,
 		"--seq", c.nextSeq(),
 		"--agent-session-id", sessionID,
@@ -274,13 +274,13 @@ func (c *Client) ReportAgent(ctx context.Context, paneID, agent, state, sessionI
 }
 
 func (c *Client) ReleaseAgent(ctx context.Context, paneID, agent string) error {
-	_, err := c.run(ctx, "pane", "release-agent", paneID, "--source", "barad", "--agent", agent, "--seq", c.nextSeq())
+	_, err := c.run(ctx, "pane", "release-agent", paneID, "--source", "barad", "--agent", safeFlagArg(agent, "barad", 64), "--seq", c.nextSeq())
 	return err
 }
 
 func (c *Client) Notify(ctx context.Context, title, body string) error {
 	args := []string{"notification", "show", safeFlagArg(title, "Barad", 128)}
-	if clean := strings.TrimLeft(sessionutil.SanitizeLine(body, 256), "-"); clean != "" {
+	if clean := strings.TrimLeft(sessionutil.SanitizeLine(body, 256), "- \t"); clean != "" {
 		args = append(args, "--body", clean)
 	}
 	_, err := c.run(ctx, args...)

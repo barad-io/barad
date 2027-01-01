@@ -158,7 +158,7 @@ func SpaceLabel(s wire.Session) string {
 // TabLabel returns the Herdr tab label for a Barad session.
 func TabLabel(s wire.Session) string {
 	if h := strings.TrimSpace(s.HarnessID()); h != "" {
-		clean := strings.TrimLeft(sessionutil.SanitizeLabel(h, "barad", maxLabelBytes), "-")
+		clean := strings.TrimLeft(sessionutil.SanitizeLabel(h, "barad", maxLabelBytes), "- \t")
 		clean = strings.TrimSpace(clean)
 		if clean != "" {
 			return clean
