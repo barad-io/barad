@@ -172,8 +172,8 @@ func (c *Client) TagWorkspace(ctx context.Context, wsID, sessionID, projectID st
 	if sessionID != "" {
 		args = append(args, "--token", "barad_session_id="+sessionID)
 	}
-	if projectID != "" {
-		args = append(args, "--token", "barad_project_id="+projectID)
+	if pid := sessionutil.CleanLabel(projectID, 128); pid != "" {
+		args = append(args, "--token", "barad_project_id="+pid)
 	}
 	args = append(args, "--seq", c.nextSeq())
 	_, err := c.run(ctx, args...)
@@ -238,8 +238,8 @@ func (c *Client) ReportPaneMetadata(ctx context.Context, paneID, sessionID, proj
 		args = append(args, "--display-agent", displayAgent)
 	}
 	args = append(args, "--token", "barad_session_id="+sessionID)
-	if projectID != "" {
-		args = append(args, "--token", "barad_project_id="+projectID)
+	if pid := sessionutil.CleanLabel(projectID, 128); pid != "" {
+		args = append(args, "--token", "barad_project_id="+pid)
 	}
 	args = append(args, "--seq", c.nextSeq())
 	_, err := c.run(ctx, args...)
@@ -280,8 +280,8 @@ func (c *Client) ReleaseAgent(ctx context.Context, paneID, agent string) error {
 
 func (c *Client) Notify(ctx context.Context, title, body string) error {
 	args := []string{"notification", "show", safeFlagArg(title, "Barad", 128)}
-	if strings.TrimSpace(body) != "" {
-		args = append(args, "--body", safeFlagArg(body, "", 256))
+	if clean := strings.TrimLeft(sessionutil.CleanLabel(body, 256), "-"); clean != "" {
+		args = append(args, "--body", clean)
 	}
 	_, err := c.run(ctx, args...)
 	return err

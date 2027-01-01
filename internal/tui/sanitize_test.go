@@ -2,6 +2,7 @@ package tui
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -177,13 +178,16 @@ func TestWave5TUIHardeningAndUX(t *testing.T) {
 		t.Fatalf("paste into listOverlay input = %q, want %q", got, "new-name line2")
 	}
 
-	// 5. refreshListOverlay preserves active input/confirm/viewer/parent.
+	// 5. Stable listOverlay controller sync preserves active input/confirm/viewer/parent/busy.
 	parent := &listOverlay{kind: ovProjects}
-	lo.parent = parent
-	a.refreshListOverlay(ovSettings, func(*listOverlay) *listOverlay { return a.buildSettingsOverlay(a.conv.session) })
+	loSettings := a.openOverlay(a.newSettingsOverlay())
+	loSettings.parent = parent
+	loSettings.input = &inputPrompt{label: "Rename:"}
+	loSettings.input.editor.Insert("new-name")
+	a.notifyOverlay(topicSession)
 	lo2 := a.ov.(*listOverlay)
-	if lo2.input == nil || lo2.input.editor.Value() != "new-name line2" || lo2.parent != parent {
-		t.Fatalf("refreshListOverlay dropped active input or parent: input=%v parent=%v", lo2.input, lo2.parent)
+	if lo2 != loSettings || lo2.input == nil || lo2.input.editor.Value() != "new-name" || lo2.parent != parent {
+		t.Fatalf("notifyOverlay dropped controller state: same=%v input=%v parent=%v", lo2 == loSettings, lo2.input, lo2.parent)
 	}
 
 	// 6. Silent preference suppresses background transition toasts.
@@ -292,5 +296,140 @@ func TestPasteDoesNotExfiltrateLocalFiles(t *testing.T) {
 	_, _ = a.Update(tea.PasteMsg{Content: "file://" + secretPath})
 	if len(a.attach) != 1 || a.attach[0].Name != ".env" {
 		t.Fatalf("file:// drag-and-drop failed: attach=%+v", a.attach)
+	}
+}
+
+func TestListOverlayRegressions(t *testing.T) {
+	a, _ := setupApp(t, Options{SessionQuery: "checkout"})
+	a.agents = []wire.AgentSpec{{
+		ID: "claude", Label: "Claude Code", DefaultModel: "default",
+		Models: []wire.AgentModelSpec{{ID: "default", Label: "CLI Default"}},
+	}}
+
+	// 1. listOverlay.Key blocks re-entrant enter/cycle while busy != "" (Esc still closes),
+	//    and endBusy ignores mismatched overlay/generation tokens.
+	runs := 0
+	ov := a.openOverlay(&listOverlay{
+		kind:  ovSettings,
+		title: "Busy",
+		items: []listItem{{
+			label: "Action",
+			run:   func(*app) tea.Cmd { runs++; return nil },
+			cycle: func(*app, int) tea.Cmd { runs++; return nil },
+		}},
+	})
+	tok := ov.beginBusy("Saving…")
+	_ = ov.Key(a, tea.KeyPressMsg{Code: tea.KeyEnter})
+	_ = ov.Key(a, tea.KeyPressMsg{Code: tea.KeyRight})
+	if runs != 0 {
+		t.Fatalf("busy overlay ran %d actions, want 0", runs)
+	}
+	a.endBusy(busyToken{ovID: ov.id + 99, gen: tok.gen})
+	if ov.busy == "" {
+		t.Fatalf("endBusy with mismatched ovID cleared busy lock")
+	}
+	a.endBusy(tok)
+	if ov.busy != "" {
+		t.Fatalf("endBusy with matching token did not clear busy lock")
+	}
+	ov.beginBusy("Saving again…")
+	_ = ov.Key(a, tea.KeyPressMsg{Code: tea.KeyEscape})
+	if a.ov != nil {
+		t.Fatalf("Esc did not dismiss busy overlay")
+	}
+
+	// 2. /new overlay updates Project list live when projectsMsg arrives, and handles
+	//    createdMsg errors on the main goroutine (no race).
+	_ = a.openNewSession("")
+	_, _ = a.Update(projectsMsg{projects: []wire.Project{
+		{ProjectID: wire.DefaultProjectID, Name: wire.DefaultProjectName},
+		{ProjectID: "proj_2", Name: "Infra"},
+	}})
+	lo := a.ov.(*listOverlay)
+	_ = lo.Key(a, tea.KeyPressMsg{Code: tea.KeyRight}) // cycle Project
+	lo = a.ov.(*listOverlay)
+	if !strings.Contains(lo.items[0].value, "Infra") {
+		t.Fatalf("Project row did not refresh on projectsMsg: %q", lo.items[0].value)
+	}
+	_, _ = a.Update(createdMsg{err: errors.New("quota exceeded"), ovID: lo.id})
+	lo = a.ov.(*listOverlay)
+	hdr := lo.headerFn(a, 80)
+	if len(hdr) == 0 || !strings.Contains(ansi.Strip(hdr[0].Paint(nil, 0)), "quota exceeded") {
+		t.Fatalf("createdMsg error did not render in /new header: %+v", hdr)
+	}
+
+	// 3. Multiline prompt renders multiple editor lines when editing and single line in row value;
+	//    single-line Editor rejects Shift+Enter newlines.
+	var promptIdx int
+	for i, it := range lo.items {
+		if it.label == "Prompt" {
+			promptIdx = i
+			break
+		}
+	}
+	lo.sel = promptIdx
+	_ = lo.Key(a, tea.KeyPressMsg{Code: tea.KeyEnter})
+	a.pasteIntoOverlay("line one\nline two")
+	edLines := lo.View(a, 60, 12)
+	if len(edLines) < 4 {
+		t.Fatalf("multiline input rendered %d lines, want >= 4 (label + 2 editor + hint)", len(edLines))
+	}
+	_ = lo.Key(a, tea.KeyPressMsg{Code: tea.KeyEnter})
+	lo = a.ov.(*listOverlay)
+	rowLines := lo.View(a, 60, 20)
+	for _, rl := range rowLines {
+		if strings.Contains(rl.Paint(nil, 0), "\n") {
+			t.Fatalf("row view leaked embedded newline: %q", rl.Paint(nil, 0))
+		}
+	}
+	sl := Editor{SingleLine: true}
+	sl.Insert("abc")
+	sl.Key(tea.KeyPressMsg{Code: tea.KeyEnter, Mod: tea.ModShift}, 40)
+	sl.Insert("def\nghi")
+	if sl.Value() != "abcdef ghi" {
+		t.Fatalf("SingleLine editor = %q, want %q", sl.Value(), "abcdef ghi")
+	}
+
+	// 4. /model refreshes live turnActive on syncMsg without wiping errMsg, and closeOverlayID never clobbers another overlay.
+	a.conv.session.CurrentTurnID = "turn-live"
+	_ = a.openModelOverlay()
+	mLo := a.ov.(*listOverlay)
+	mLo.errMsg = "save failed"
+	if len(mLo.headerFn(a, 80)) < 2 {
+		t.Fatalf("expected active turn warning + errMsg in /model header")
+	}
+	a.conv.session.CurrentTurnID = ""
+	_, _ = a.Update(syncMsg{id: a.conv.id, data: &api.Sync{Session: a.conv.session}})
+	mLo = a.ov.(*listOverlay)
+	if got := mLo.headerFn(a, 80); len(got) != 1 || !strings.Contains(ansi.Strip(got[0].Paint(nil, 0)), "save failed") {
+		t.Fatalf("syncMsg wiped errMsg or left stale active turn warning: %+v", got)
+	}
+	other := a.openOverlay(&listOverlay{kind: ovSettings, title: "Settings"})
+	a.closeOverlayID(mLo.id)
+	if a.ov != other {
+		t.Fatalf("closeOverlayID(oldModel) clobbered active ovSettings")
+	}
+
+	// 5. ovEnv for project P is never corrupted by an envLoadedMsg for session A.
+	projEnv := a.openOverlay(a.newEnvOverlay(api.EnvironmentOwner{Kind: "projects", ID: "proj_p"}, "Project env · P"))
+	_, _ = a.Update(envLoadedMsg{
+		key:  "sessions/ses_other",
+		view: &wire.EnvironmentView{Variables: []wire.EnvironmentVariable{{Name: "LEAKED_VAR", Value: "1"}}},
+	})
+	for _, it := range projEnv.items {
+		if it.label == "LEAKED_VAR" {
+			t.Fatalf("cross-owner envLoadedMsg corrupted project env overlay")
+		}
+	}
+
+	// 6. doneMsg{detachSessionID: other} never detaches the current session, and flash flattens newlines.
+	origConv := a.conv
+	_, _ = a.Update(doneMsg{detachSessionID: "ses_other"})
+	if a.conv != origConv {
+		t.Fatalf("doneMsg for another session detached current conversation")
+	}
+	a.flash("error line 1\nerror line 2", true)
+	if strings.Contains(a.toast, "\n") {
+		t.Fatalf("flash toast leaked newline: %q", a.toast)
 	}
 }

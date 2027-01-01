@@ -67,7 +67,24 @@ func OpenProjects(projects []wire.Project) []wire.Project {
 	return out
 }
 
-func cleanLabel(raw string, maxBytes int) string {
+func truncateUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	n := 0
+	for i := range s {
+		_, sz := utf8.DecodeRuneInString(s[i:])
+		if i+sz > maxBytes {
+			break
+		}
+		n = i + sz
+	}
+	return s[:n]
+}
+
+// CleanLabel strips control characters, collapses whitespace, and truncates
+// UTF-8-safely to at most maxBytes bytes, returning "" when nothing remains.
+func CleanLabel(raw string, maxBytes int) string {
 	var b strings.Builder
 	b.Grow(len(raw))
 	for i := 0; i < len(raw); {
@@ -83,27 +100,42 @@ func cleanLabel(raw string, maxBytes int) string {
 		b.WriteRune(r)
 	}
 	clean := strings.Join(strings.Fields(b.String()), " ")
-	if clean == "" || maxBytes <= 0 || len(clean) <= maxBytes {
-		return clean
+	if clean == "" {
+		return ""
 	}
-	n := 0
-	for i := range clean {
-		_, sz := utf8.DecodeRuneInString(clean[i:])
-		if i+sz > maxBytes {
-			break
+	return strings.TrimSpace(truncateUTF8(clean, maxBytes))
+}
+
+// SanitizeInput strips invalid UTF-8 and C0/DEL/C1 control characters while
+// preserving ordinary spaces (including trailing spaces during interactive
+// editing), and truncates UTF-8-safely to at most maxBytes bytes.
+func SanitizeInput(raw string, maxBytes int) string {
+	var b strings.Builder
+	b.Grow(len(raw))
+	for i := 0; i < len(raw); {
+		r, sz := utf8.DecodeRuneInString(raw[i:])
+		i += sz
+		if r == utf8.RuneError && sz == 1 {
+			continue
 		}
-		n = i + sz
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+			if r == '\r' || r == '\n' || r == '\t' {
+				b.WriteByte(' ')
+			}
+			continue
+		}
+		b.WriteRune(r)
 	}
-	return strings.TrimSpace(clean[:n])
+	return truncateUTF8(b.String(), maxBytes)
 }
 
 // SanitizeLabel strips control characters, collapses whitespace, applies
 // fallback when empty, and truncates UTF-8-safely to at most maxBytes bytes.
 func SanitizeLabel(raw, fallback string, maxBytes int) string {
-	if clean := cleanLabel(raw, maxBytes); clean != "" {
+	if clean := CleanLabel(raw, maxBytes); clean != "" {
 		return clean
 	}
-	if clean := cleanLabel(fallback, maxBytes); clean != "" {
+	if clean := CleanLabel(fallback, maxBytes); clean != "" {
 		return clean
 	}
 	return "barad"

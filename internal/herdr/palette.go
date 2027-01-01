@@ -422,8 +422,8 @@ func (m paletteModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	case tea.PasteMsg:
-		clean := sessionutil.SanitizeLabel(msg.Content, "", maxLabelBytes)
-		if clean == "" {
+		clean := sessionutil.SanitizeInput(msg.Content, maxLabelBytes)
+		if strings.TrimSpace(clean) == "" {
 			return m, nil
 		}
 		switch m.mode {
@@ -488,7 +488,7 @@ func (m paletteModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				}
 				return m, nil
 			case entryRename:
-				m.input = sessionutil.SanitizeLabel(chosen.session.Name, "", maxLabelBytes)
+				m.input = sessionutil.CleanLabel(chosen.session.Name, maxLabelBytes)
 				m.mode = modeRename
 				return m, nil
 			case entryMove:
@@ -542,7 +542,7 @@ func (m paletteModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				m.input = string(r[:len(r)-1])
 			}
 		case "enter":
-			if name := strings.TrimSpace(m.input); name != "" && m.activeS != nil {
+			if name := sessionutil.CleanLabel(m.input, maxLabelBytes); name != "" && m.activeS != nil {
 				m.outcome = &paletteOutcome{action: entryRename, session: *m.activeS, newName: name}
 				return m, tea.Quit
 			}
@@ -721,7 +721,7 @@ func (m paletteModel) View() tea.View {
 		if m.query == "" {
 			prompt += palCursor.Render(" ") + palFaint.Render(" Filter sessions or actions…")
 		} else {
-			prompt += palText.Render(m.query) + palCursor.Render(" ")
+			prompt += palText.Render(sessionutil.SanitizeInput(m.query, 256)) + palCursor.Render(" ")
 		}
 		b.WriteString(pad + prompt + "\n\n")
 		entries := m.entries()
@@ -746,7 +746,7 @@ func (m paletteModel) View() tea.View {
 
 	case modeRename:
 		b.WriteString(pad + renderRuleHeader("Rename Session", width) + "\n\n")
-		safeInput := sessionutil.SanitizeLabel(m.input, "", 256)
+		safeInput := sessionutil.SanitizeInput(m.input, 256)
 		b.WriteString(pad + palFaint.Render("Name: ") + palText.Render(safeInput) + palCursor.Render(" ") + "\n\n")
 		b.WriteString(pad + palFaint.Render("Enter save · Esc cancel"))
 

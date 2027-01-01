@@ -93,6 +93,7 @@ type app struct {
 	histDraft   string
 	compSel     int
 	ov          overlay
+	nextOvID    uint64
 	transcript  *transcriptPager
 
 	toast         string
@@ -244,6 +245,8 @@ type (
 	createdMsg struct {
 		session *wire.Session
 		err     error
+		ovID    uint64
+		busy    busyToken
 	}
 	effectMsg func(*app) tea.Cmd
 	agentsMsg struct {
@@ -268,6 +271,7 @@ type (
 		view  *wire.EnvironmentView
 		err   error
 		saved bool
+		busy  busyToken
 	}
 	filesLoadedMsg struct {
 		sessionID   string
@@ -275,6 +279,8 @@ type (
 		entries     []wire.FileEntry
 		err         error
 		openOverlay bool
+		ovID        uint64
+		reqGen      uint64
 	}
 	execDoneMsg struct {
 		kind string
@@ -290,14 +296,16 @@ type (
 		cached bool
 	}
 	doneMsg struct {
-		say            string
-		err            error
-		relist         bool
-		resync         bool
-		session        *wire.Session
-		detach         bool
-		reloadProjects bool
-		reloadReposFor string
+		say             string
+		err             error
+		relist          bool
+		resync          bool
+		session         *wire.Session
+		detachSessionID string
+		reloadProjects  bool
+		reloadReposFor  string
+		openURL         string
+		busy            busyToken
 	}
 )
 
@@ -321,7 +329,7 @@ func (a *app) needsFastTick() bool {
 			return true
 		}
 	}
-	if lo, ok := a.ov.(*listOverlay); ok && (lo.loading != "" || (lo.kind == ovNewSession && a.reposLoading)) {
+	if lo, ok := a.ov.(*listOverlay); ok && lo.isAnimating(a) {
 		return true
 	}
 	return false
@@ -568,10 +576,7 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			sid = a.conv.id
 		}
 		shouldFlush, cmd := a.sb.onAltExited(msg, sid)
-		if shouldFlush {
-			return a, a.flushCommitted()
-		}
-		return a, cmd
+		return a, a.finishScrollbackFlush(shouldFlush, cmd)
 
 	case scrollbackClearedMsg:
 		sid := ""
@@ -579,15 +584,7 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			sid = a.conv.id
 		}
 		if a.sb.onCleared(msg, sid) {
-			if cmd := a.flushCommitted(); cmd != nil {
-				return a, cmd
-			}
-			if len(a.sb.pending) > 0 && !a.inAltScreen() {
-				if a.sb.lastViewLines <= 1 {
-					return a, a.sb.drain()
-				}
-				return a, a.sb.startShrink()
-			}
+			return a, a.flushScrollbackNow()
 		}
 		return a, nil
 
@@ -605,7 +602,8 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, nil
 
 	case flushPendingMsg:
-		return a, a.sb.onFlushPending(msg, a.inAltScreen())
+		shouldFlush, cmd := a.sb.onFlushPending(msg, a.inAltScreen())
+		return a, a.finishScrollbackFlush(shouldFlush, cmd)
 
 	case onlineMsg:
 		wasOffline := !a.online
@@ -701,6 +699,7 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 							cmds = append(cmds, a.syncConv(a.conv))
 						}
 					}
+					a.notifyOverlay(topicSession)
 					break
 				}
 			}
@@ -744,6 +743,7 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		prevTurn := a.lastActiveTurnID
 		more := a.conv.applySync(msg.data)
+		a.notifyOverlay(topicSession)
 		if a.conv.session.CurrentTurnID != "" {
 			a.lastActiveTurnID = a.conv.session.CurrentTurnID
 		} else if prevTurn != "" && a.conv.session.LatestTerminalTurnID == prevTurn {
@@ -846,7 +846,7 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				a.sb.scheduleReset(a.conv.id, true)
 				return a, nil
 			}
-			return a, a.sb.scheduleReset(a.conv.id, false)
+			return a, a.resetScrollback(a.conv.id)
 		}
 		a.flash("No older messages", false)
 		return a, nil
@@ -893,28 +893,32 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, nil
 
 	case createdMsg:
+		a.endBusy(msg.busy)
 		if msg.err != nil {
-			if lo, ok := a.ov.(*listOverlay); ok && lo.kind == ovNewSession && lo.onReload != nil {
-				lo.loading = ""
-				lo.onReload(a, "error")
+			if lo, ok := a.ov.(*listOverlay); ok && lo.kind == ovNewSession && (msg.ovID == 0 || lo.id == msg.ovID) && lo.onCreateErr != nil {
+				lo.onCreateErr(a, msg.err)
 			} else {
 				a.flash(msg.err.Error(), true)
 			}
 			return a, nil
 		}
-		a.ov = nil
+		if msg.ovID != 0 {
+			a.closeOverlayID(msg.ovID)
+		} else {
+			a.ov = nil
+		}
 		a.sessions = append([]wire.Session{*msg.session}, a.sessions...)
 		a.flash("Created "+sessionTitle(*msg.session), false)
 		return a, tea.Batch(a.list(), a.attachSession(*msg.session))
 
 	case agentsMsg:
 		a.agentsLoading = false
-		if msg.err == nil && msg.res != nil {
+		if msg.err != nil {
+			a.flash("Could not load harnesses: "+msg.err.Error(), true)
+		} else if msg.res != nil {
 			a.agents = msg.res.Agents
 		}
-		if lo, ok := a.ov.(*listOverlay); ok && lo.onReload != nil {
-			lo.onReload(a, "agents")
-		}
+		a.notifyOverlay(topicAgents)
 		return a, nil
 
 	case projectsMsg:
@@ -922,11 +926,7 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.err == nil {
 			a.projects = msg.projects
 			a.projectsLoaded = true
-			a.refreshListOverlay(ovProjects, func(*listOverlay) *listOverlay { return a.buildProjectsOverlay() })
-			if a.conv != nil {
-				a.refreshListOverlay(ovSettings, func(*listOverlay) *listOverlay { return a.buildSettingsOverlay(a.conv.session) })
-				a.refreshListOverlay(ovMoveProject, func(*listOverlay) *listOverlay { return a.buildMoveProjectOverlay(a.conv.session) })
-			}
+			a.notifyOverlay(topicProjects)
 			return a, a.emitStatus()
 		}
 		return a, nil
@@ -940,32 +940,24 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			a.reposLoaded = true
 			a.reposErr = ""
 		}
-		if a.conv != nil {
-			a.refreshListOverlay(ovRepos, func(*listOverlay) *listOverlay { return a.buildReposOverlay(a.conv.session) })
-		}
-		if lo, ok := a.ov.(*listOverlay); ok && lo.onReload != nil {
-			lo.onReload(a, "repos")
-		}
+		a.notifyOverlay(topicRepos)
 		return a, nil
 
 	case sessionReposMsg:
 		a.sessionReposLoading[msg.id] = false
-		if msg.err == nil {
+		if msg.err != nil {
+			a.flash("Could not load session repositories: "+msg.err.Error(), true)
+		} else {
 			a.sessionRepos[msg.id] = msg.repos
 			a.sessionReposLoaded[msg.id] = true
-			if a.conv != nil && a.conv.id == msg.id {
-				a.refreshListOverlay(ovSettings, func(*listOverlay) *listOverlay { return a.buildSettingsOverlay(a.conv.session) })
-				a.refreshListOverlay(ovRepos, func(*listOverlay) *listOverlay { return a.buildReposOverlay(a.conv.session) })
-			}
+			a.notifyOverlay(topicSessionRepos)
 		}
 		return a, nil
 
 	case envLoadedMsg:
 		a.envLoading[msg.key] = false
+		a.endBusy(msg.busy)
 		if msg.err != nil {
-			if lo, ok := a.ov.(*listOverlay); ok {
-				lo.loading = ""
-			}
 			a.flash(msg.err.Error(), true)
 			return a, nil
 		}
@@ -973,29 +965,22 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.saved {
 			a.flash("Environment updated", false)
 		}
-		if a.conv != nil {
-			a.refreshListOverlay(ovSettings, func(*listOverlay) *listOverlay { return a.buildSettingsOverlay(a.conv.session) })
-		}
-		a.refreshListOverlay(ovEnv, func(cur *listOverlay) *listOverlay {
-			kind, id, _ := strings.Cut(msg.key, "/")
-			return a.buildEnvOverlay(api.EnvironmentOwner{Kind: kind, ID: id}, cur.title)
-		})
+		a.notifyOverlay(topicEnv)
 		return a, nil
 
 	case filesLoadedMsg:
-		matchesOverlay := false
+		var matchedOv *listOverlay
 		if msg.openOverlay && a.conv != nil && a.conv.id == msg.sessionID {
-			if lo, ok := a.ov.(*listOverlay); ok && lo.kind == ovFiles && (lo.loadingDir == "" || lo.loadingDir == msg.dir) {
-				matchesOverlay = true
+			if lo, ok := a.ov.(*listOverlay); ok && lo.kind == ovFiles && lo.id == msg.ovID && lo.reqGen == msg.reqGen {
+				matchedOv = lo
 			}
 		}
 		if msg.err != nil {
-			if matchesOverlay {
-				if lo, ok := a.ov.(*listOverlay); ok && len(lo.items) > 0 {
-					lo.loading = ""
-					lo.loadingDir = ""
-				} else {
-					a.ov = nil
+			if matchedOv != nil {
+				matchedOv.loading = ""
+				matchedOv.busy = ""
+				if len(matchedOv.items) == 0 {
+					a.closeOverlayID(matchedOv.id)
 				}
 				a.flash(msg.err.Error(), true)
 			}
@@ -1018,8 +1003,8 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 			}
 		}
-		if matchesOverlay {
-			a.ov = a.buildFilesOverlay(msg.sessionID, msg.dir, msg.entries)
+		if matchedOv != nil {
+			a.populateFilesOverlay(matchedOv, msg.sessionID, msg.dir, msg.entries)
 		}
 		if len(cmds) > 0 {
 			return a, tea.Batch(cmds...)
@@ -1067,14 +1052,14 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, tea.Batch(cmds...)
 
 	case doneMsg:
-		if lo, ok := a.ov.(*listOverlay); ok {
-			lo.loading = ""
-		}
+		a.endBusy(msg.busy)
 		if msg.err != nil {
 			a.flash(msg.err.Error(), true)
 			return a, nil
 		}
-		if msg.say != "" {
+		if msg.openURL != "" {
+			a.openURLFlash(msg.openURL, msg.say)
+		} else if msg.say != "" {
 			a.flash(msg.say, false)
 		}
 		var cmds []tea.Cmd
@@ -1083,23 +1068,21 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if c := a.chrome.sync(a.conv); c != nil {
 				cmds = append(cmds, c)
 			}
-			a.refreshListOverlay(ovSettings, func(*listOverlay) *listOverlay { return a.buildSettingsOverlay(a.conv.session) })
+			a.notifyOverlay(topicSession)
 		}
-		if msg.detach {
-			if a.conv != nil {
-				sid := a.conv.id
-				delete(a.drafts, sid)
-				if a.prefs.Drafts[sid] != "" {
-					a.updatePrefs(func(p *prefs.Prefs) {
-						p.SetDraft(sid, "")
-					})
-				}
-				if at := a.tunnels[sid]; at != nil {
-					delete(a.tunnels, sid)
-					at.sess.Close()
-				}
-				cmds = append(cmds, a.closeFilesCmd(sid))
+		if msg.detachSessionID != "" && a.conv != nil && a.conv.id == msg.detachSessionID {
+			sid := a.conv.id
+			delete(a.drafts, sid)
+			if a.prefs.Drafts[sid] != "" {
+				a.updatePrefs(func(p *prefs.Prefs) {
+					p.SetDraft(sid, "")
+				})
 			}
+			if at := a.tunnels[sid]; at != nil {
+				delete(a.tunnels, sid)
+				at.sess.Close()
+			}
+			cmds = append(cmds, a.closeFilesCmd(sid))
 			a.conv = nil
 			a.comp.Reset()
 			a.attach = nil
@@ -1503,18 +1486,48 @@ func singleLinePaste(s string) string {
 func (a *app) pasteIntoOverlay(content string) {
 	switch ov := a.ov.(type) {
 	case *pickerOverlay:
-		ov.filter.Insert(singleLinePaste(content))
+		ov.filter.SingleLine = true
+		ov.filter.Insert(content)
 		ov.sel = 0
 		ov.selID = ""
 	case *listOverlay:
 		if ov.input != nil {
-			if ov.input.multiline {
-				ov.input.editor.Insert(content)
-			} else {
-				ov.input.editor.Insert(singleLinePaste(content))
-			}
+			ov.input.editor.SingleLine = !ov.input.multiline
+			ov.input.editor.Insert(content)
 		}
 	}
+}
+
+func (a *app) resetScrollback(sid string) tea.Cmd {
+	return a.sb.scheduleReset(sid, a.inAltScreen())
+}
+
+func (a *app) finishScrollbackFlush(shouldFlush bool, drained tea.Cmd) tea.Cmd {
+	if !shouldFlush {
+		return drained
+	}
+	committed := a.flushCommitted()
+	switch {
+	case drained != nil && committed != nil:
+		return tea.Sequence(drained, committed)
+	case drained != nil:
+		return drained
+	default:
+		return committed
+	}
+}
+
+func (a *app) flushScrollbackNow() tea.Cmd {
+	if cmd := a.flushCommitted(); cmd != nil {
+		return cmd
+	}
+	if len(a.sb.pending) > 0 && !a.inAltScreen() {
+		if a.sb.lastViewLines <= 1 {
+			return a.sb.drain()
+		}
+		return a.sb.startShrink()
+	}
+	return nil
 }
 
 // ---------------------------------------------------------------- primary-buffer flushing
@@ -1781,13 +1794,26 @@ func (a *app) cancelTurn() tea.Cmd {
 	if c == nil || c.session.CurrentTurnID == "" || a.cancelRequestedOn == c.session.CurrentTurnID {
 		return nil
 	}
-	a.cancelRequestedOn = c.session.CurrentTurnID
+	turnID := c.session.CurrentTurnID
+	a.cancelRequestedOn = turnID
 	a.flash("Stopping active turn…", false)
 	id := c.id
 	return call(func(ctx context.Context) (struct{}, error) {
 		return struct{}{}, a.api.Cancel(ctx, id)
 	}, func(_ struct{}, err error) tea.Msg {
-		return doneMsg{err: err, resync: true}
+		if err != nil {
+			return effectMsg(func(a *app) tea.Cmd {
+				if a.cancelRequestedOn == turnID {
+					a.cancelRequestedOn = ""
+				}
+				a.flash(err.Error(), true)
+				if a.conv != nil && a.conv.id == id {
+					return a.syncConv(a.conv)
+				}
+				return nil
+			})
+		}
+		return doneMsg{resync: true}
 	})
 }
 
@@ -1863,9 +1889,20 @@ func (a *app) openLatestMedia() tea.Cmd {
 		if err != nil {
 			return doneMsg{err: err}
 		}
-		_ = OpenURL(u)
-		return doneMsg{say: "Opened " + last.name}
+		return doneMsg{say: "Opened " + last.name, openURL: u}
 	})
+}
+
+func (a *app) openURLFlash(u, okSay string) {
+	if err := OpenURL(u); err != nil {
+		a.flash(u, false)
+		return
+	}
+	if okSay != "" {
+		a.flash(okSay, false)
+	} else {
+		a.flash("Opened "+u, false)
+	}
 }
 
 func (a *app) cycleWork() tea.Cmd {
@@ -2016,5 +2053,5 @@ func (a *app) closeFilesCmd(sessionID string) tea.Cmd {
 
 func (a *app) flash(msg string, bad bool) {
 	a.now = time.Now()
-	a.toast, a.toastBad, a.toastAt = msg, bad, a.now
+	a.toast, a.toastBad, a.toastAt = singleLinePaste(msg), bad, a.now
 }

@@ -540,33 +540,41 @@ func (a *app) openQueueOverlay() tea.Cmd {
 		return nil
 	}
 	ov := &listOverlay{
-		kind:  ovQueuedPrompts,
-		title: "Queued prompts (" + sessionTitle(a.conv.session) + ")",
-		hint:  "Enter pop back to composer · Esc close",
+		kind:   ovQueuedPrompts,
+		hint:   "Enter pop back to composer · Esc close",
+		topics: topicSession,
+		refresh: func(a *app, o *listOverlay) {
+			o.items = nil
+			if a.conv == nil {
+				o.title = "Queued prompts"
+				return
+			}
+			o.title = "Queued prompts (" + sessionTitle(a.conv.session) + ")"
+			for i := len(a.conv.pending) - 1; i >= 0; i-- {
+				p := a.conv.pending[i]
+				first, _, more := strings.Cut(strings.TrimSpace(p.Text), "\n")
+				if more {
+					first += " …"
+				}
+				if first == "" && len(p.Media) > 0 {
+					first = "[attachment]"
+				}
+				val := "queued"
+				if p.DeliveryMode == wire.DeliveryModeSteer {
+					val = "steering"
+				}
+				rid := p.RequestID
+				o.items = append(o.items, listItem{
+					label: first,
+					value: val,
+					run: func(a *app) tea.Cmd {
+						a.closeOverlayID(o.id)
+						return a.popQueuedPrompt(rid)
+					},
+				})
+			}
+		},
 	}
-	for i := len(a.conv.pending) - 1; i >= 0; i-- {
-		p := a.conv.pending[i]
-		first, _, more := strings.Cut(strings.TrimSpace(p.Text), "\n")
-		if more {
-			first += " …"
-		}
-		if first == "" && len(p.Media) > 0 {
-			first = "[attachment]"
-		}
-		val := "queued"
-		if p.DeliveryMode == wire.DeliveryModeSteer {
-			val = "steering"
-		}
-		rid := p.RequestID
-		ov.items = append(ov.items, listItem{
-			label: first,
-			value: val,
-			run: func(a *app) tea.Cmd {
-				a.ov = nil
-				return a.popQueuedPrompt(rid)
-			},
-		})
-	}
-	a.ov = ov
+	a.openOverlay(ov)
 	return nil
 }

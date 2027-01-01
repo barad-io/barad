@@ -423,7 +423,7 @@ func TestLoadingIndicators(t *testing.T) {
 	if !strings.Contains(settingsView, "loading…") {
 		t.Fatalf("expected loading indicator in /settings while repos/env load:\n%s", settingsView)
 	}
-	a.ov = a.buildReposOverlay(a.conv.session)
+	a.openOverlay(a.newReposOverlay(a.conv.id))
 	settingsRepoView := ansi.Strip(a.View().Content)
 	if !strings.Contains(settingsRepoView, "Loading GitHub repositories…") {
 		t.Fatalf("expected repo loading indicator in /settings -> Git repositories:\n%s", settingsRepoView)
@@ -1965,11 +1965,13 @@ func TestCodexWebSearchAndFullFSFilesOverlay(t *testing.T) {
 	defer fake.Srv.Close()
 	c := fake.SignIn(t, t.TempDir())
 	a := newApp(c, Options{})
-	ovWS := a.buildFilesOverlay("ses_checkout", "/workspace", []wire.FileEntry{{Name: "notes.txt", Type: "file", Size: 18}})
+	ovWS := &listOverlay{kind: ovFiles}
+	a.populateFilesOverlay(ovWS, "ses_checkout", "/workspace", []wire.FileEntry{{Name: "notes.txt", Type: "file", Size: 18}})
 	if len(ovWS.items) < 2 || ovWS.items[0].label != "../" || ovWS.items[0].value != "/" {
 		t.Fatalf("expected ../ -> / at /workspace, got %+v", ovWS.items)
 	}
-	ovRoot := a.buildFilesOverlay("ses_checkout", "/", []wire.FileEntry{{Name: "workspace", Type: "directory"}})
+	ovRoot := &listOverlay{kind: ovFiles}
+	a.populateFilesOverlay(ovRoot, "ses_checkout", "/", []wire.FileEntry{{Name: "workspace", Type: "directory"}})
 	if len(ovRoot.items) != 1 || ovRoot.items[0].label == "../" {
 		t.Fatalf("expected no ../ at /, got %+v", ovRoot.items)
 	}

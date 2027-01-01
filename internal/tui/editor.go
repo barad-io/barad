@@ -9,10 +9,11 @@ import (
 	"github.com/mattn/go-runewidth"
 )
 
-// Editor is a multi-line text field: the message box, filters and names.
+// Editor is a text field: the multi-line message box or single-line filters/names.
 type Editor struct {
-	Text []rune
-	Pos  int
+	Text       []rune
+	Pos        int
+	SingleLine bool
 }
 
 // Key applies a key press to a field width cells wide (up and down move by
@@ -22,7 +23,9 @@ func (e *Editor) Key(k tea.KeyPressMsg, width int) (submit bool) {
 	case "enter":
 		return strings.TrimSpace(string(e.Text)) != ""
 	case "shift+enter", "alt+enter", "ctrl+j":
-		e.Insert("\n")
+		if !e.SingleLine {
+			e.Insert("\n")
+		}
 	case "backspace":
 		if e.Pos > 0 {
 			e.Text = append(e.Text[:e.Pos-1], e.Text[e.Pos:]...)
@@ -127,7 +130,12 @@ func (e *Editor) vertical(dir, width int) {
 // Insert puts s at the cursor (typing, or a paste).
 func (e *Editor) Insert(s string) {
 	s = strings.ReplaceAll(s, "\r\n", "\n")
-	r := []rune(strings.ReplaceAll(s, "\r", "\n"))
+	s = strings.ReplaceAll(s, "\r", "\n")
+	if e.SingleLine {
+		s = strings.ReplaceAll(s, "\n", " ")
+		s = strings.ReplaceAll(s, "\t", " ")
+	}
+	r := []rune(s)
 	e.Text = append(e.Text[:e.Pos], append(r, e.Text[e.Pos:]...)...)
 	e.Pos += len(r)
 }
@@ -139,6 +147,10 @@ func (e *Editor) Reset()        { e.Text, e.Pos = nil, 0 }
 func (e *Editor) Set(s string) {
 	s = strings.ReplaceAll(s, "\r\n", "\n")
 	s = strings.ReplaceAll(s, "\r", "\n")
+	if e.SingleLine {
+		s = strings.ReplaceAll(s, "\n", " ")
+		s = strings.ReplaceAll(s, "\t", " ")
+	}
 	e.Text = []rune(s)
 	e.Pos = len(e.Text)
 }

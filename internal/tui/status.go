@@ -196,11 +196,11 @@ func (st *statusTracker) clear() tea.Cmd {
 }
 
 func sessionTitle(s wire.Session) string {
-	if n := strings.TrimSpace(s.Name); n != "" {
+	if n := sessionutil.CleanLabel(s.Name, 256); n != "" {
 		return n
 	}
 	if s.SessionID != "" {
-		return s.SessionID
+		return sessionutil.CleanLabel(s.SessionID, 128)
 	}
 	return "Untitled session"
 }

@@ -58,8 +58,8 @@ func TestScrollbackCoalescesBurstsWhileShrinking(t *testing.T) {
 		t.Fatalf("unexpected pending lines: %#v", sb.pending)
 	}
 
-	drainCmd := sb.onFlushPending(flushPendingMsg{gen: gen1}, false)
-	if drainCmd == nil || sb.phase != sbReady || len(sb.pending) != 0 {
-		t.Fatalf("expected drain on original gen=%d, phase=%v pending=%d", gen1, sb.phase, len(sb.pending))
+	shouldFlush, drainCmd := sb.onFlushPending(flushPendingMsg{gen: gen1}, false)
+	if !shouldFlush || drainCmd == nil || sb.phase != sbReady || len(sb.pending) != 0 {
+		t.Fatalf("expected drain on original gen=%d, shouldFlush=%v phase=%v pending=%d", gen1, shouldFlush, sb.phase, len(sb.pending))
 	}
 }

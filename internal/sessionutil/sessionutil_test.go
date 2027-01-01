@@ -69,3 +69,18 @@ func TestValidateAttachmentsTotalCap(t *testing.T) {
 		t.Fatalf("ValidateAttachments valid = %v", err)
 	}
 }
+
+func TestCleanLabelAndSanitizeInput(t *testing.T) {
+	if got := CleanLabel("   \t\n\x1b", 64); got != "" {
+		t.Fatalf("CleanLabel(blank) = %q, want empty", got)
+	}
+	if got := SanitizeInput("", 64); got != "" {
+		t.Fatalf("SanitizeInput(empty) = %q, want empty", got)
+	}
+	if got := SanitizeInput("my box ", 64); got != "my box " {
+		t.Fatalf("SanitizeInput trailing space = %q, want %q", got, "my box ")
+	}
+	if got := SanitizeInput("a\x1bb\nc", 64); got != "ab c" {
+		t.Fatalf("SanitizeInput controls = %q, want %q", got, "ab c")
+	}
+}

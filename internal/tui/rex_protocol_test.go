@@ -270,8 +270,8 @@ func TestSingleSessionModeBehavior(t *testing.T) {
 		t.Fatalf("renamed = %v, want [Checkout v2]", renamed)
 	}
 
-	// Archiving/deleting (doneMsg{detach: true}) exits cleanly without opening pickerOverlay.
-	_, detachCmd := a.Update(doneMsg{detach: true})
+	// Archiving/deleting (doneMsg{detachSessionID: ...}) exits cleanly without opening pickerOverlay.
+	_, detachCmd := a.Update(doneMsg{detachSessionID: a.conv.id})
 	if a.ov != nil {
 		t.Fatalf("expected no pickerOverlay on single-session detach, got %T", a.ov)
 	}

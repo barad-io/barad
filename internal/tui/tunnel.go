@@ -220,88 +220,87 @@ func (a *app) closeAllTunnels() {
 }
 
 func (a *app) openTunnelOverlay() tea.Cmd {
-	ov := a.buildTunnelOverlay()
-	a.ov = ov
+	a.openOverlay(a.newTunnelOverlay())
 	return nil
 }
 
 func (a *app) refreshTunnelOverlay() {
-	a.refreshListOverlay(ovTunnels, func(*listOverlay) *listOverlay {
-		return a.buildTunnelOverlay()
-	})
+	a.notifyOverlay(topicTunnels)
 }
 
-func (a *app) buildTunnelOverlay() *listOverlay {
-	var items []listItem
-	type row struct {
-		sid  string
-		name string
-		fwd  tunnel.Forward
-	}
-	var rows []row
-	for sid, at := range a.tunnels {
-		for _, f := range at.sess.Forwards() {
-			rows = append(rows, row{sid: sid, name: at.sessionName, fwd: f})
-		}
-	}
-	sort.Slice(rows, func(i, j int) bool {
-		if rows[i].fwd.LocalPort != rows[j].fwd.LocalPort {
-			return rows[i].fwd.LocalPort < rows[j].fwd.LocalPort
-		}
-		return rows[i].sid < rows[j].sid
-	})
-	for _, r := range rows {
-		r := r
-		val := fmt.Sprintf("vm:%d", r.fwd.RemotePort)
-		if r.fwd.ActiveConns > 0 {
-			val += fmt.Sprintf(" · %d active", r.fwd.ActiveConns)
-		}
-		if a.conv == nil || r.sid != a.conv.id {
-			val += " · " + r.name
-		}
-		val += " · Enter to stop"
-		items = append(items, listItem{
-			label: r.fwd.LocalAddr(),
-			value: val,
-			run: func(a *app) tea.Cmd {
-				return a.stopTunnelArgs([]string{strconv.Itoa(r.fwd.LocalPort)})
-			},
-		})
-	}
-	items = append(items, listItem{
-		label: "+ Forward port(s)…",
-		value: "3000 or 8080:3000",
-		run: func(a *app) tea.Cmd {
-			if ov, ok := a.ov.(*listOverlay); ok {
-				ov.input = &inputPrompt{
-					label: "Port(s) to forward (e.g. 3000 or 8080:3000 5173):",
-					submit: func(a *app, value string) tea.Cmd {
-						fields := strings.Fields(strings.TrimSpace(value))
-						if len(fields) == 0 {
-							return nil
-						}
-						return a.startTunnels(fields)
-					},
+func (a *app) newTunnelOverlay() *listOverlay {
+	return &listOverlay{
+		kind:   ovTunnels,
+		title:  "Tunnels",
+		hint:   "Enter select · /tunnel 3000 · /tunnel stop · Esc close",
+		topics: topicTunnels,
+		refresh: func(a *app, o *listOverlay) {
+			var items []listItem
+			type row struct {
+				sid  string
+				name string
+				fwd  tunnel.Forward
+			}
+			var rows []row
+			for sid, at := range a.tunnels {
+				for _, f := range at.sess.Forwards() {
+					rows = append(rows, row{sid: sid, name: at.sessionName, fwd: f})
 				}
 			}
-			return nil
+			sort.Slice(rows, func(i, j int) bool {
+				if rows[i].fwd.LocalPort != rows[j].fwd.LocalPort {
+					return rows[i].fwd.LocalPort < rows[j].fwd.LocalPort
+				}
+				return rows[i].sid < rows[j].sid
+			})
+			for _, r := range rows {
+				r := r
+				val := fmt.Sprintf("vm:%d", r.fwd.RemotePort)
+				if r.fwd.ActiveConns > 0 {
+					val += fmt.Sprintf(" · %d active", r.fwd.ActiveConns)
+				}
+				if a.conv == nil || r.sid != a.conv.id {
+					val += " · " + r.name
+				}
+				val += " · Enter to stop"
+				items = append(items, listItem{
+					label: r.fwd.LocalAddr(),
+					value: val,
+					run: func(a *app) tea.Cmd {
+						return a.stopTunnelArgs([]string{strconv.Itoa(r.fwd.LocalPort)})
+					},
+				})
+			}
+			items = append(items, listItem{
+				label: "+ Forward port(s)…",
+				value: "3000 or 8080:3000",
+				run: func(a *app) tea.Cmd {
+					o.input = &inputPrompt{
+						label:  "Port(s) to forward (e.g. 3000 or 8080:3000 5173):",
+						editor: Editor{SingleLine: true},
+						submit: func(a *app, value string) tea.Cmd {
+							fields := strings.Fields(strings.TrimSpace(value))
+							if len(fields) == 0 {
+								return nil
+							}
+							return a.startTunnels(fields)
+						},
+					}
+					return nil
+				},
+			})
+			if len(rows) > 0 {
+				items = append(items, listItem{
+					label:  "Stop all tunnels",
+					value:  fmt.Sprintf("%d active", len(rows)),
+					danger: true,
+					run: func(a *app) tea.Cmd {
+						return a.stopTunnelArgs([]string{"all"})
+					},
+				})
+			}
+			o.items = items
 		},
-	})
-	if len(rows) > 0 {
-		items = append(items, listItem{
-			label:  "Stop all tunnels",
-			value:  fmt.Sprintf("%d active", len(rows)),
-			danger: true,
-			run: func(a *app) tea.Cmd {
-				return a.stopTunnelArgs([]string{"all"})
-			},
-		})
-	}
-	return &listOverlay{
-		kind:  ovTunnels,
-		title: "Tunnels",
-		hint:  "Enter select · /tunnel 3000 · /tunnel stop · Esc close",
-		items: items,
 	}
 }
 

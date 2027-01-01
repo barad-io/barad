@@ -40,7 +40,9 @@ jobs:
               -ldflags "-s -w -X main.version=$VERSION" -o "dist/barad-$os-$arch$ext" ./cmd/barad
           done
           sed "s/__VERSION__/$VERSION/" install.sh > dist/install.sh
-          (cd dist && { printf '# version: %s\n' "$VERSION"; sha256sum -- *; } > SHA256SUMS)
+          sums=$(mktemp)
+          (cd dist && { printf '# version: %s\n' "$VERSION"; sha256sum -- *; } > "$sums")
+          mv "$sums" dist/SHA256SUMS
           cat dist/SHA256SUMS
       - name: Sign the checksums
         env:

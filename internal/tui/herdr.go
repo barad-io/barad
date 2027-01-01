@@ -219,6 +219,13 @@ func (r *herdrReporter) deliver(st herdrState) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 
+	r.mu.Lock()
+	prevAgent := r.reportedAgent
+	r.mu.Unlock()
+	if prevAgent != "" && prevAgent != st.agent {
+		_ = r.client.ReleaseAgent(ctx, r.paneID, prevAgent)
+	}
+
 	if err := r.client.ReportAgent(ctx, r.paneID, st.agent, st.state, st.sessionID, st.message, st.resumeArgs); err == nil {
 		r.mu.Lock()
 		r.reportedAgent = st.agent

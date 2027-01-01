@@ -180,15 +180,9 @@ func (p *transcriptPager) View(a *app, w, h int) string {
 	}
 	end := min(len(lines), p.scroll+bodyH)
 
-	// Header bar.
+	// Header bar (bounded to w so long session titles never wrap past 1 line).
 	s := a.conv.session
 	mark, mc := harnessMark(s.HarnessID())
-	headLeft := Line{
-		S("── ", Fg(BorderDefault)),
-		S(mark+" ", Fg(mc)),
-		S(sessionTitle(s), SText.Bold(true)),
-		S(" · "+harnessLabel(s.HarnessID())+"/"+a.displayModel(s), SMuted),
-	}
 	var headRight Line
 	if badge := a.otherSessionsBadge(w); len(badge) > 0 {
 		headRight = append(headRight, S(" ", SFaint))
@@ -201,6 +195,25 @@ func (p *transcriptPager) View(a *app, w, h int) string {
 		headRight = append(headRight, S(" "+Spinner[a.frame%len(Spinner)]+" "+bgTaskShort(s.ActiveBackgroundTasks)+" ", SAgent))
 	} else {
 		headRight = append(headRight, S(" Transcript ", SFaint))
+	}
+	meta := " · " + harnessLabel(s.HarnessID()) + "/" + a.displayModel(s)
+	maxLeft := max(12, w-headRight.Width()-2)
+	prefixW := ansi.StringWidth("── " + mark + " ")
+	titleBudget := max(8, maxLeft-prefixW)
+	titleStr := sessionTitle(s)
+	if ansi.StringWidth(titleStr)+ansi.StringWidth(meta) <= titleBudget {
+		// Both fit cleanly.
+	} else {
+		meta = ""
+		titleStr = ansi.Truncate(titleStr, titleBudget, "…")
+	}
+	headLeft := Line{
+		S("── ", Fg(BorderDefault)),
+		S(mark+" ", Fg(mc)),
+		S(titleStr, SText.Bold(true)),
+	}
+	if meta != "" {
+		headLeft = append(headLeft, S(meta, SMuted))
 	}
 	if pad := w - headLeft.Width() - headRight.Width(); pad > 1 {
 		headLeft = append(headLeft, S(" "+strings.Repeat("─", pad-1), Fg(BorderDefault)))

@@ -242,3 +242,48 @@ func TestHerdrHardeningBlocksShellAndFlagInjection(t *testing.T) {
 		t.Fatalf("Notify allowed leading dash or escape: %v", calls[0])
 	}
 }
+
+func TestPalettePasteAndRenameBlankAndTrailingSpace(t *testing.T) {
+	sess := wire.Session{SessionID: "ses_1", Name: ""}
+	m := paletteModel{
+		w:       80,
+		h:       24,
+		mode:    modeBrowse,
+		activeS: &sess,
+	}
+
+	// Whitespace-only paste must not inject "barad".
+	next, _ := m.Update(tea.PasteMsg{Content: "   \n\t"})
+	m = next.(paletteModel)
+	if m.query != "" {
+		t.Fatalf("whitespace paste mutated query to %q, want empty", m.query)
+	}
+
+	// Renaming an unnamed session must start blank, not "barad".
+	m.mode = modeRename
+	m.input = ""
+	view := m.View().Content
+	if strings.Contains(view, "barad") {
+		t.Fatalf("empty rename view rendered fallback 'barad': %q", view)
+	}
+
+	// Typing a trailing space must stay visible while editing.
+	m.input = "my box "
+	view = m.View().Content
+	if !strings.Contains(view, "my box ") {
+		t.Fatalf("rename view dropped trailing space: %q", view)
+	}
+
+	// Notify with control-only body must omit --body rather than sending "--body barad".
+	var calls [][]string
+	hc := NewClientWithRunner(func(_ context.Context, args ...string) ([]byte, error) {
+		calls = append(calls, slices.Clone(args))
+		return []byte(`{"result":{}}`), nil
+	})
+	if err := hc.Notify(context.Background(), "Done", "\x1b"); err != nil {
+		t.Fatalf("Notify: %v", err)
+	}
+	if len(calls) != 1 || slices.Contains(calls[0], "--body") || slices.Contains(calls[0], "barad") {
+		t.Fatalf("Notify with control-only body leaked --body/barad: %v", calls)
+	}
+}

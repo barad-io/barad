@@ -135,7 +135,7 @@ func (sb *scrollbackState) onAltExited(msg altExitedMsg, currentSID string) (sho
 	if len(sb.pending) > 0 {
 		if sb.lastViewLines <= 1 {
 			sb.phase = sbReady
-			return false, sb.drain()
+			return true, sb.drain()
 		}
 		return false, sb.startShrink()
 	}
@@ -176,12 +176,12 @@ func (sb *scrollbackState) queuePrint(lines []string) tea.Cmd {
 	return sb.startShrink()
 }
 
-func (sb *scrollbackState) onFlushPending(msg flushPendingMsg, inAlt bool) tea.Cmd {
+func (sb *scrollbackState) onFlushPending(msg flushPendingMsg, inAlt bool) (bool, tea.Cmd) {
 	if msg.gen != sb.gen || len(sb.pending) == 0 || inAlt || sb.phase != sbShrinking {
-		return nil
+		return false, nil
 	}
 	sb.phase = sbReady
-	return sb.drain()
+	return true, sb.drain()
 }
 
 func (sb *scrollbackState) drain() tea.Cmd {
