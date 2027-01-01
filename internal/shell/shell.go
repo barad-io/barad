@@ -323,11 +323,7 @@ done:
 	if recvErr != nil && !sawExit {
 		return 0, errors.New("the terminal disconnected")
 	}
-	// Fallback (e.g. simple mock relay that doesn't execute sh): print raw output.
-	if trimmed := strings.TrimSpace(raw); trimmed != "" {
-		_, _ = io.WriteString(out, trimmed+"\n")
-	}
-	return exitCode, nil
+	return 0, errors.New("the remote shell exited before running the command")
 }
 
 func shellQuote(s string) string {
@@ -373,7 +369,14 @@ func (c *Command) Run() error {
 		safeAgent := sessionutil.SanitizeLabel(agentID, "agent", 64)
 		loginCmd := strings.TrimSpace(c.LoginCommand)
 		if loginCmd == "" {
-			loginCmd = DefaultLoginCommand(agentID)
+			cat, err := c.Client.Agents(ctx)
+			if err != nil {
+				return fmt.Errorf("load harness catalog: %w", err)
+			}
+			loginCmd = ResolveLoginCommand(agentID, cat.Agents)
+			if loginCmd == "" {
+				return fmt.Errorf("no login command configured for harness %q", agentID)
+			}
 		}
 		fmt.Fprintf(c.out, "Signing in to %s for %s…\r\n\r\n", safeAgent, name)
 		if err := Wake(ctx, c.Client, c.Session, c.out); err != nil {
@@ -398,36 +401,14 @@ func (c *Command) Run() error {
 }
 
 // ResolveLoginCommand selects the login command for agentID from the live
-// catalog when available, falling back to DefaultLoginCommand.
+// server catalog, returning empty string if not present.
 func ResolveLoginCommand(agentID string, catalog []wire.AgentSpec) string {
 	for _, ag := range catalog {
 		if strings.EqualFold(ag.ID, agentID) && ag.LoginCommand != "" {
 			return ag.LoginCommand
 		}
 	}
-	return DefaultLoginCommand(agentID)
-}
-
-// DefaultLoginCommand returns the fallback native CLI login command for a v2 harness.
-func DefaultLoginCommand(agentID string) string {
-	switch strings.ToLower(strings.TrimSpace(agentID)) {
-	case "claude":
-		return "claude auth login"
-	case "codex":
-		return "codex login --device-auth"
-	case "grok":
-		return "grok login --device-code"
-	case "agy":
-		return "agy acp --login"
-	case "copilot":
-		return "copilot login --device-code"
-	case "opencode":
-		return "env -u DISPLAY -u WAYLAND_DISPLAY BROWSER=true opencode auth login --standalone"
-	case "muse":
-		return "env -u DISPLAY -u WAYLAND_DISPLAY BROWSER=true muse login"
-	default:
-		return "claude auth login"
-	}
+	return ""
 }
 
 // fromPerson reports whether terminal input holds something a person sent:

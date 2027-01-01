@@ -260,17 +260,6 @@ type paletteModel struct {
 }
 
 func newPaletteModel(sessions []wire.Session, projects []wire.Project, agents []wire.AgentSpec, openSIDs map[string]bool, active herdr.ActivePane, startNew bool) paletteModel {
-	if len(agents) == 0 {
-		agents = []wire.AgentSpec{
-			{ID: "claude", Label: "Claude Code"},
-			{ID: "codex", Label: "Codex"},
-			{ID: "grok", Label: "Grok Build"},
-			{ID: "agy", Label: "Antigravity"},
-			{ID: "copilot", Label: "GitHub Copilot"},
-			{ID: "opencode", Label: "OpenCode"},
-			{ID: "muse", Label: "Muse Code"},
-		}
-	}
 	projects = sessionutil.OpenProjects(projects)
 
 	activeSessions := make([]wire.Session, 0, len(sessions))
@@ -717,10 +706,11 @@ func runHerdrPalette(ctx context.Context, client *api.Client, hc *herdr.Client, 
 		return err
 	}
 	projects, _ := client.Projects(ctx)
-	var agents []wire.AgentSpec
-	if cat, err := client.Agents(ctx); err == nil && cat != nil {
-		agents = cat.Agents
+	cat, err := client.Agents(ctx)
+	if err != nil {
+		return err
 	}
+	agents := cat.Agents
 	snap, err := hc.Snapshot(ctx)
 	if err != nil {
 		return err

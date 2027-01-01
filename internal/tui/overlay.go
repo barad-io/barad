@@ -559,7 +559,7 @@ func (m *newSessionModal) projects(a *app) []wire.Project {
 
 func (m *newSessionModal) currentAgent(a *app) wire.AgentSpec {
 	if len(a.agents.data) == 0 {
-		return wire.AgentSpec{ID: "claude", Label: "Claude Code", DefaultModel: "default"}
+		return wire.AgentSpec{}
 	}
 	if m.agentIdx >= len(a.agents.data) {
 		m.agentIdx = 0
@@ -648,11 +648,11 @@ func (m *newSessionModal) syncEffortDefault(a *app, prefer wire.ReasoningEffort)
 }
 
 func (m *newSessionModal) rows(a *app) ([]newSessionField, []modalRow) {
+	if len(a.agents.data) == 0 {
+		return nil, nil
+	}
 	if !m.touched {
 		m.applyProjectDefaults(a)
-	}
-	if a.agents.loading && len(a.agents.data) == 0 {
-		return nil, nil
 	}
 	ps := m.projects(a)
 	projName := wire.DefaultProjectName
@@ -847,7 +847,9 @@ func (m *newSessionModal) View(a *app, w, h int) []string {
 	_, rows := m.rows(a)
 	var header []Line
 	if m.errMsg != "" {
-		header = []Line{{S("  ✕ "+singleLinePaste(m.errMsg), SDanger)}}
+		header = append(header, Line{S("  ✕ "+singleLinePaste(m.errMsg), SDanger)})
+	} else if len(a.agents.data) == 0 && !a.agents.loading && a.agents.err != "" {
+		header = append(header, Line{S("  ✕ Failed to load harnesses: "+singleLinePaste(a.agents.err), SDanger)})
 	}
 	status := m.busy
 	if status == "" && a.agents.loading && len(a.agents.data) == 0 {

@@ -306,9 +306,6 @@ func (a *app) renderQueuedBanner(w int) []Line {
 			first = fmt.Sprintf("[%d attachment(s)]", len(p.Media))
 		}
 		mode := p.DeliveryMode
-		if mode == "" && s.SupportsSteering && s.CurrentTurnID != "" && s.MachineStatus == wire.MachineStatusHydrated && !s.AuthRequired() {
-			mode = wire.DeliveryModeSteer
-		}
 		badge := "Queued · runs after current turn: "
 		badgeSt := SAgent
 		if s.AuthRequired() {

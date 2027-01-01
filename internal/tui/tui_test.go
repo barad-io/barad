@@ -792,17 +792,42 @@ func TestToolSummariesAndLiveTurnProgress(t *testing.T) {
 func TestCtrlDQuitsAndCtrlCDoesNotQuit(t *testing.T) {
 	a, _ := setupApp(t, Options{SessionQuery: "checkout"})
 
+	containsQuit := func(cmd tea.Cmd) bool {
+		var sawQuit bool
+		var walk func(tea.Cmd)
+		walk = func(c tea.Cmd) {
+			if c == nil {
+				return
+			}
+			m := c()
+			if _, ok := m.(tea.QuitMsg); ok {
+				sawQuit = true
+				return
+			}
+			rv := reflect.ValueOf(m)
+			if rv.IsValid() && rv.Kind() == reflect.Slice && rv.Type().Elem() == reflect.TypeOf((tea.Cmd)(nil)) {
+				for i := 0; i < rv.Len(); i++ {
+					if sub, ok := rv.Index(i).Interface().(tea.Cmd); ok {
+						walk(sub)
+					}
+				}
+			}
+		}
+		walk(cmd)
+		return sawQuit
+	}
+
 	// Ctrl+C clears composer input first, and on empty input flashes hint instead of quitting.
 	typeStr(a, "draft")
 	_, cmd := a.Update(press("ctrl+c"))
 	if a.comp.Value() != "" {
 		t.Fatalf("expected Ctrl+C to clear input, got %q", a.comp.Value())
 	}
-	if cmd != nil {
+	if containsQuit(cmd) {
 		t.Fatal("Ctrl+C on non-empty input must not return quit cmd")
 	}
 	_, cmd = a.Update(press("ctrl+c"))
-	if cmd != nil {
+	if containsQuit(cmd) {
 		t.Fatal("Ctrl+C on empty input must not quit barad")
 	}
 	if !strings.Contains(a.toast, "Ctrl+D") {
@@ -814,28 +839,7 @@ func TestCtrlDQuitsAndCtrlCDoesNotQuit(t *testing.T) {
 	if quitCmd == nil {
 		t.Fatal("expected Ctrl+D to return quit command")
 	}
-	var sawQuit bool
-	var walk func(tea.Cmd)
-	walk = func(c tea.Cmd) {
-		if c == nil {
-			return
-		}
-		m := c()
-		if _, ok := m.(tea.QuitMsg); ok {
-			sawQuit = true
-			return
-		}
-		rv := reflect.ValueOf(m)
-		if rv.IsValid() && rv.Kind() == reflect.Slice && rv.Type().Elem() == reflect.TypeOf((tea.Cmd)(nil)) {
-			for i := 0; i < rv.Len(); i++ {
-				if sub, ok := rv.Index(i).Interface().(tea.Cmd); ok {
-					walk(sub)
-				}
-			}
-		}
-	}
-	walk(quitCmd)
-	if !sawQuit {
+	if !containsQuit(quitCmd) {
 		t.Fatal("expected Ctrl+D command to emit tea.QuitMsg")
 	}
 }
@@ -1889,11 +1893,11 @@ func TestAdaptiveTickZeroStaleContent(t *testing.T) {
 	a.conv.pending = nil
 	a.conv.sending = nil
 
-	// 1. Completely idle online session drops to 60s idle heartbeat (zero idle CPU churn).
-	if got := a.desiredTickInterval(); got != idleTickEvery {
-		t.Fatalf("expected idleTickEvery (%v) when completely idle, got %v", idleTickEvery, got)
+	// 1. Completely idle online session stops ticking (zero idle wakeups on live WS).
+	if got := a.desiredTickInterval(); got != 0 {
+		t.Fatalf("expected 0 tick interval when completely idle, got %v", got)
 	}
-	a.tickInterval = idleTickEvery
+	a.tickInterval = 0
 
 	// 2. Open picker -> slow 5s tick so relative ago() timestamps stay fresh.
 	a.openModal(&pickerOverlay{})
@@ -1902,24 +1906,24 @@ func TestAdaptiveTickZeroStaleContent(t *testing.T) {
 	}
 	a.closeModals()
 
-	// 3. Another active session -> slow 5s tick for fallback list refresh.
+	// 3. Another active session stays at 0 (WS pushes updates; no fallback list poll).
 	a.sessions = append(a.sessions, wire.Session{SessionID: "ses_other", CurrentTurnID: "turn_other", MachineStatus: wire.MachineStatusHydrated})
-	if got := a.desiredTickInterval(); got != slowTickEvery {
-		t.Fatalf("expected slowTickEvery (%v) when another session is running, got %v", slowTickEvery, got)
+	if got := a.desiredTickInterval(); got != 0 {
+		t.Fatalf("expected 0 tick interval when another session is running on WS, got %v", got)
 	}
 	a.sessions = a.sessions[:len(a.sessions)-1]
 
-	// 4. Starting a turn immediately upgrades tickInterval from 60s -> 100ms via ensureTick().
+	// 4. Starting a turn immediately starts fastTickEvery (100ms) via ensureTick().
 	a.conv.session.CurrentTurnID = "turn_active"
 	if got := a.desiredTickInterval(); got != fastTickEvery {
 		t.Fatalf("expected fastTickEvery (%v) during active turn, got %v", fastTickEvery, got)
 	}
 	if cmd := a.ensureTick(); cmd == nil || a.tickInterval != fastTickEvery {
-		t.Fatalf("expected ensureTick to immediately upgrade to fastTickEvery, got interval=%v cmd=%v", a.tickInterval, cmd != nil)
+		t.Fatalf("expected ensureTick to immediately start fastTickEvery, got interval=%v cmd=%v", a.tickInterval, cmd != nil)
 	}
 	a.conv.session.CurrentTurnID = ""
 
-	// 5. Toast keeps fast tick alive until 5s expiry, then auto-clears and drops to idle.
+	// 5. Toast keeps fast tick alive until 5s expiry, then auto-clears and stops ticking.
 	a.flash("Saved", false)
 	if got := a.desiredTickInterval(); got != fastTickEvery {
 		t.Fatalf("expected fastTickEvery while toast active, got %v", got)
@@ -1928,8 +1932,8 @@ func TestAdaptiveTickZeroStaleContent(t *testing.T) {
 	if a.toast != "" {
 		t.Fatalf("expected expired toast to auto-clear, got %q", a.toast)
 	}
-	if got := a.desiredTickInterval(); got != idleTickEvery {
-		t.Fatalf("expected idleTickEvery after toast auto-clears, got %v", got)
+	if got := a.desiredTickInterval(); got != 0 {
+		t.Fatalf("expected 0 tick interval after toast auto-clears, got %v", got)
 	}
 }
 

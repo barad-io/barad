@@ -113,49 +113,21 @@ func Install(ctx context.Context, tag, exe string) error {
 		name += ".exe"
 	}
 	want := ""
-	installSum := ""
 	signedVersion := ""
 	for _, line := range strings.Split(string(sums), "\n") {
 		if v, ok := strings.CutPrefix(line, "# version: "); ok {
 			signedVersion = strings.TrimSpace(v)
 			continue
 		}
-		if sum, file, ok := strings.Cut(line, "  "); ok {
-			switch file {
-			case name:
-				want = sum
-			case "install.sh":
-				installSum = sum
-			}
+		if sum, file, ok := strings.Cut(line, "  "); ok && file == name {
+			want = sum
 		}
 	}
-	if signedVersion != "" {
-		if signedVersion != tag {
-			return fmt.Errorf("signed checksums are for %s, not %s", signedVersion, tag)
-		}
-	} else if installSum != "" {
-		// Legacy signed releases without a `# version:` header still bind the
-		// release tag cryptographically through install.sh's signed SHA-256.
-		script, err := fetch(ctx, base+"install.sh", 1<<20)
-		if err != nil {
-			return err
-		}
-		if got := sha256.Sum256(script); hex.EncodeToString(got[:]) != installSum {
-			return errors.New("install.sh does not match its signed checksum")
-		}
-		wantLine := fmt.Sprintf("VERSION=%q", tag)
-		matched := false
-		for _, line := range strings.Split(string(script), "\n") {
-			if strings.TrimSpace(line) == wantLine {
-				matched = true
-				break
-			}
-		}
-		if !matched {
-			return fmt.Errorf("signed release does not match version %s", tag)
-		}
-	} else {
+	if signedVersion == "" {
 		return fmt.Errorf("signed checksums do not identify release version %s", tag)
+	}
+	if signedVersion != tag {
+		return fmt.Errorf("signed checksums are for %s, not %s", signedVersion, tag)
 	}
 	if want == "" {
 		return fmt.Errorf("release %s has no build for %s/%s", tag, runtime.GOOS, runtime.GOARCH)

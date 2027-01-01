@@ -136,9 +136,6 @@ func runTUI(client *api.Client, opts tui.Options) error {
 			return err
 		}
 	}
-	if os.Getenv("BARAD_SINGLE_SESSION") == "1" && (opts.SessionQuery != "" || opts.Resume) {
-		opts.SingleSession = true
-	}
 	opts.Version = version
 	return tui.Run(client, opts)
 }

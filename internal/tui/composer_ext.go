@@ -21,22 +21,6 @@ func (a *app) resetHistory() {
 	a.histDraft = ""
 }
 
-func (a *app) recordSentPrompt(sessionID, text string) {
-	text = strings.TrimSpace(text)
-	if sessionID == "" || text == "" {
-		return
-	}
-	list := a.sentHistory[sessionID]
-	if len(list) > 0 && list[len(list)-1] == text {
-		return
-	}
-	list = append(list, text)
-	if len(list) > 100 {
-		list = list[len(list)-100:]
-	}
-	a.sentHistory[sessionID] = list
-}
-
 // promptHistory returns the current session's sent user prompts in chronological
 // order (oldest -> newest) with adjacent duplicates collapsed.
 func (a *app) promptHistory() []string {
@@ -59,8 +43,11 @@ func (a *app) promptHistory() []string {
 			push(a.conv.read[it.Sequence].text)
 		}
 	}
-	for _, s := range a.sentHistory[a.conv.id] {
-		push(s)
+	for _, p := range a.conv.pending {
+		push(p.Text)
+	}
+	for _, p := range a.conv.sending {
+		push(p.Text)
 	}
 	return out
 }

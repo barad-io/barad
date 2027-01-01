@@ -9,7 +9,6 @@ import (
 	"image/color"
 	"image/png"
 	"io"
-	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -102,10 +101,10 @@ func (f *API) seed() {
 			agentID = "grok"
 		}
 		authed := true
-		return &Session{S: wire.Session{SessionID: id, Name: name, ProviderResourceID: "prov_" + provider, Provider: wire.Provider(provider),
+		return &Session{S: wire.Session{SessionID: id, Name: name, Provider: wire.Provider(provider),
 			Agent: agentID, RuntimeVersion: wire.RuntimeVersionV2, Size: "l", AgentAuthenticated: &authed, AgentAuthMethod: "cli_login",
 			Model: mdl, ReasoningEffort: effort, SupportsReasoningEffort: effort != "", SupportedReasoningEfforts: []wire.ReasoningEffort{"low", "medium", "high"},
-			MachineStatus: machine, ContextWindowTokens: 200_000, AutoCompactTokenLimit: 160_000, ProjectID: "proj_acme", CreatedAt: created, UpdatedAt: created},
+			MachineStatus: machine, ContextWindowTokens: 200_000, ProjectID: "proj_acme", CreatedAt: created, UpdatedAt: created},
 			Turns: map[string]wire.Turn{}, Repos: []string{"acme/web"},
 			Files: map[string][]byte{"web/README.md": []byte("# Web\n\nThe storefront.\n"), "web/checkout/cart.go": []byte("package checkout\n"), "notes.txt": []byte("remember the milk\n")}}
 	}
@@ -160,7 +159,7 @@ func (f *API) seed() {
 
 	f.List = []*Session{checkout, sdk, guide, search, cron, other}
 	f.Projects = []wire.Project{
-		{ProjectID: "proj_acme", Name: "Acme", Agent: &wire.ProjectAgent{Agent: "claude", ProviderResourceID: "prov_claude", Model: "claude-opus-5", ReasoningEffort: "high", Size: "l"},
+		{ProjectID: "proj_acme", Name: "Acme", Agent: &wire.ProjectAgent{Agent: "claude", Model: "claude-opus-5", ReasoningEffort: "high", Size: "l"},
 			Repositories: []wire.ProjectRepository{{SourceID: "src_1", Repository: "acme/web"}}},
 		{ProjectID: "proj_ops", Name: "Ops"},
 	}
@@ -496,9 +495,6 @@ func (f *API) serve(w http.ResponseWriter, r *http.Request) {
 					},
 				},
 			},
-			Sizes: []wire.MachineSize{
-				{ID: "l", Label: "Standard (4 vCPU, 8 GiB RAM, 160 GiB disk)", Default: true},
-			},
 		})
 	case path == "/account/initialize":
 		reply(200, map[string]any{})
@@ -548,7 +544,7 @@ func (f *API) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		authed := true
 		fs := &Session{S: wire.Session{SessionID: id, Name: name, Agent: agentID, RuntimeVersion: wire.RuntimeVersionV2, Size: size,
-			AgentAuthenticated: &authed, ProviderResourceID: "prov_" + provider, Provider: wire.Provider(provider), Model: mdl,
+			AgentAuthenticated: &authed, Provider: wire.Provider(provider), Model: mdl,
 			ReasoningEffort: wire.ReasoningEffort(eff), FastMode: body["fast_mode"] == true,
 			SupportsReasoningEffort: eff != "", SupportedReasoningEfforts: []wire.ReasoningEffort{"low", "medium", "high"},
 			MachineStatus: wire.MachineStatusHydrating, ContextWindowTokens: 200_000,
@@ -876,20 +872,20 @@ func (f *API) socket(w http.ResponseWriter, r *http.Request) {
 func Usage() wire.UsageReport {
 	r := wire.UsageReport{}
 	for i := 0; i < 30; i++ {
-		cost := int64((0.12 + 0.2*hash(i, 7) + 0.08*math.Sin(float64(i)/3)) * 1e9)
-		m := wire.UsageMetrics{InputTokens: 2_000_000, CachedInputTokens: 1_200_000, ProcessedTokens: 2_400_000,
-			ActualCost: wire.CostMetrics{ProviderReportedNanodollars: cost}, APIEquivalentCost: wire.CostMetrics{ProviderReportedNanodollars: cost * 60}}
+		m := wire.UsageMetrics{InputTokens: 2_000_000, CachedInputTokens: 1_200_000, OutputTokens: 400_000, ProcessedTokens: 2_400_000}
 		r.Daily = append(r.Daily, wire.UsageDay{Date: Start.AddDate(0, 0, i-29).Format("2006-01-02"), Metrics: m})
 		r.Totals.InputTokens += m.InputTokens
 		r.Totals.CachedInputTokens += m.CachedInputTokens
+		r.Totals.OutputTokens += m.OutputTokens
 		r.Totals.ProcessedTokens += m.ProcessedTokens
-		r.Totals.ActualCost.ProviderReportedNanodollars += cost
-		r.Totals.APIEquivalentCost.ProviderReportedNanodollars += cost * 60
 	}
 	share := func(part float64) wire.UsageMetrics {
 		t := r.Totals
-		return wire.UsageMetrics{InputTokens: int64(float64(t.InputTokens) * part), ProcessedTokens: int64(float64(t.ProcessedTokens) * part),
-			ActualCost: wire.CostMetrics{ProviderReportedNanodollars: int64(float64(t.ActualCost.Nanodollars()) * part)}}
+		return wire.UsageMetrics{
+			InputTokens:     int64(float64(t.InputTokens) * part),
+			OutputTokens:    int64(float64(t.OutputTokens) * part),
+			ProcessedTokens: int64(float64(t.ProcessedTokens) * part),
+		}
 	}
 	r.Providers = []wire.UsageBucket{
 		{ProviderResourceID: "prov_claude", ProviderResourceName: "Claude Max", Provider: "claude", Metrics: share(0.7)},
@@ -944,7 +940,7 @@ func (f *API) Long(exchanges int) {
 	f.Mu.Lock()
 	defer f.Mu.Unlock()
 	at := Start.Add(-48 * time.Hour)
-	fs := &Session{S: wire.Session{SessionID: "ses_long", Name: "A long session", ProviderResourceID: "prov_claude", Provider: "claude", Model: "claude-opus-5",
+	fs := &Session{S: wire.Session{SessionID: "ses_long", Name: "A long session", Provider: "claude", Model: "claude-opus-5",
 		MachineStatus: wire.MachineStatusHydrated, ContextWindowTokens: 200_000, ProjectID: "proj_acme", CreatedAt: at, UpdatedAt: at},
 		Turns: map[string]wire.Turn{}}
 	output := strings.Repeat("ok  \tacme/pkg/something\t0.123s\n", 200)
@@ -961,11 +957,4 @@ func (f *API) Long(exchanges int) {
 		fs.Finish(t, wire.TurnStatusCompleted, nil, at)
 	}
 	f.List = append(f.List, fs)
-}
-
-// hash is a repeatable pseudo-random number in [0, 1) for x and y.
-func hash(x, y int) float64 {
-	h := uint32(x*374761393 + y*668265263)
-	h = (h ^ (h >> 13)) * 1274126177
-	return float64(h^(h>>16)) / float64(1<<32)
 }

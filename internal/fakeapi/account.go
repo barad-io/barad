@@ -272,8 +272,10 @@ func (f *API) servePipeTerminal(send func(byte, []byte) error, recv func() (byte
 				}
 				cmd := string(line)
 				if cmd == "exit" || strings.Contains(cmd, "; exit ") || strings.HasSuffix(cmd, "; exit") {
-					if strings.Contains(cmd, "__BARAD_BEGIN_") {
-						_ = send(termFrameOutput, []byte("\r\nfake-cmd-output\r\n"))
+					if _, after, ok := strings.Cut(cmd, "__BARAD_BEGIN_"); ok {
+						if tok, _, ok := strings.Cut(after, "__"); ok {
+							_ = send(termFrameOutput, fmt.Appendf(nil, "\r\n__BARAD_BEGIN_%s__\r\nfake-cmd-output\r\n__BARAD_END_%s__:0\r\n", tok, tok))
+						}
 					} else {
 						_ = send(termFrameOutput, []byte("\r\nlogout\r\n"))
 					}

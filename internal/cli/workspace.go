@@ -161,15 +161,19 @@ var loginAgentCommand = command{
 			return errors.New("harness login needs an interactive terminal")
 		}
 		agentID := s.HarnessID()
-		var catalog []wire.AgentSpec
-		if cat, err := c.api.Agents(c.ctx); err == nil {
-			catalog = cat.Agents
+		cat, err := c.api.Agents(c.ctx)
+		if err != nil {
+			return err
+		}
+		loginCmd := shell.ResolveLoginCommand(agentID, cat.Agents)
+		if loginCmd == "" {
+			return fmt.Errorf("no login command configured for harness %q", agentID)
 		}
 		cmd := &shell.Command{
 			Client:       c.api,
 			Session:      s,
 			AgentID:      agentID,
-			LoginCommand: shell.ResolveLoginCommand(agentID, catalog),
+			LoginCommand: loginCmd,
 		}
 		cmd.SetStdin(in)
 		cmd.SetStdout(c.out)

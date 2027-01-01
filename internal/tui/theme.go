@@ -97,23 +97,13 @@ func applyTheme(name string) {
 	SAccent, SAgent, SOk, SDanger, SWarn = Fg(Accent), Fg(Agent), Fg(Success), Fg(Danger), Fg(Warn)
 }
 
-// harnessLabel returns the human-readable name for a Barad v2 harness.
+// harnessLabel returns the display label for a canonical harness ID.
 func harnessLabel(id string) string {
-	switch strings.ToLower(strings.TrimSpace(id)) {
-	case "claude":
-		return "claude"
-	case "codex", "openai", "chatgpt":
-		return "codex"
-	case "grok", "xai":
-		return "grok"
-	case "agy", "antigravity":
-		return "agy"
-	default:
-		if id == "" {
-			return "agent"
-		}
-		return id
+	id = strings.ToLower(strings.TrimSpace(id))
+	if id == "" {
+		return "agent"
 	}
+	return id
 }
 
 // harnessMark returns a subtle glyph and colour for a harness.
@@ -121,11 +111,11 @@ func harnessMark(id string) (string, color.Color) {
 	switch strings.ToLower(strings.TrimSpace(id)) {
 	case "claude":
 		return "✻", MarkClaude
-	case "codex", "openai", "chatgpt":
+	case "codex":
 		return "❖", MarkCodex
-	case "grok", "xai":
+	case "grok":
 		return "◇", MarkGrok
-	case "agy", "antigravity":
+	case "agy":
 		return "✦", MarkAgy
 	default:
 		return "●", TextMuted
@@ -143,12 +133,6 @@ func attachMark(mediaType string) string {
 		return "▣ "
 	}
 	return "▤ "
-}
-
-// readAttachment reads a local file path (drag-dropped or referenced) as an
-// image or UTF-8 text attachment respecting Barad's upload limits.
-func readAttachment(p string) (attachment, error) {
-	return sessionutil.ReadAttachment(sessionutil.CleanPastedPath(p))
 }
 
 // clipboardImage reads a PNG image from the host clipboard without hanging.

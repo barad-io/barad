@@ -166,33 +166,23 @@ func TestInstallRefusesVersionRollbackReplay(t *testing.T) {
 		t.Fatalf("header rollback replay: err=%v, want version mismatch error", err)
 	}
 
-	// 2. Legacy release without `# version:` header binds version via signed install.sh.
+	// 2. Checksums missing a `# version:` header must be rejected.
 	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
 	der, _ := x509.MarshalPKIXPublicKey(pub)
 	prev := signingKey
 	signingKey = pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der})
 	t.Cleanup(func() { signingKey = prev })
 
-	bin := []byte("legacy barad")
+	bin := []byte("unsigned-version barad")
 	binSum := sha256.Sum256(bin)
-	script := []byte("#!/bin/sh\nVERSION=\"v1.2.3\"\n")
-	scriptSum := sha256.Sum256(script)
 	name := "barad-" + runtime.GOOS + "-" + runtime.GOARCH
 	if runtime.GOOS == "windows" {
 		name += ".exe"
 	}
-	legacySums := []byte(fmt.Sprintf("%s  install.sh\n%s  %s\n", hex.EncodeToString(scriptSum[:]), hex.EncodeToString(binSum[:]), name))
-	legacySig := base64.StdEncoding.EncodeToString(ed25519.Sign(priv, legacySums)) + "\n"
-
-	// Replayed under v2.0.0 -> refused.
-	serve(t, &release{tag: "v2.0.0", binary: bin, sums: legacySums, installSh: script, sig: legacySig})
-	if err := Install(context.Background(), "v2.0.0", exe); err == nil {
-		t.Fatal("legacy rollback replay succeeded, want error")
-	}
-
-	// Served under its true tag v1.2.3 -> succeeds.
-	serve(t, &release{tag: "v1.2.3", binary: bin, sums: legacySums, installSh: script, sig: legacySig})
-	if err := Install(context.Background(), "v1.2.3", exe); err != nil {
-		t.Fatalf("valid legacy release failed: %v", err)
+	headerlessSums := []byte(fmt.Sprintf("%s  %s\n", hex.EncodeToString(binSum[:]), name))
+	headerlessSig := base64.StdEncoding.EncodeToString(ed25519.Sign(priv, headerlessSums)) + "\n"
+	serve(t, &release{tag: "v1.2.3", binary: bin, sums: headerlessSums, sig: headerlessSig})
+	if err := Install(context.Background(), "v1.2.3", exe); err == nil {
+		t.Fatal("headerless checksums succeeded, want error")
 	}
 }

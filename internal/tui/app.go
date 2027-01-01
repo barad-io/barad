@@ -70,17 +70,14 @@ type app struct {
 	lastActiveTurnID  string
 	cancelRequestedOn string
 
-	// Adaptive tick & fallback poll tracking (zero idle churn, zero stale UI).
+	// Adaptive tick tracking (zero idle wakeups when idle on live WS).
 	tickGen      uint64
 	tickInterval time.Duration
-	lastSyncPoll time.Time
-	lastListPoll time.Time
 
 	// Composer & modal stack (picker, panels, transcript pager).
 	comp        Editor
 	attach      []attachment
 	drafts      map[string]sessionDraft
-	sentHistory map[string][]string
 	histIdx     int
 	histDraft   string
 	compSel     int
@@ -138,7 +135,6 @@ func newApp(client *api.Client, opts Options) *app {
 		herdr:         newHerdrReporter(opts.SingleSession),
 		sb:            newScrollbackState(),
 		drafts:        map[string]sessionDraft{},
-		sentHistory:   map[string][]string{},
 		histIdx:       -1,
 	}
 	for sid, text := range a.prefs.Drafts {
@@ -373,11 +369,8 @@ type (
 )
 
 const (
-	fastTickEvery    = 100 * time.Millisecond // active spinners, live turns, background tasks, toasts
-	slowTickEvery    = 5 * time.Second        // other active sessions, pending queue, open picker ago(), offline
-	idleTickEvery    = 60 * time.Second       // low-power safety heartbeat when completely idle on live WS
-	syncPollInterval = 2500 * time.Millisecond
-	listPollInterval = 12500 * time.Millisecond
+	fastTickEvery = 100 * time.Millisecond // active spinners, live turns, background tasks, toasts
+	slowTickEvery = 5 * time.Second        // open picker relative ago() timestamps
 )
 
 func (a *app) needsFastTick() bool {
@@ -399,22 +392,8 @@ func (a *app) needsFastTick() bool {
 }
 
 func (a *app) needsSlowTick() bool {
-	if !a.online {
-		return true
-	}
-	if a.conv != nil && (a.conv.session.PendingTurn || len(a.conv.pending) > 0) {
-		return true
-	}
-	if _, isPicker := a.topModal().(*pickerOverlay); isPicker {
-		return true
-	}
-	for _, s := range a.sessions {
-		if (a.conv == nil || s.SessionID != a.conv.id) &&
-			(s.CurrentTurnID != "" || s.HasBackgroundTasks() || s.MachineStatus == wire.MachineStatusHydrating) {
-			return true
-		}
-	}
-	return false
+	_, isPicker := a.topModal().(*pickerOverlay)
+	return isPicker
 }
 
 func (a *app) desiredTickInterval() time.Duration {
@@ -424,25 +403,25 @@ func (a *app) desiredTickInterval() time.Duration {
 	case a.needsSlowTick():
 		return slowTickEvery
 	default:
-		return idleTickEvery
+		return 0
 	}
 }
 
 func (a *app) scheduleTick(d time.Duration) tea.Cmd {
 	a.tickGen++
 	a.tickInterval = d
+	if d <= 0 {
+		return nil
+	}
 	gen := a.tickGen
 	return tea.Tick(d, func(t time.Time) tea.Msg { return tickMsg{at: t, gen: gen} })
 }
 
-// ensureTick immediately upgrades a slow/idle timer whenever state transitions
-// into an active phase so spinners, toasts, and live turns never lag.
+// ensureTick immediately starts or upgrades a tick timer whenever state
+// transitions into an active phase so spinners, toasts, and live turns never lag.
 func (a *app) ensureTick() tea.Cmd {
-	if a.tickInterval == 0 {
-		return nil
-	}
 	want := a.desiredTickInterval()
-	if want < a.tickInterval {
+	if want > 0 && (a.tickInterval == 0 || want < a.tickInterval) {
 		return a.scheduleTick(want)
 	}
 	return nil
@@ -661,24 +640,7 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if a.needsFastTick() {
 			a.frame++
 		}
-		cmds := []tea.Cmd{a.scheduleTick(a.desiredTickInterval())}
-		if a.conv != nil && !a.conv.syncing && (a.lastSyncPoll.IsZero() || a.now.Sub(a.lastSyncPoll) >= syncPollInterval) {
-			s := a.conv.session
-			if s.CurrentTurnID != "" || s.HasBackgroundTasks() || s.MachineStatus == wire.MachineStatusHydrating || s.PendingTurn || len(a.conv.pending) > 0 || len(a.conv.sending) > 0 {
-				a.lastSyncPoll = a.now
-				cmds = append(cmds, a.syncConv(a.conv))
-			}
-		}
-		if !a.opts.SingleSession && a.listed && !a.listing && (a.lastListPoll.IsZero() || a.now.Sub(a.lastListPoll) >= listPollInterval) {
-			for _, s := range a.sessions {
-				if (a.conv == nil || s.SessionID != a.conv.id) && (s.CurrentTurnID != "" || s.HasBackgroundTasks() || s.MachineStatus == wire.MachineStatusHydrating) {
-					a.lastListPoll = a.now
-					cmds = append(cmds, a.list())
-					break
-				}
-			}
-		}
-		return a, tea.Batch(cmds...)
+		return a, a.scheduleTick(a.desiredTickInterval())
 
 	case sbSettleMsg:
 		if a.sb.onSettle(msg.gen, a.inAltScreen()) {
@@ -772,24 +734,13 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			for _, s := range msg.sessions {
 				if s.SessionID == a.conv.id {
 					s = wire.NewerSession(a.conv.session, s)
-					prevTurnID := a.conv.session.CurrentTurnID
-					prevTermID := a.conv.session.LatestTerminalTurnID
-					prevPending := a.conv.session.PendingTurn
-					prevBg := a.conv.session.ActiveBackgroundTasks
-					prevBgLabels := a.conv.session.BackgroundTasks
-					prevSteer := a.conv.session.SupportsSteering
-					if a.lastActiveTurnID != "" && s.CurrentTurnID == "" && s.LatestTerminalTurnID == a.lastActiveTurnID {
-						a.lastActiveTurnID = ""
-						if s.LatestTerminalTurnStatus == wire.TurnStatusCompleted {
-							a.status.markTurnCompleted(s.LatestTerminalTurnID)
-						}
-					}
+					prev := a.conv.session
 					a.conv.session = s
-					if s.CurrentTurnID != prevTurnID || s.LatestTerminalTurnID != prevTermID || s.PendingTurn != prevPending || s.ActiveBackgroundTasks != prevBg || !slices.Equal(s.BackgroundTasks, prevBgLabels) || s.SupportsSteering != prevSteer {
+					if s.Name != prev.Name || s.ProjectID != prev.ProjectID || s.MachineStatus != prev.MachineStatus ||
+						s.CurrentTurnID != prev.CurrentTurnID || s.LatestTerminalTurnID != prev.LatestTerminalTurnID ||
+						s.PendingTurn != prev.PendingTurn || s.ActiveBackgroundTasks != prev.ActiveBackgroundTasks ||
+						!slices.Equal(s.BackgroundTasks, prev.BackgroundTasks) || s.SupportsSteering != prev.SupportsSteering {
 						a.conv.changed()
-						if s.CurrentTurnID != prevTurnID || s.LatestTerminalTurnID != prevTermID || s.PendingTurn != prevPending || s.ActiveBackgroundTasks != prevBg {
-							cmds = append(cmds, a.syncConv(a.conv))
-						}
 					}
 					break
 				}
@@ -1750,7 +1701,6 @@ func (a *app) sendMessage() tea.Cmd {
 	c.changed()
 	a.comp.Reset()
 	a.resetHistory()
-	a.recordSentPrompt(c.id, text)
 	a.attach = nil
 	a.compSel = 0
 	id := c.id

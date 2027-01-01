@@ -1304,7 +1304,7 @@ func (m *usageModal) View(a *app, w, h int) []string {
 		t, r := m.workspace.Totals, m.report.Totals
 		header = []Line{
 			{S("  Compute:   ", SMuted), S(sessionutil.Money(t.ChargedUSDNanos), SText.Bold(true)), S(fmt.Sprintf("  (%dh %02dm · %d runs · %s balance)", t.BilledMinutes/60, t.BilledMinutes%60, t.Runs, bal), SFaint)},
-			{S("  Inference: ", SMuted), S(sessionutil.Tokens(r.ProcessedTokens)+" tokens", SText.Bold(true)), S(fmt.Sprintf("  (%s API equiv)", sessionutil.Money(r.APIEquivalentCost.Nanodollars())), SFaint)},
+			{S("  Inference: ", SMuted), S(sessionutil.Tokens(r.ProcessedTokens)+" tokens", SText.Bold(true))},
 		}
 		if m.tab == 0 {
 			header = append(header, Line{S("  By model (Tab for sessions):", SFaint)})
@@ -1314,7 +1314,7 @@ func (m *usageModal) View(a *app, w, h int) []string {
 				}
 				header = append(header, spread(
 					Line{S("    "+b.Model, SSec)},
-					Line{S(sessionutil.Tokens(b.Metrics.ProcessedTokens)+" tok · "+sessionutil.Money(b.Metrics.APIEquivalentCost.Nanodollars()), SFaint)}, w))
+					Line{S(sessionutil.Tokens(b.Metrics.ProcessedTokens)+" tok", SFaint)}, w))
 			}
 		} else {
 			header = append(header, Line{S("  By session (Tab for models):", SFaint)})

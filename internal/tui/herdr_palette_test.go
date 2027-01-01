@@ -21,7 +21,12 @@ func TestPaletteFilteringAndNewSessionWizard(t *testing.T) {
 		{ProjectID: "default", Name: "Default"},
 		{ProjectID: "proj-web", Name: "Web"},
 	}
-	m := newPaletteModel(sessions, projects, nil, map[string]bool{"session-a": true}, herdr.ActivePane{PaneID: "w1:p1", TabID: "w1:t1", SessionID: "session-a"}, false)
+	agents := []wire.AgentSpec{
+		{ID: "claude", Label: "Claude Code"},
+		{ID: "codex", Label: "Codex"},
+		{ID: "opencode", Label: "OpenCode"},
+	}
+	m := newPaletteModel(sessions, projects, agents, map[string]bool{"session-a": true}, herdr.ActivePane{PaneID: "w1:p1", TabID: "w1:t1", SessionID: "session-a"}, false)
 
 	// Auth-required active session pins Sign in first.
 	entries := m.entries()
@@ -37,7 +42,7 @@ func TestPaletteFilteringAndNewSessionWizard(t *testing.T) {
 	}
 
 	// Start in New Session wizard -> pick Web (down + enter) -> pick first agent (enter).
-	wiz := newPaletteModel(sessions, projects, nil, nil, herdr.ActivePane{}, true)
+	wiz := newPaletteModel(sessions, projects, agents, nil, herdr.ActivePane{}, true)
 	if wiz.mode != modeNewProject {
 		t.Fatalf("expected modeNewProject, got %v", wiz.mode)
 	}

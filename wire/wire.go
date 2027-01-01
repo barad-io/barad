@@ -51,11 +51,7 @@ const (
 	ItemKindContextCompaction ItemKind = "context_compaction"
 	ItemKindProviderOutput    ItemKind = "provider_output"
 
-	EventKindModelDelta EventKind = "model_delta"
-	EventKindStatus     EventKind = "status"
-
-	// CommandKindNewSession is the tool call that proposes a new session.
-	CommandKindNewSession = "new_session"
+	EventKindStatus EventKind = "status"
 
 	DefaultProjectID   = "default"
 	DefaultProjectName = "Default"
@@ -84,7 +80,6 @@ type TokenUsage struct {
 type Session struct {
 	SessionID                 string            `json:"session_id"`
 	Name                      string            `json:"name,omitempty"`
-	ProviderResourceID        string            `json:"provider_resource_id"`
 	Provider                  Provider          `json:"provider"`
 	Agent                     string            `json:"agent,omitempty"`
 	RuntimeVersion            int               `json:"runtime_version,omitempty"`
@@ -109,11 +104,9 @@ type Session struct {
 	ContextWindowTokens       int               `json:"context_window_tokens"`
 	SupportsReasoningEffort   bool              `json:"supports_reasoning_effort,omitempty"`
 	SupportedReasoningEfforts []ReasoningEffort `json:"supported_reasoning_efforts,omitempty"`
-	AutoCompactTokenLimit     int               `json:"auto_compact_token_limit"`
 	LatestProviderUsage       TokenUsage        `json:"latest_provider_usage"`
 	ProjectID                 string            `json:"project_id"`
 	ArchivedAt                time.Time         `json:"archived_at,omitzero"`
-	Origin                    *SessionOrigin    `json:"origin,omitempty"`
 	CreatedAt                 time.Time         `json:"created_at"`
 	UpdatedAt                 time.Time         `json:"updated_at"`
 }
@@ -176,12 +169,6 @@ func (s Session) HarnessID() string {
 	}
 }
 
-// SessionOrigin is the proposal a session was started from.
-type SessionOrigin struct {
-	SessionID string `json:"session_id"`
-	Sequence  int64  `json:"sequence"`
-}
-
 type ErrorInfo struct {
 	Code    string `json:"code"`
 	Message string `json:"message"`
@@ -241,36 +228,6 @@ type PresignedHTTPRequest struct {
 	Headers map[string]string `json:"headers,omitempty"`
 }
 
-type SessionProposalRepository struct {
-	Repository   string  `json:"repository"`
-	RequestedRef *string `json:"requested_ref"`
-}
-
-type SessionProposalVariable struct {
-	Name string `json:"name"`
-}
-
-type SessionProposal struct {
-	Title        string                      `json:"title"`
-	Reason       string                      `json:"reason"`
-	Prompt       string                      `json:"prompt"`
-	Repositories []SessionProposalRepository `json:"repositories"`
-	Environment  []SessionProposalVariable   `json:"environment"`
-}
-
-type SessionProposalDecision struct {
-	Sequence      int64     `json:"sequence"`
-	Status        string    `json:"status"`
-	DestinationID string    `json:"destination_id,omitempty"`
-	CreatedAt     time.Time `json:"created_at"`
-}
-
-type SessionProposalView struct {
-	Sequence int64                    `json:"sequence"`
-	Proposal SessionProposal          `json:"proposal"`
-	Decision *SessionProposalDecision `json:"decision,omitempty"`
-}
-
 type InboxMessage struct {
 	RequestID    string           `json:"request_id"`
 	Text         string           `json:"text"`
@@ -313,18 +270,11 @@ type EnvironmentMutation struct {
 	RemoveVariables  []string              `json:"remove_variables"`
 }
 
-// GitBranches are a repository's branches, and which is its default.
-type GitBranches struct {
-	DefaultBranch string   `json:"default_branch"`
-	Branches      []string `json:"branches"`
-}
-
 type ProjectAgent struct {
-	Agent              string          `json:"agent,omitempty"`
-	ProviderResourceID string          `json:"provider_resource_id,omitempty"`
-	Model              string          `json:"model"`
-	ReasoningEffort    ReasoningEffort `json:"reasoning_effort,omitempty"`
-	Size               string          `json:"size,omitempty"`
+	Agent           string          `json:"agent,omitempty"`
+	Model           string          `json:"model"`
+	ReasoningEffort ReasoningEffort `json:"reasoning_effort,omitempty"`
+	Size            string          `json:"size,omitempty"`
 }
 
 // AgentModelSpec describes one selectable model exposed by a harness driver.
@@ -347,17 +297,9 @@ type AgentSpec struct {
 	Models       []AgentModelSpec `json:"models"`
 }
 
-// MachineSize describes a selectable compute size returned by GET /agents.
-type MachineSize struct {
-	ID      string `json:"id"`
-	Label   string `json:"label"`
-	Default bool   `json:"default,omitempty"`
-}
-
 // AgentsResponse is the payload returned by GET /agents.
 type AgentsResponse struct {
-	Agents []AgentSpec   `json:"agents"`
-	Sizes  []MachineSize `json:"sizes"`
+	Agents []AgentSpec `json:"agents"`
 }
 
 // ContinueSessionResponse is the payload returned by POST /sessions/{id}/continue.
@@ -380,13 +322,6 @@ type Project struct {
 	ClosingAt    time.Time           `json:"closing_at,omitzero"`
 }
 
-type ModelCapabilities struct {
-	Model                   string            `json:"model"`
-	SupportsReasoningEffort bool              `json:"supports_reasoning_effort"`
-	ReasoningEfforts        []ReasoningEffort `json:"supported_reasoning_efforts"`
-	DefaultReasoningEffort  ReasoningEffort   `json:"reasoning_effort"`
-}
-
 // AccountResource is a provider connection or a Git source.
 type AccountResource struct {
 	ResourceID     string `json:"resource_id"`
@@ -397,12 +332,6 @@ type AccountResource struct {
 	AccountLogin   string `json:"account_login,omitempty"`
 	AccountURL     string `json:"account_url,omitempty"`
 	Deleting       bool   `json:"deleting,omitempty"`
-}
-
-// ProviderView is a provider connection as the API lists it.
-type ProviderView struct {
-	AccountResource
-	Ready bool `json:"ready"`
 }
 
 // UpdatesProtocolVersion is the update socket's protocol.
@@ -418,22 +347,11 @@ type DirtyMessage struct {
 
 // Usage.
 
-type CostMetrics struct {
-	ProviderReportedNanodollars  int64 `json:"provider_reported_nanodollars"`
-	CatalogCalculatedNanodollars int64 `json:"catalog_calculated_nanodollars"`
-}
-
-func (c CostMetrics) Nanodollars() int64 {
-	return c.ProviderReportedNanodollars + c.CatalogCalculatedNanodollars
-}
-
 type UsageMetrics struct {
-	InputTokens       int64       `json:"input_tokens"`
-	CachedInputTokens int64       `json:"cached_input_tokens"`
-	OutputTokens      int64       `json:"output_tokens"`
-	ProcessedTokens   int64       `json:"processed_tokens"`
-	ActualCost        CostMetrics `json:"actual_cost"`
-	APIEquivalentCost CostMetrics `json:"api_equivalent_cost"`
+	InputTokens       int64 `json:"input_tokens"`
+	CachedInputTokens int64 `json:"cached_input_tokens"`
+	OutputTokens      int64 `json:"output_tokens"`
+	ProcessedTokens   int64 `json:"processed_tokens"`
 }
 
 // UsageBucket is one provider connection's or one model's usage.

@@ -220,13 +220,9 @@ func describeAgent(a *wire.ProjectAgent) string {
 	if a == nil {
 		return "chosen per session"
 	}
-	head := a.Agent
-	if head == "" {
-		head = a.ProviderResourceID
-	}
 	var parts []string
-	if head != "" {
-		parts = append(parts, head)
+	if a.Agent != "" {
+		parts = append(parts, a.Agent)
 	}
 	if a.Model != "" {
 		parts = append(parts, a.Model)

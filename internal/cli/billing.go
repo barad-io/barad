@@ -208,9 +208,9 @@ var usageSummary = command{
 			return c.json(map[string]any{"days": days, "barad": ws, "inference": inf, "credits_usd_nanos": b.BalanceUSDNanos})
 		}
 		t, m := ws.Totals, inf.Totals
-		fmt.Fprintf(c.out, "The last %d days\n\nBARAD       %s of credits for %s of workspace time, %s  ·  %s left\nINFERENCE   %s tokens  ·  %s direct API cost  ·  %s at API prices (billed by your providers)\n",
+		fmt.Fprintf(c.out, "The last %d days\n\nBARAD       %s of credits for %s of workspace time, %s  ·  %s left\nINFERENCE   %s tokens (%s input · %s cached · %s output)\n",
 			days, sessionutil.Money(t.ChargedUSDNanos), minutes(t.BilledMinutes), count(int(t.Runs), "run"), sessionutil.Money(b.BalanceUSDNanos),
-			sessionutil.Tokens(m.ProcessedTokens), sessionutil.Money(m.ActualCost.Nanodollars()), sessionutil.Money(m.APIEquivalentCost.Nanodollars()))
+			sessionutil.Tokens(m.ProcessedTokens), sessionutil.Tokens(m.InputTokens), sessionutil.Tokens(m.CachedInputTokens), sessionutil.Tokens(m.OutputTokens))
 		fmt.Fprintln(c.out, "\nMore: barad usage sessions | providers | models | daily")
 		return nil
 	},
@@ -273,9 +273,9 @@ func usageBuckets(models bool) command {
 				if models {
 					name = b.Model
 				}
-				rows = append(rows, []string{name, sessionutil.Tokens(b.Metrics.ProcessedTokens), sessionutil.Money(b.Metrics.ActualCost.Nanodollars()), sessionutil.Money(b.Metrics.APIEquivalentCost.Nanodollars())})
+				rows = append(rows, []string{name, sessionutil.Tokens(b.Metrics.ProcessedTokens), sessionutil.Tokens(b.Metrics.InputTokens), sessionutil.Tokens(b.Metrics.OutputTokens)})
 			}
-			return c.table(list, []string{strings.ToUpper(what), "TOKENS", "DIRECT COST", "AT API PRICES"}, rows)
+			return c.table(list, []string{strings.ToUpper(what), "TOKENS", "INPUT", "OUTPUT"}, rows)
 		},
 	}
 }
@@ -313,8 +313,8 @@ var usageDaily = command{
 		for _, d := range ws.Daily {
 			m := byDay[d.Date]
 			out = append(out, day{d.Date, d.WorkspaceTime, m})
-			rows = append(rows, []string{d.Date, minutes(d.BilledMinutes), sessionutil.Money(d.ChargedUSDNanos), sessionutil.Tokens(m.ProcessedTokens), sessionutil.Money(m.ActualCost.Nanodollars())})
+			rows = append(rows, []string{d.Date, minutes(d.BilledMinutes), sessionutil.Money(d.ChargedUSDNanos), sessionutil.Tokens(m.ProcessedTokens)})
 		}
-		return c.table(out, []string{"DAY", "WORKSPACE TIME", "CREDITS", "TOKENS", "DIRECT COST"}, rows)
+		return c.table(out, []string{"DAY", "WORKSPACE TIME", "CREDITS", "TOKENS"}, rows)
 	},
 }

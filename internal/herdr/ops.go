@@ -101,27 +101,17 @@ func DetectActiveSession(snap Snapshot, envContextJSON, envPaneID, envTabID stri
 	return ActivePane{WorkspaceID: firstNonEmpty(pc.WorkspaceID, snap.FocusedWorkspaceID), TabID: tabID, PaneID: paneID}
 }
 
-// ExtractSessionID extracts a Barad session ID from an app.barad.io URL,
-// a barad:// URL, or a raw session ID/query.
+// ExtractSessionID extracts a Barad session ID from an app.barad.io URL or a
+// raw session ID/query.
 func ExtractSessionID(raw string) string {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return ""
 	}
 	if strings.Contains(s, "://") {
-		u, err := url.Parse(s)
-		if err == nil {
+		if u, err := url.Parse(s); err == nil {
 			if sid := strings.TrimSpace(u.Query().Get("session")); sid != "" {
 				return sid
-			}
-			if u.Scheme == "barad" {
-				parts := strings.Split(strings.Trim(u.Path, "/"), "/")
-				if u.Host != "" && u.Host != "sessions" {
-					return u.Host
-				}
-				if len(parts) > 0 && parts[0] != "" {
-					return parts[0]
-				}
 			}
 		}
 	}
