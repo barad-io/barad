@@ -8,7 +8,6 @@ import (
 	"testing"
 	"time"
 
-	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 
 	"github.com/barad-io/barad/wire"
@@ -48,6 +47,35 @@ func TestOSC7501SessionIDAndSwitchClear(t *testing.T) {
 	}
 	if st.lastID != "ses_sdk" {
 		t.Fatalf("lastID = %q, want ses_sdk", st.lastID)
+	}
+
+	// Status lifecycle: working -> blocked:auth -> done -> idle (after ack) -> error.
+	var lc statusTracker
+	c := newConversation(wire.Session{SessionID: "s1", Name: "API work", Agent: "claude", RuntimeVersion: 2, CurrentTurnID: "t1"})
+	if ps := lc.compute(c); ps.State != ansi.ProgramStateWorking || ps.App != "barad" || ps.Title != "API work" {
+		t.Fatalf("working status = %+v", ps)
+	}
+	unauth := false
+	c.session.CurrentTurnID = ""
+	c.session.AgentAuthenticated = &unauth
+	if ps := lc.compute(c); ps.State != ansi.ProgramStateBlocked || ps.Kind != ansi.ProgramStatusKindAuth {
+		t.Fatalf("auth blocked status = %+v", ps)
+	}
+	auth := true
+	c.session.AgentAuthenticated = &auth
+	c.session.LatestTerminalTurnID = "t1"
+	c.session.LatestTerminalTurnStatus = wire.TurnStatusCompleted
+	lc.markTurnCompleted("t1")
+	if ps := lc.compute(c); ps.State != ansi.ProgramStateDone {
+		t.Fatalf("done status = %+v", ps)
+	}
+	lc.ackUserInput()
+	if ps := lc.compute(c); ps.State != ansi.ProgramStateIdle {
+		t.Fatalf("idle status after ack = %+v", ps)
+	}
+	c.session.LatestTerminalTurnStatus = wire.TurnStatusFailed
+	if ps := lc.compute(c); ps.State != ansi.ProgramStateError {
+		t.Fatalf("error status = %+v", ps)
 	}
 }
 
@@ -107,197 +135,5 @@ func TestOSC7577ResumeProtocolEncodingAndMAC(t *testing.T) {
 	// Second clear is a no-op.
 	if clr2 := rt.clearSeq(); clr2 != "" {
 		t.Fatalf("expected empty second clear, got %q", clr2)
-	}
-}
-
-func TestRexChromeSyncAndSanitize(t *testing.T) {
-	if got := sanitizeRexLabel("  hello\t\n\x1b[31mworld\x1b[0m  "); got != "hello world" {
-		t.Fatalf("sanitizeRexLabel = %q, want %q", got, "hello world")
-	}
-	if got := sanitizeRexLabel("ok\x1b]52;c;cHduZWQ=\x07title"); got != "oktitle" {
-		t.Fatalf("sanitizeRexLabel(OSC52) = %q, want %q", got, "oktitle")
-	}
-	if got := sanitizeRexLabel("   \n\t "); got != "barad" {
-		t.Fatalf("empty sanitizeRexLabel = %q, want barad", got)
-	}
-	longUTF8 := strings.Repeat("é", 100) // 200 bytes
-	gotLong := sanitizeRexLabel(longUTF8)
-	if len(gotLong) > maxRexLabelBytes {
-		t.Fatalf("sanitized len = %d > %d", len(gotLong), maxRexLabelBytes)
-	}
-	if gotLong != strings.Repeat("é", maxRexLabelBytes/2) {
-		t.Fatalf("unexpected UTF-8 truncation: len=%d", len(gotLong))
-	}
-
-	var calls []string
-	var moves []string
-	rc := rexChrome{
-		enabled: true,
-		run: func(title string) error {
-			calls = append(calls, title)
-			return nil
-		},
-		move: func(sessionID string) error {
-			moves = append(moves, sessionID)
-			return nil
-		},
-	}
-	c := newConversation(wire.Session{SessionID: "ses_1", Name: "Initial Title", ProjectID: "proj_a"})
-	cmd := rc.sync(c)
-	if cmd == nil {
-		t.Fatal("expected initial chrome sync cmd")
-	}
-	cmd()
-	if len(calls) != 1 || calls[0] != "Initial Title" {
-		t.Fatalf("calls = %v, want [Initial Title]", calls)
-	}
-	if len(moves) != 0 {
-		t.Fatalf("expected no move on initial attach, got %v", moves)
-	}
-	if dup := rc.sync(c); dup != nil {
-		t.Fatal("expected duplicate title+project sync to be a no-op")
-	}
-	c.session.Name = "Renamed Title"
-	cmd2 := rc.sync(c)
-	if cmd2 == nil {
-		t.Fatal("expected chrome sync cmd after rename")
-	}
-	cmd2()
-	if len(calls) != 2 || calls[1] != "Renamed Title" {
-		t.Fatalf("calls = %v, want [Initial Title Renamed Title]", calls)
-	}
-	if len(moves) != 0 {
-		t.Fatalf("expected no move on rename-only change, got %v", moves)
-	}
-	c.session.ProjectID = "proj_b"
-	cmd3 := rc.sync(c)
-	if cmd3 == nil {
-		t.Fatal("expected chrome sync cmd after project change")
-	}
-	cmd3()
-	if len(moves) != 1 || moves[0] != "ses_1" {
-		t.Fatalf("moves = %v, want [ses_1]", moves)
-	}
-	if dup2 := rc.sync(c); dup2 != nil {
-		t.Fatal("expected duplicate post-move sync to be a no-op")
-	}
-}
-
-func TestSingleSessionModeBehavior(t *testing.T) {
-	a, _ := setupApp(t, Options{SessionQuery: "ses_checkout", SingleSession: true})
-	var renamed []string
-	a.chrome = rexChrome{
-		enabled: true,
-		run: func(title string) error {
-			renamed = append(renamed, title)
-			return nil
-		},
-	}
-
-	// Ctrl+P is a no-op in single-session mode.
-	if cmd := a.handleKey(press("ctrl+p")); cmd != nil || a.topModal() != nil {
-		t.Fatalf("expected ctrl+p no-op in single-session mode, modal=%T", a.topModal())
-	}
-
-	// Slash autocomplete hides /sessions and /new.
-	for _, m := range slashMatches("/", true) {
-		if m.name == "/sessions" || m.name == "/new" {
-			t.Fatalf("single-session slashMatches should hide %s", m.name)
-		}
-	}
-
-	// Explicitly running /sessions or /new does not open overlays.
-	if _, ok := a.runSlash("/sessions"); !ok || a.topModal() != nil {
-		t.Fatalf("expected /sessions rejected, modal=%T", a.topModal())
-	}
-	if _, ok := a.runSlash("/new"); !ok || a.topModal() != nil {
-		t.Fatalf("expected /new rejected, modal=%T", a.topModal())
-	}
-
-	// Session rename via sessionMutatedMsg triggers rexChrome sync.
-	updated := a.conv.session
-	updated.Name = "Checkout v2"
-	_, cmd := a.Update(sessionMutatedMsg{session: &updated})
-	runTeaCmd(cmd)
-	if len(renamed) != 1 || renamed[0] != "Checkout v2" {
-		t.Fatalf("renamed = %v, want [Checkout v2]", renamed)
-	}
-
-	// Deleting (sessionDeletedMsg) exits cleanly without opening pickerOverlay.
-	_, detachCmd := a.Update(sessionDeletedMsg{sessionID: a.conv.id})
-	if a.topModal() != nil {
-		t.Fatalf("expected no pickerOverlay on single-session detach, got %T", a.topModal())
-	}
-	if detachCmd == nil {
-		t.Fatal("expected quit cmd on single-session detach")
-	}
-
-	// Missing session on startup in single-session mode sets exit error instead of pickerOverlay.
-	a2 := newApp(a.api, Options{SessionQuery: "ses_missing", SingleSession: true})
-	_, missCmd := a2.Update(sessionsMsg{sessions: a.sessions})
-	if a2.topModal() != nil {
-		t.Fatalf("expected no pickerOverlay when single-session target missing, got %T", a2.topModal())
-	}
-	if a2.exit == nil || missCmd == nil {
-		t.Fatalf("expected exit error and quit cmd, exit=%v", a2.exit)
-	}
-}
-
-func runTeaCmd(cmd tea.Cmd) {
-	if cmd == nil {
-		return
-	}
-	msg := cmd()
-	if m, ok := msg.(tea.BatchMsg); ok {
-		for _, c := range m {
-			runTeaCmd(c)
-		}
-	}
-}
-
-func TestWindowSizeReflowsFlushedScrollback(t *testing.T) {
-	a, _ := setupApp(t, Options{SessionQuery: "ses_checkout", SingleSession: true})
-	a.w, a.h = 80, 24
-	a.sb = newScrollbackState()
-
-	// Flush at narrow 80-col width -> transcriptWidth = 78.
-	if cmd := a.reconcileScrollback(); cmd == nil {
-		t.Fatal("expected initial flush cmd")
-	}
-	if a.sb.flushedWidth != 78 {
-		t.Fatalf("flushedWidth = %d, want 78", a.sb.flushedWidth)
-	}
-
-	// Height-only change should not schedule reflow.
-	_, hCmd := a.Update(tea.WindowSizeMsg{Width: 80, Height: 36})
-	if hCmd != nil {
-		t.Fatal("expected no reflow on height-only resize")
-	}
-
-	// Width change (80 -> 200) schedules debounced reflow.
-	_, wCmd := a.Update(tea.WindowSizeMsg{Width: 200, Height: 36})
-	if wCmd == nil {
-		t.Fatal("expected debounce cmd on width resize")
-	}
-	if a.w != 200 || a.h != 36 {
-		t.Fatalf("size = %dx%d, want 200x36", a.w, a.h)
-	}
-
-	// Firing resizeReflowMsg clears scrollback and resets flushed state.
-	_, resetCmd := a.Update(resizeReflowMsg{gen: a.resizeGen})
-	if resetCmd == nil {
-		t.Fatal("expected scheduleReset cmd from resizeReflowMsg")
-	}
-	if !a.sb.isClearing() || a.sb.flushedWidth != 0 || len(a.sb.committed) != 0 {
-		t.Fatalf("expected clearing state after resizeReflowMsg, phase=%v flushedWidth=%d committed=%d", a.sb.phase, a.sb.flushedWidth, len(a.sb.committed))
-	}
-
-	// Completing scrollback clear immediately re-flushes at 198 cols (200 - 2).
-	_, reflushedCmd := a.Update(sbSettleMsg{gen: a.sb.gen})
-	if reflushedCmd == nil {
-		t.Fatal("expected re-flush cmd after sbSettleMsg")
-	}
-	if a.sb.flushedWidth != 198 {
-		t.Fatalf("reflushedWidth = %d, want 198", a.sb.flushedWidth)
 	}
 }

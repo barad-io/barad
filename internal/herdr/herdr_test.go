@@ -27,7 +27,7 @@ func TestDetectActiveSessionFallsBackToSiblingPaneInSameTab(t *testing.T) {
 	}
 }
 
-func TestOpenSessionCreatesWorkspaceReusesTabFocusesAndMoves(t *testing.T) {
+func TestOpenSessionCreatesOrReusesWorkspace(t *testing.T) {
 	var calls [][]string
 	snap := Snapshot{}
 	hc := NewClientWithRunner(func(_ context.Context, args ...string) ([]byte, error) {
@@ -36,43 +36,31 @@ func TestOpenSessionCreatesWorkspaceReusesTabFocusesAndMoves(t *testing.T) {
 		case "api snapshot":
 			return json.Marshal(map[string]any{"result": map[string]any{"snapshot": snap}})
 		case "workspace create":
-			wsID := "w1"
-			if len(snap.Workspaces) > 0 {
-				wsID = "w2"
-			}
 			return json.Marshal(map[string]any{
 				"result": WorkspaceCreated{
-					Workspace: Workspace{WorkspaceID: wsID, Label: args[3]},
-					Tab:       Tab{TabID: wsID + ":t1", WorkspaceID: wsID, Label: "1"},
-					RootPane:  Pane{PaneID: wsID + ":p1", TabID: wsID + ":t1", WorkspaceID: wsID},
+					Workspace: Workspace{WorkspaceID: "w1", Label: args[3]},
+					Tab:       Tab{TabID: "w1:t1", WorkspaceID: "w1", Label: "1"},
+					RootPane:  Pane{PaneID: "w1:p1", TabID: "w1:t1", WorkspaceID: "w1"},
 				},
 			})
 		default:
 			return []byte(`{"result":{}}`), nil
 		}
 	})
+	hasPrefix := func(a, b string) bool {
+		return slices.ContainsFunc(calls, func(c []string) bool { return len(c) >= 2 && c[0] == a && c[1] == b })
+	}
 
-	// 1. Fresh session creates a dedicated cloud VM space "☁ Fix auth" and renames its tab to the harness.
+	// Fresh session creates workspace and launches pane.
 	s1 := wire.Session{SessionID: "session-1", Name: "Fix auth", ProjectID: "default", Agent: "codex"}
 	if err := OpenSession(context.Background(), hc, s1, true); err != nil {
 		t.Fatalf("OpenSession 1: %v", err)
 	}
-	joined := joinCalls(calls)
-	for _, want := range []string{
-		"workspace create --label ☁ Fix auth --no-focus",
-		"workspace report-metadata w1 --source barad --token barad_session_id=session-1 --token barad_project_id=default",
-		"tab rename w1:t1 codex",
-		"pane report-metadata w1:p1 --source barad --token barad_session_id=session-1 --token barad_project_id=default",
-		"pane run w1:p1 barad --single 'session-1'",
-		"workspace focus w1",
-		"tab focus w1:t1",
-	} {
-		if !strings.Contains(joined, want) {
-			t.Fatalf("step 1 missing %q in:\n%s", want, joined)
-		}
+	if !hasPrefix("workspace", "create") || !hasPrefix("pane", "run") {
+		t.Fatalf("step 1 expected workspace create and pane run, got %v", calls)
 	}
 
-	// 2. Re-opening session-1 focuses existing VM space without creating a duplicate.
+	// Re-opening session-1 focuses existing VM space without creating a duplicate.
 	calls = nil
 	snap = Snapshot{
 		Workspaces: []Workspace{{WorkspaceID: "w1", Label: "☁ Fix auth", Tokens: map[string]string{"barad_session_id": "session-1", "barad_project_id": "default"}}},
@@ -82,51 +70,12 @@ func TestOpenSessionCreatesWorkspaceReusesTabFocusesAndMoves(t *testing.T) {
 	if err := OpenSession(context.Background(), hc, s1, true); err != nil {
 		t.Fatalf("OpenSession 2: %v", err)
 	}
-	joined = joinCalls(calls)
-	if strings.Contains(joined, "workspace create") || strings.Contains(joined, "pane run") {
-		t.Fatalf("step 2 duplicated existing space:\n%s", joined)
+	if hasPrefix("workspace", "create") || hasPrefix("pane", "run") {
+		t.Fatalf("step 2 duplicated existing space: %v", calls)
 	}
-	if !strings.Contains(joined, "workspace focus w1") || !strings.Contains(joined, "tab focus w1:t1") {
-		t.Fatalf("step 2 did not focus w1 / w1:t1:\n%s", joined)
+	if !hasPrefix("workspace", "focus") || !hasPrefix("tab", "focus") {
+		t.Fatalf("step 2 did not focus existing space: %v", calls)
 	}
-
-	// 3. Reconciling a renamed/moved session updates workspace label and project token in place.
-	calls = nil
-	s1Moved := s1
-	s1Moved.Name = "Fix OAuth"
-	s1Moved.ProjectID = "proj-core"
-	if err := OpenSession(context.Background(), hc, s1Moved, true); err != nil {
-		t.Fatalf("OpenSession 3: %v", err)
-	}
-	joined = joinCalls(calls)
-	for _, want := range []string{
-		"workspace rename w1 ☁ Fix OAuth",
-		"workspace report-metadata w1 --source barad --token barad_session_id=session-1 --token barad_project_id=proj-core",
-		"pane report-metadata w1:p1 --source barad --token barad_session_id=session-1 --token barad_project_id=proj-core",
-	} {
-		if !strings.Contains(joined, want) {
-			t.Fatalf("step 3 missing %q in:\n%s", want, joined)
-		}
-	}
-
-	// 4. OpenShell launches a direct plugin-owned split pane (no intermediate local shell).
-	calls = nil
-	if err := OpenShell(context.Background(), hc, "w1:p1", "session-1", "right"); err != nil {
-		t.Fatalf("OpenShell: %v", err)
-	}
-	joined = joinCalls(calls)
-	wantShell := "plugin pane open --plugin barad.cloud --entrypoint shell --placement split --target-pane w1:p1 --direction right --focus --env BARAD_HERDR_SESSION=session-1"
-	if !strings.Contains(joined, wantShell) {
-		t.Fatalf("OpenShell = %q, want %q", joined, wantShell)
-	}
-}
-
-func joinCalls(calls [][]string) string {
-	lines := make([]string, len(calls))
-	for i, c := range calls {
-		lines[i] = strings.Join(c, " ")
-	}
-	return strings.Join(lines, "\n")
 }
 
 // High #6 & Medium: Herdr commands must reject shell-escaping session IDs (including

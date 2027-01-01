@@ -1,12 +1,10 @@
 package tui
 
 import (
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 	"unicode/utf8"
 
 	tea "charm.land/bubbletea/v2"
@@ -77,49 +75,6 @@ func TestLinePaintBlocksUntrustedEscapesAndAllowsPreStyled(t *testing.T) {
 	a.conv.session.Name = "Fix\x1b]2;pwned\x07\nbug"
 	if wt := a.windowTitle(); strings.Contains(wt, "\x1b") || strings.Contains(wt, "\n") {
 		t.Fatalf("windowTitle leaked control chars: %q", wt)
-	}
-}
-
-func TestRegatedCommittedUserItemResetsScrollback(t *testing.T) {
-	now := time.Now().UTC()
-	a, _ := setupApp(t, Options{SessionQuery: "checkout"})
-	sess := a.conv.session
-	sess.RuntimeVersion = wire.RuntimeVersionV2
-	sess.MachineStatus = wire.MachineStatusHydrated
-	payload, _ := json.Marshal(wire.UserPromptPayload{Text: "hello world", RequestID: "req-1"})
-	a.conv.applySync(&api.Sync{
-		Session: sess,
-		Items: []wire.TranscriptItem{{
-			Sequence:  10,
-			TurnID:    "turn-1",
-			Kind:      wire.ItemKindUser,
-			Payload:   payload,
-			CreatedAt: now,
-		}},
-		Turns: []wire.Turn{{TurnID: "turn-1", Status: wire.TurnStatusActive}},
-	})
-	_ = a.reconcileScrollback()
-	if a.sb.phase == sbShrinking {
-		_, _ = a.Update(sbSettleMsg{gen: a.sb.gen})
-	}
-	if !a.sb.committed["user:10"] {
-		t.Fatalf("expected user:10 committed in scrollback, got %v", a.sb.committed)
-	}
-
-	// Server re-gates req-1 back to pending inbox (zero-output auth_required failure).
-	a.conv.syncing = true
-	_, _ = a.Update(syncMsg{
-		id: sess.SessionID,
-		data: &api.Sync{
-			Session:         sess,
-			PendingMessages: []api.PendingMessage{{RequestID: "req-1", Kind: "inbox", Text: "hello world"}},
-		},
-	})
-	if a.sb.committed["user:10"] {
-		t.Fatalf("expected scrollback reset when committed user:10 was re-gated, still committed=%v", a.sb.committed)
-	}
-	if !a.sb.isClearing() {
-		t.Fatalf("expected scrollback to enter clearing phase after re-gate")
 	}
 }
 

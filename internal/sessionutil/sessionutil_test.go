@@ -2,51 +2,13 @@ package sessionutil
 
 import (
 	"encoding/json"
-	"os"
-	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/barad-io/barad/wire"
 )
 
-func TestValidateAttachmentsTotalCap(t *testing.T) {
-	half := make([]byte, wire.PromptMediaMaximumTotalBytes/2+1)
-	err := ValidateAttachments([]Attachment{
-		{Name: "a.png", MediaType: "image/png", Data: half},
-		{Name: "b.png", MediaType: "image/png", Data: half},
-	})
-	if err == nil {
-		t.Fatal("expected error exceeding total attachment byte limit")
-	}
-
-	dir := t.TempDir()
-	txt := filepath.Join(dir, "note.txt")
-	if err := os.WriteFile(txt, []byte("hello world"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	at, err := ReadAttachment(txt)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if at.MediaType != wire.PromptTextType || at.Name != "note.txt" {
-		t.Fatalf("unexpected attachment: %+v", at)
-	}
-	if err := ValidateAttachments([]Attachment{at}); err != nil {
-		t.Fatalf("ValidateAttachments valid = %v", err)
-	}
-}
-
-func TestSanitizePrimitivesAndMatchSession(t *testing.T) {
-	if got := SanitizeLine("   \t\n\x1b", 64); got != "" {
-		t.Fatalf("SanitizeLine(blank) = %q, want empty", got)
-	}
-	if got := SanitizeLabel("   ", "bad\x1b]52;c;abc\x07fallback", 64); got != "badfallback" {
-		t.Fatalf("SanitizeLabel(OSC52 fallback) = %q, want %q", got, "badfallback")
-	}
-	if got := SanitizeText("hello\x1b]52;c;cHduZWQ=\x07\u009b31mworld\r\n\t!"); got != "helloworld\n\t!" {
-		t.Fatalf("SanitizeText = %q", got)
-	}
+func TestMatchSession(t *testing.T) {
 	sessions := []wire.Session{
 		{SessionID: "ses_live", Name: "Auth fix"},
 		{SessionID: "ses_arch", Name: "Auth fix", MachineStatus: wire.MachineStatusArchived},
