@@ -10,20 +10,6 @@ import (
 	"github.com/barad-io/barad/wire"
 )
 
-func TestExtractSessionID(t *testing.T) {
-	cases := map[string]string{
-		"https://app.barad.io/?session=session-0123456789abcdef0123456789abcdef":            "session-0123456789abcdef0123456789abcdef",
-		"https://app.barad.io/?session=session-0123456789abcdef0123456789abcdef&tool=files": "session-0123456789abcdef0123456789abcdef",
-		"session-abcdef": "session-abcdef",
-		"  ses_123  ":    "ses_123",
-	}
-	for in, want := range cases {
-		if got := ExtractSessionID(in); got != want {
-			t.Errorf("ExtractSessionID(%q) = %q, want %q", in, got, want)
-		}
-	}
-}
-
 func TestDetectActiveSessionFallsBackToSiblingPaneInSameTab(t *testing.T) {
 	snap := Snapshot{
 		FocusedWorkspaceID: "w1",

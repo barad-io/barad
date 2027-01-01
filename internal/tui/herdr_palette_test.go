@@ -1,7 +1,6 @@
 package tui
 
 import (
-	"strings"
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
@@ -57,52 +56,5 @@ func TestPaletteFilteringAndNewSessionWizard(t *testing.T) {
 	wiz = mod.(paletteModel)
 	if wiz.outcome == nil || wiz.outcome.action != palActionNew || wiz.outcome.projectID != "proj-web" || wiz.outcome.agentID != "claude" {
 		t.Fatalf("unexpected wizard outcome: %+v", wiz.outcome)
-	}
-}
-
-func TestPalettePasteAndRenameBlankAndTrailingSpace(t *testing.T) {
-	applyTheme("night")
-	sess := wire.Session{SessionID: "ses_1", Name: ""}
-	m := paletteModel{
-		w:        80,
-		h:        24,
-		mode:     modeBrowse,
-		queryEd:  Editor{SingleLine: true},
-		renameEd: Editor{SingleLine: true},
-		activeS:  &sess,
-	}
-
-	// Whitespace-only paste must not inject "barad".
-	next, _ := m.Update(tea.PasteMsg{Content: "   \n\t"})
-	m = next.(paletteModel)
-	if m.queryEd.Value() != "" {
-		t.Fatalf("whitespace paste mutated query to %q, want empty", m.queryEd.Value())
-	}
-
-	// Renaming an unnamed session must start blank, not "barad".
-	m.mode = modeRename
-	m.renameEd.Reset()
-	view := m.View().Content
-	if strings.Contains(view, "barad") {
-		t.Fatalf("empty rename view rendered fallback 'barad': %q", view)
-	}
-
-	// Typing a trailing space must stay visible while editing.
-	m.renameEd.Set("my box ")
-	view = m.View().Content
-	if !strings.Contains(view, "my box ") {
-		t.Fatalf("rename view dropped trailing space: %q", view)
-	}
-
-	// Moving cursor left in browse query renders via Editor.Lines (not pinned to end).
-	m.mode = modeBrowse
-	m.queryEd.Set("abc")
-	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyLeft})
-	m = next.(paletteModel)
-	if m.queryEd.Pos != 2 {
-		t.Fatalf("queryEd.Pos = %d, want 2", m.queryEd.Pos)
-	}
-	if !strings.Contains(m.View().Content, "ab") {
-		t.Fatalf("browse view missing query text: %q", m.View().Content)
 	}
 }

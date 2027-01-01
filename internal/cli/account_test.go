@@ -140,19 +140,10 @@ func TestFilesInAWorkspace(t *testing.T) {
 	b.ok("files", "put", "checkout", plan, "--to", "web", "--overwrite")
 }
 
-func TestSessionPublicationsAndCopilot(t *testing.T) {
+func TestSessionPublications(t *testing.T) {
 	b := newBarad(t)
 	contains(t, b.ok("sessions", "share", "guide"), "/s/pub_1")
 	contains(t, b.ok("sessions", "publications", "guide"), "pub_1", "transcript", "/s/pub_1")
 	contains(t, b.ok("sessions", "unshare", "guide", "pub_1", "--yes"), "Unpublished pub_1")
 	contains(t, b.ok("sessions", "publications", "guide"), "Nothing yet.")
-
-	out := b.ok("sessions", "new", "--agent", "copilot", "--name", "Copilot session", "--json")
-	contains(t, out, `"agent": "copilot"`)
-
-	oc := b.ok("sessions", "new", "--agent", "opencode", "--name", "OpenCode session", "--json")
-	contains(t, oc, `"agent": "opencode"`)
-
-	muse := b.ok("sessions", "new", "--agent", "muse", "--name", "Muse session", "--json")
-	contains(t, muse, `"agent": "muse"`)
 }

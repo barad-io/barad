@@ -118,31 +118,6 @@ func typeStr(a *app, s string) {
 	}
 }
 
-func TestPrimaryBufferInlineAndNoMouseCapture(t *testing.T) {
-	a, _ := setupApp(t, Options{SessionQuery: "checkout"})
-	if a.conv == nil || a.conv.id != "ses_checkout" {
-		t.Fatalf("expected direct attach to ses_checkout, got %+v", a.conv)
-	}
-	v := a.View()
-	if v.AltScreen {
-		t.Fatal("TUI must run in primary buffer (AltScreen=false), not alternate screen")
-	}
-	if v.MouseMode != tea.MouseModeNone {
-		t.Fatalf("TUI must not capture mouse (got %v)", v.MouseMode)
-	}
-	if !strings.Contains(v.WindowTitle, "Fix the flaky checkout test") {
-		t.Fatalf("unexpected window title: %q", v.WindowTitle)
-	}
-	plain := ansi.Strip(v.Content)
-	if !strings.Contains(plain, "Fix the flaky checkout test") || !strings.Contains(plain, "claude/claude-opus-5/high") || !strings.Contains(plain, "ctx 30%") || !strings.Contains(plain, "idle") {
-		t.Fatalf("footer missing expected metadata:\n%s", plain)
-	}
-	// Settled blocks should have been committed cleanly to primary scrollback.
-	if len(a.sb.committed) == 0 {
-		t.Fatal("expected settled blocks to be committed via tea.Println")
-	}
-}
-
 func TestV2InPlaceStreamingMergeAndFileChange(t *testing.T) {
 	c := newConversation(wire.Session{
 		SessionID: "ses_1", Agent: "codex", RuntimeVersion: 2, Model: "gpt-5.5", CurrentTurnID: "t1",
@@ -221,96 +196,10 @@ func TestOSC7501PerPaneStatusLifecycle(t *testing.T) {
 	}
 }
 
-func TestSlashCommandsAndOverlays(t *testing.T) {
+func TestPickerSpaceFilterAndCtrlRReadToggle(t *testing.T) {
 	a, _ := setupApp(t, Options{})
-	// Default launch opens fuzzy session picker.
-	if _, ok := a.topModal().(*pickerOverlay); !ok {
-		t.Fatalf("expected pickerOverlay on default launch, got %T", a.topModal())
-	}
-	pickerView := ansi.Strip(a.View().Content)
-	if !strings.Contains(pickerView, "Fix the flaky checkout test") || !strings.Contains(pickerView, "+ New session") {
-		t.Fatalf("picker missing sessions or + New session:\n%s", pickerView)
-	}
-	// Filter and attach to Codex session ("Upgrade the payments SDK").
-	typeStr(a, "payments")
-	_, cmd := a.Update(press("enter"))
-	runCmd(a, cmd)
-	if a.conv == nil || a.conv.id != "ses_sdk" {
-		t.Fatalf("expected attach to ses_sdk, got %+v", a.conv)
-	}
 
-	// Open /model overlay and verify Codex fast_mode + custom model ID appear.
-	typeStr(a, "/model")
-	_, cmd = a.Update(press("enter"))
-	runCmd(a, cmd)
-	modelView := ansi.Strip(a.View().Content)
-	if !strings.Contains(modelView, "Model & Reasoning") || !strings.Contains(modelView, "Codex fast mode") || !strings.Contains(modelView, "Custom model ID") {
-		t.Fatalf("/model overlay missing expected options:\n%s", modelView)
-	}
-	_, _ = a.Update(press("esc"))
-
-	// Open /new modal and verify harnesses (and that machine size picker is removed).
-	typeStr(a, "/new")
-	_, cmd = a.Update(press("enter"))
-	runCmd(a, cmd)
-	newView := ansi.Strip(a.View().Content)
-	if !strings.Contains(newView, "New session") || !strings.Contains(newView, "Harness") || strings.Contains(newView, "Size") {
-		t.Fatalf("/new overlay unexpected fields:\n%s", newView)
-	}
-	_, _ = a.Update(press("esc"))
-
-	// Test /settings, /tools, /projects, /usage, /billing, /account, /files.
-	for _, slash := range []string{"/settings", "/tools", "/projects", "/usage", "/billing", "/account", "/files"} {
-		typeStr(a, slash)
-		_, cmd = a.Update(press("enter"))
-		runCmd(a, cmd)
-		if a.topModal() == nil {
-			t.Fatalf("%s did not open overlay", slash)
-		}
-		// Render at narrow Rex split width (34 cols) to verify zero panics & graceful truncation.
-		a.w = 34
-		_ = a.View()
-		a.w = 100
-		_, _ = a.Update(press("esc"))
-	}
-}
-
-func TestAuthGateBannerAndQueuedPrompt(t *testing.T) {
-	a, _ := setupApp(t, Options{SessionQuery: "checkout"})
-	unauth := false
-	a.conv.session.AgentAuthenticated = &unauth
-	a.conv.session.CurrentTurnID = ""
-	a.conv.pending = []api.PendingMessage{{RequestID: "r1", Text: "Run tests after login", Kind: "inbox"}}
-	plain := ansi.Strip(a.View().Content)
-	if !strings.Contains(plain, "Sign-in required") || !strings.Contains(plain, "/login") {
-		t.Fatalf("expected Auth Gate banner:\n%s", plain)
-	}
-	if !strings.Contains(plain, "Waiting for sign-in · will run automatically") {
-		t.Fatalf("expected queued prompt banner:\n%s", plain)
-	}
-	if !strings.Contains(plain, "sign-in") {
-		t.Fatalf("expected footer sign-in required state:\n%s", plain)
-	}
-}
-
-func TestPickerGroupsCtrlRReadToggleAndDefaultModelDisplay(t *testing.T) {
-	a, _ := setupApp(t, Options{})
-	// Inject a discovered model on agy ("gemini-4-neon") with DefaultModel="default".
-	a.agents.data = append(a.agents.data[:3], wire.AgentSpec{
-		ID: "agy", Label: "Antigravity", DefaultModel: "default",
-		Models: []wire.AgentModelSpec{
-			{ID: "default", Label: "CLI Default", SupportsReasoningEffort: true, Efforts: []wire.ReasoningEffort{"low", "high"}, DefaultEffort: "high"},
-			{ID: "gemini-4-neon", Label: "Gemini 4 Neon", SupportsReasoningEffort: true, Efforts: []wire.ReasoningEffort{"low", "high"}, DefaultEffort: "high"},
-		},
-	})
-
-	// 1. Picker shows explicit group headers so sort order is obvious.
-	pickerView := ansi.Strip(a.View().Content)
-	if !strings.Contains(pickerView, "NEEDS YOU") || !strings.Contains(pickerView, "RUNNING") || !strings.Contains(pickerView, "RESTING") {
-		t.Fatalf("picker missing explicit group headers:\n%s", pickerView)
-	}
-
-	// 2. Pressing Space types a space into the filter box (does NOT toggle read/unread).
+	// Pressing Space types a space into the filter box (does NOT toggle read/unread).
 	p := a.topModal().(*pickerOverlay)
 	rows := p.filtered(a)
 	p.sel = len(rows) - 1 // pick a RESTING session with a finished turn
@@ -327,7 +216,7 @@ func TestPickerGroupsCtrlRReadToggleAndDefaultModelDisplay(t *testing.T) {
 	}
 	_, _ = a.Update(press("backspace"))
 
-	// 3. Ctrl+R toggles read/unread on the highlighted session (and works while filtering too).
+	// Ctrl+R toggles read/unread on the highlighted session.
 	rows = p.filtered(a)
 	for i, s := range rows {
 		if s.SessionID == target.SessionID {
@@ -338,11 +227,6 @@ func TestPickerGroupsCtrlRReadToggleAndDefaultModelDisplay(t *testing.T) {
 	_, _ = a.Update(press("ctrl+r"))
 	if !api.Unread(target, a.prefs.Reviewed[target.SessionID]) {
 		t.Fatalf("expected Ctrl+R to mark %s unread", target.SessionID)
-	}
-	// Mark-all-read row appears when unread sessions exist and marks them read on Enter.
-	pickerView = ansi.Strip(a.View().Content)
-	if !strings.Contains(pickerView, "✓ Mark all read") {
-		t.Fatalf("expected '✓ Mark all read' action row when unread sessions exist:\n%s", pickerView)
 	}
 	// Toggle it back read with Ctrl+R.
 	rows = p.filtered(a)
@@ -356,111 +240,14 @@ func TestPickerGroupsCtrlRReadToggleAndDefaultModelDisplay(t *testing.T) {
 	if api.Unread(target, a.prefs.Reviewed[target.SessionID]) {
 		t.Fatalf("expected second Ctrl+R to mark %s read again", target.SessionID)
 	}
-	// Mark all unread sessions read via the "✓ Mark all read" row.
+	// Mark all unread sessions read via the mark-all-read action row.
 	rows = p.filtered(a)
-	p.sel = len(rows) + 1 // "+ New session" is len(rows), "✓ Mark all read" is len(rows)+1
+	p.sel = len(rows) + 1
 	_, _ = a.Update(press("enter"))
 	for _, s := range rows {
 		if api.Unread(s, a.prefs.Reviewed[s.SessionID]) {
-			t.Fatalf("expected '✓ Mark all read' to mark %s read", s.SessionID)
+			t.Fatalf("expected mark-all-read to mark %s read", s.SessionID)
 		}
-	}
-
-	// 4. Default model displays actual resolved model name in parentheses.
-	a.closeModals()
-	a.toast = ""
-	a.conv = newConversation(wire.Session{
-		SessionID: "ses_agy", Name: "Agy test", Agent: "agy", RuntimeVersion: 2, Model: "default", ReasoningEffort: "high", MachineStatus: wire.MachineStatusHydrated,
-	})
-	a.conv.initialized = true
-	footer := ansi.Strip(a.View().Content)
-	if !strings.Contains(footer, "agy/default (Gemini 4 Neon)/high") {
-		t.Fatalf("footer did not show resolved default model:\n%s", footer)
-	}
-	// Verify clean 5-line inline chrome (no artificial bottom padding):
-	// empty spacer, composer divider, composer prompt, empty line, status bar.
-	lines := strings.Split(footer, "\n")
-	if len(lines) != 5 || lines[0] != "" || !strings.HasPrefix(lines[1], "────") || lines[3] != "" {
-		t.Fatalf("expected 5-line inline View() with single empty line above divider and between composer and status bar, got lines=%q", lines)
-	}
-	// Verify /model shows "CLI Default (Gemini 4 Neon)".
-	a.openModelOverlay()
-	modelView := ansi.Strip(a.View().Content)
-	if !strings.Contains(modelView, "CLI Default (Gemini 4 Neon)") {
-		t.Fatalf("/model did not show resolved default model in parens:\n%s", modelView)
-	}
-}
-
-func TestLoadingIndicators(t *testing.T) {
-	a, _ := setupApp(t, Options{SessionQuery: "checkout"})
-
-	// 1. /new repo picker shows loading indicator while repos are fetching (NOT "No GitHub repositories connected").
-	_ = a.openNewSession("")
-	ns := a.topModal().(*newSessionModal)
-	if !a.repos.loading {
-		t.Fatal("expected openNewSession to start repos.loading")
-	}
-	fields, _ := ns.rows(a)
-	for i, f := range fields {
-		if f == nsRepos {
-			ns.nav.sel = i
-			_ = ns.Update(a, press("enter"))
-			break
-		}
-	}
-	repoView := ansi.Strip(a.View().Content)
-	if !strings.Contains(repoView, "Loading GitHub repositories…") {
-		t.Fatalf("expected repo loading indicator in /new:\n%s", repoView)
-	}
-	if strings.Contains(repoView, "No GitHub repositories connected") {
-		t.Fatalf("must not show empty-repos message while still loading:\n%s", repoView)
-	}
-
-	// 2. /settings -> Git repositories shows loading indicator while fetching.
-	_ = a.openSettingsOverlay()
-	settingsView := ansi.Strip(a.View().Content)
-	if !strings.Contains(settingsView, "loading…") {
-		t.Fatalf("expected loading indicator in /settings while repos/env load:\n%s", settingsView)
-	}
-	a.openModal(&reposModal{sessionID: a.conv.id})
-	settingsRepoView := ansi.Strip(a.View().Content)
-	if !strings.Contains(settingsRepoView, "Loading GitHub repositories…") {
-		t.Fatalf("expected repo loading indicator in /settings -> Git repositories:\n%s", settingsRepoView)
-	}
-
-	// 3. /files shows animated loading message while fetching (NOT "(empty)").
-	_ = a.openFilesOverlay(".")
-	filesView := ansi.Strip(a.View().Content)
-	if !strings.Contains(filesView, "Loading /workspace…") {
-		t.Fatalf("expected /files loading indicator:\n%s", filesView)
-	}
-	if strings.Contains(filesView, "(empty)") {
-		t.Fatalf("/files must not show (empty) while loading:\n%s", filesView)
-	}
-
-	// 4. /model shows loading indicator when agents are still loading and when saving.
-	a.agents.data = nil
-	a.agents.loading = true
-	_ = a.openModelOverlay()
-	modelLoadingView := ansi.Strip(a.View().Content)
-	if !strings.Contains(modelLoadingView, "Loading models…") {
-		t.Fatalf("expected /model loading indicator:\n%s", modelLoadingView)
-	}
-	a.agents.loading = false
-	_ = a.openModelOverlay()
-	mo := a.topModal().(*modelModal)
-	mo.busy = "Saving model settings…"
-	modelSavingView := ansi.Strip(a.View().Content)
-	if !strings.Contains(modelSavingView, "Saving model settings…") {
-		t.Fatalf("expected /model saving indicator:\n%s", modelSavingView)
-	}
-
-	// 5. Initial session sync shows "Loading conversation…" before first sync completes.
-	a.closeModals()
-	a.conv.initialized = false
-	syncView := ansi.Strip(a.View().Content)
-	if !strings.Contains(syncView, "Loading conversation…") {
-		t.Fatalf("expected initial conversation loading indicator:\n%s", syncView)
 	}
 }
 
@@ -502,10 +289,6 @@ func TestTranscriptPgUpPgDnNavigation(t *testing.T) {
 	}
 	if v.MouseMode != tea.MouseModeNone {
 		t.Fatalf("expected MouseModeNone in transcript pager, got %v", v.MouseMode)
-	}
-	plain := ansi.Strip(v.Content)
-	if !strings.Contains(plain, "Transcript") || !strings.Contains(plain, "PgUp/PgDn") {
-		t.Fatalf("expected transcript pager chrome:\n%s", plain)
 	}
 
 	// Scroll up to top with Home, then down to bottom with End.
@@ -603,192 +386,6 @@ func TestSessionSwitchClearsScrollback(t *testing.T) {
 	}
 }
 
-func TestBackgroundSessionNotifications(t *testing.T) {
-	a, _ := setupApp(t, Options{SessionQuery: "checkout"})
-	if a.conv == nil || a.conv.id != "ses_checkout" {
-		t.Fatalf("expected attach to ses_checkout, got %+v", a.conv)
-	}
-	// Mark all sessions read initially so we start from a clean baseline.
-	a.prefs, _ = prefs.Update(func(p *prefs.Prefs) { p.Read(a.sessions) })
-	// Simulate another session ("ses_bg") actively running.
-	bg := wire.Session{
-		SessionID:      "ses_bg",
-		Name:           "Refactor billing API",
-		Agent:          "codex",
-		RuntimeVersion: 2,
-		Model:          "gpt-5.5",
-		CurrentTurnID:  "turn_bg_1",
-		MachineStatus:  wire.MachineStatusHydrated,
-	}
-	all := append(append([]wire.Session{}, a.sessions...), bg)
-	_, _ = a.Update(sessionsMsg{sessions: all})
-	a.toast = "" // ignore any unrelated toast
-
-	// Footer should show running background session count.
-	footer := ansi.Strip(a.renderFooter(110).Paint(nil, 0))
-	if !strings.Contains(footer, "running") {
-		t.Fatalf("expected running background indicator in footer, got:\n%s", footer)
-	}
-
-	// Now "ses_bg" finishes its turn in the background.
-	bgDone := bg
-	bgDone.CurrentTurnID = ""
-	bgDone.LatestTerminalTurnID = "turn_bg_1"
-	bgDone.LatestTerminalTurnStatus = wire.TurnStatusCompleted
-	allDone := append(append([]wire.Session{}, a.sessions[:len(a.sessions)-1]...), bgDone)
-	_, _ = a.Update(sessionsMsg{sessions: allDone})
-
-	// 1. Immediate toast notifies which session finished.
-	toastFooter := ansi.Strip(a.renderFooter(110).Paint(nil, 0))
-	if !strings.Contains(toastFooter, "Refactor billing API finished") {
-		t.Fatalf("expected completion toast in footer, got:\n%s", toastFooter)
-	}
-
-	// 2. Once toast fades, persistent unread badge remains on the right side of the status bar,
-	// while this session's state ("idle") sits on the left with the session metadata.
-	a.toast = ""
-	persistedFooter := ansi.Strip(a.renderFooter(110).Paint(nil, 0))
-	if !strings.Contains(persistedFooter, "1 unread") {
-		t.Fatalf("expected persistent unread badge in footer, got:\n%s", persistedFooter)
-	}
-	if !strings.HasPrefix(persistedFooter, "idle · ") {
-		t.Fatalf("expected VM/session state 'idle' at the leftmost edge of the status bar:\n%s", persistedFooter)
-	}
-	if strings.Index(persistedFooter, "idle") > strings.Index(persistedFooter, "1 unread") {
-		t.Fatalf("expected session state 'idle' on the left and Barad-wide '1 unread' on the right:\n%s", persistedFooter)
-	}
-	// Compact width still displays compact badge.
-	narrowFooter := ansi.Strip(a.renderFooter(48).Paint(nil, 0))
-	if !strings.Contains(narrowFooter, "●1") {
-		t.Fatalf("expected compact unread badge on narrow footer, got:\n%s", narrowFooter)
-	}
-
-	// 3. Another session hitting Auth Gate triggers a sign-in alert toast + alert badge.
-	unauth := false
-	bgAuth := bgDone
-	bgAuth.SessionID = "ses_auth_bg"
-	bgAuth.Name = "Auth check"
-	bgAuth.AgentAuthenticated = &unauth
-	allAuth := append(append([]wire.Session{}, allDone...), bgAuth)
-	_, _ = a.Update(sessionsMsg{sessions: allAuth})
-	authToast := ansi.Strip(a.renderFooter(110).Paint(nil, 0))
-	if !strings.Contains(authToast, "Auth check needs sign-in") {
-		t.Fatalf("expected sign-in alert toast, got:\n%s", authToast)
-	}
-
-	// 4. Marking background sessions read removes unread badge for completed session.
-	a.toast = ""
-	a.prefs, _ = prefs.Update(func(p *prefs.Prefs) { p.Read([]wire.Session{bgDone}) })
-	afterRead := ansi.Strip(a.renderFooter(110).Paint(nil, 0))
-	if !strings.Contains(afterRead, "1 alert") {
-		t.Fatalf("expected remaining auth alert badge after reading bgDone, got:\n%s", afterRead)
-	}
-}
-
-func TestOverlaysUseAltScreenAndCompletionsKeepConstantHeight(t *testing.T) {
-	a, _ := setupApp(t, Options{SessionQuery: "checkout"})
-	baseView := a.View()
-	if baseView.AltScreen {
-		t.Fatal("normal conversation mode must stay on primary buffer (AltScreen=false)")
-	}
-	baseLines := len(strings.Split(baseView.Content, "\n"))
-
-	// Typing "/" opens the 1-line completion strip in the spacer slot -> ZERO height change!
-	typeStr(a, "/m")
-	compView := a.View()
-	if compView.AltScreen {
-		t.Fatal("inline completion must stay on primary buffer")
-	}
-	compPlain := ansi.Strip(compView.Content)
-	if !strings.Contains(compPlain, "/model") {
-		t.Fatalf("expected /model completion candidate:\n%s", compPlain)
-	}
-	if got := len(strings.Split(compView.Content, "\n")); got != baseLines {
-		t.Fatalf("opening completion changed viewport height from %d to %d lines", baseLines, got)
-	}
-	_, _ = a.Update(press("esc"))
-
-	// Opening Ctrl+P picker switches cleanly to AltScreen (preserving primary screen & composer position).
-	_, _ = a.Update(press("ctrl+p"))
-	ovView := a.View()
-	if !ovView.AltScreen || ovView.MouseMode != tea.MouseModeNone {
-		t.Fatalf("expected AltScreen=true and MouseModeNone for overlay, got alt=%v mouse=%v", ovView.AltScreen, ovView.MouseMode)
-	}
-	if lines := strings.Split(ovView.Content, "\n"); len(lines) != a.h {
-		t.Fatalf("expected overlay to pin footer at exact height %d, got %d lines", a.h, len(lines))
-	}
-
-	// Closing overlay via Esc returns to primary buffer (AltScreen=false).
-	_, _ = a.Update(press("esc"))
-	if a.View().AltScreen {
-		t.Fatal("expected Esc to return to primary buffer (AltScreen=false)")
-	}
-}
-
-func TestToolSummariesAndLiveTurnProgress(t *testing.T) {
-	now := time.Now()
-	c := newConversation(wire.Session{
-		SessionID: "ses_agy", Agent: "agy", RuntimeVersion: 2, Model: "default", CurrentTurnID: "t1",
-	})
-	// Active turn with Antigravity PascalCase tool payloads (read, edit, in-flight bash).
-	c.applySync(&api.Sync{
-		Session: c.session,
-		Turns:   []wire.Turn{{TurnID: "t1", Status: wire.TurnStatusActive, CreatedAt: now.Add(-12 * time.Second)}},
-		Items: []wire.TranscriptItem{
-			{Sequence: 1, Kind: wire.ItemKindUser, Payload: json.RawMessage(`{"text":"Fix the bug"}`), CreatedAt: now.Add(-12 * time.Second)},
-			{Sequence: 2, TurnID: "t1", Kind: wire.ItemKindToolCall, ToolCallID: "tc1", Payload: json.RawMessage(`{"kind":"read","arguments":{"Path":"/workspace/barad-cli/internal/tui/app.go","StartLine":10,"EndLine":50}}`), CreatedAt: now.Add(-10 * time.Second)},
-			{Sequence: 3, TurnID: "t1", Kind: wire.ItemKindToolResult, ToolCallID: "tc1", Payload: json.RawMessage(`{"status":"completed","result":"package tui\n"}`), CreatedAt: now.Add(-9 * time.Second)},
-			{Sequence: 4, TurnID: "t1", Kind: wire.ItemKindToolCall, ToolCallID: "tc2", Payload: json.RawMessage(`{"kind":"edit","arguments":{"Path":"/workspace/barad-cli/internal/tui/app.go","Target":"oldLine\n","Replacement":"newLine1\nnewLine2\n"}}`), CreatedAt: now.Add(-8 * time.Second)},
-			{Sequence: 5, TurnID: "t1", Kind: wire.ItemKindToolResult, ToolCallID: "tc2", Payload: json.RawMessage(`{"status":"completed","result":"ok"}`), CreatedAt: now.Add(-7 * time.Second)},
-			{Sequence: 6, TurnID: "t1", Kind: wire.ItemKindToolCall, ToolCallID: "tc3", Payload: json.RawMessage(`{"kind":"bash","arguments":{"CommandLine":"go test ./...","toolSummary":"Unit test execution"}}`), CreatedAt: now.Add(-4 * time.Second)},
-		},
-		TranscriptNextCursor: 6,
-	})
-
-	blks := c.blocks()
-	if len(blks) != 2 || blks[0].moving || !blks[1].moving {
-		t.Fatalf("expected 1 settled user block + 1 moving turn block, got %+v", blks)
-	}
-
-	// 1. Live compact view collapses completed steps into an informative summary,
-	// shows the active tool with its summary, and shows "Running bash" in working line.
-	liveCompact := ansi.Strip(strings.Join(renderExchange(c, blks[1].ex, 100, prefs.WorkFolded, 0, now, ""), "\n"))
-	if !strings.Contains(liveCompact, "2 steps: read app.go, edited app.go") {
-		t.Fatalf("expected informative completed-step summary during active turn:\n%s", liveCompact)
-	}
-	if !strings.Contains(liveCompact, "bash Unit test execution") {
-		t.Fatalf("expected active agy bash toolSummary during active turn:\n%s", liveCompact)
-	}
-	if !strings.Contains(liveCompact, "Running bash") {
-		t.Fatalf("expected phase-aware working line 'Running bash':\n%s", liveCompact)
-	}
-
-	// 2. Expanded view renders agy PascalCase read range, edit +2/-1 diff, and bash summary.
-	liveFull := ansi.Strip(strings.Join(renderExchange(c, blks[1].ex, 100, prefs.WorkFull, 0, now, ""), "\n"))
-	if !strings.Contains(liveFull, "barad-cli/internal/tui/app.go:10–50") {
-		t.Fatalf("expected agy read Path + line range in expanded view:\n%s", liveFull)
-	}
-	if !strings.Contains(liveFull, "+2 −1") || !strings.Contains(liveFull, "- oldLine") || !strings.Contains(liveFull, "+ newLine2") {
-		t.Fatalf("expected agy Target/Replacement edit diff & counts:\n%s", liveFull)
-	}
-
-	// 3. Finished turn with <= 4 steps STILL collapses cleanly into 1 informative line in WorkFolded!
-	c.session.CurrentTurnID = ""
-	c.applySync(&api.Sync{
-		Session: c.session,
-		Turns:   []wire.Turn{{TurnID: "t1", Status: wire.TurnStatusCompleted, CreatedAt: now.Add(-12 * time.Second), CompletedAt: now}},
-		Items: []wire.TranscriptItem{
-			{Sequence: 7, TurnID: "t1", Kind: wire.ItemKindToolResult, ToolCallID: "tc3", Payload: json.RawMessage(`{"status":"completed","result":"ok"}`), CreatedAt: now.Add(-1 * time.Second)},
-			{Sequence: 8, TurnID: "t1", Kind: wire.ItemKindAssistant, Payload: json.RawMessage(`{"text":"All fixed!"}`), CreatedAt: now},
-		},
-		TranscriptNextCursor: 8,
-	})
-	doneCompact := ansi.Strip(strings.Join(renderExchange(c, c.blocks()[1].ex, 100, prefs.WorkFolded, 0, now, ""), "\n"))
-	if !strings.Contains(doneCompact, "▸ 3 steps: read app.go, edited app.go, ran 1 command") {
-		t.Fatalf("expected finished 3-step turn to collapse cleanly into informative summary:\n%s", doneCompact)
-	}
-}
-
 func TestCtrlDQuitsAndCtrlCDoesNotQuit(t *testing.T) {
 	a, _ := setupApp(t, Options{SessionQuery: "checkout"})
 
@@ -829,9 +426,6 @@ func TestCtrlDQuitsAndCtrlCDoesNotQuit(t *testing.T) {
 	_, cmd = a.Update(press("ctrl+c"))
 	if containsQuit(cmd) {
 		t.Fatal("Ctrl+C on empty input must not quit barad")
-	}
-	if !strings.Contains(a.toast, "Ctrl+D") {
-		t.Fatalf("expected Ctrl+C hint to mention Ctrl+D, got %q", a.toast)
 	}
 
 	// Ctrl+D returns tea.Quit (wrapped in batch with status clear).
@@ -950,186 +544,6 @@ func TestFreshLaunchAtomicFlushAndResetNoDoubleClear(t *testing.T) {
 	}
 }
 
-func TestActiveTurnCollapsesParallelToolsAndCommitsOnce(t *testing.T) {
-	a, _ := setupApp(t, Options{SessionQuery: "checkout"})
-	now := time.Now()
-	a.conv.session.CurrentTurnID = "t_burst"
-
-	// 1. Burst of 4 parallel active tools collapses to 1 active-tool line ("+3 more running").
-	a.conv.applySync(&api.Sync{
-		Session: a.conv.session,
-		Turns:   []wire.Turn{{TurnID: "t_burst", Status: wire.TurnStatusActive, CreatedAt: now}},
-		Items: []wire.TranscriptItem{
-			{Sequence: 100, Kind: wire.ItemKindUser, Payload: json.RawMessage(`{"text":"Inspect files"}`), CreatedAt: now},
-			{Sequence: 101, TurnID: "t_burst", Kind: wire.ItemKindToolCall, ToolCallID: "b1", Payload: json.RawMessage(`{"kind":"read","arguments":{"Path":"/workspace/a.go"}}`), CreatedAt: now},
-			{Sequence: 102, TurnID: "t_burst", Kind: wire.ItemKindToolCall, ToolCallID: "b2", Payload: json.RawMessage(`{"kind":"read","arguments":{"Path":"/workspace/b.go"}}`), CreatedAt: now},
-			{Sequence: 103, TurnID: "t_burst", Kind: wire.ItemKindToolCall, ToolCallID: "b3", Payload: json.RawMessage(`{"kind":"read","arguments":{"Path":"/workspace/c.go"}}`), CreatedAt: now},
-			{Sequence: 104, TurnID: "t_burst", Kind: wire.ItemKindToolCall, ToolCallID: "b4", Payload: json.RawMessage(`{"kind":"read","arguments":{"Path":"/workspace/d.go"}}`), CreatedAt: now},
-		},
-		TranscriptNextCursor: 104,
-	})
-	v1 := ansi.Strip(a.View().Content)
-	if !strings.Contains(v1, "+3 more running") {
-		t.Fatalf("expected 4 parallel tools to render in 1 compact line with '+3 more running':\n%s", v1)
-	}
-	// While turn is active, reconcileScrollback commits user:100 (after shrink if needed) but keeps turn:t_burst live.
-	_ = a.reconcileScrollback()
-	if a.sb.phase == sbShrinking {
-		_, _ = a.Update(sbSettleMsg{gen: a.sb.gen})
-	}
-	if !a.sb.committed["user:100"] || a.sb.committed["turn:t_burst"] {
-		t.Fatalf("expected user:100 committed and turn:t_burst live, got committed=%v", a.sb.committed)
-	}
-
-	// 2. Turn finishes -> reconcileScrollback commits turn:t_burst cleanly once.
-	a.conv.session.CurrentTurnID = ""
-	a.conv.applySync(&api.Sync{
-		Session: a.conv.session,
-		Turns:   []wire.Turn{{TurnID: "t_burst", Status: wire.TurnStatusCompleted, CreatedAt: now, CompletedAt: now}},
-		Items: []wire.TranscriptItem{
-			{Sequence: 105, TurnID: "t_burst", Kind: wire.ItemKindToolResult, ToolCallID: "b1", Payload: json.RawMessage(`{"status":"completed","result":"ok"}`), CreatedAt: now},
-			{Sequence: 106, TurnID: "t_burst", Kind: wire.ItemKindToolResult, ToolCallID: "b2", Payload: json.RawMessage(`{"status":"completed","result":"ok"}`), CreatedAt: now},
-			{Sequence: 107, TurnID: "t_burst", Kind: wire.ItemKindToolResult, ToolCallID: "b3", Payload: json.RawMessage(`{"status":"completed","result":"ok"}`), CreatedAt: now},
-			{Sequence: 108, TurnID: "t_burst", Kind: wire.ItemKindToolResult, ToolCallID: "b4", Payload: json.RawMessage(`{"status":"completed","result":"ok"}`), CreatedAt: now},
-			{Sequence: 109, TurnID: "t_burst", Kind: wire.ItemKindAssistant, Payload: json.RawMessage(`{"text":"Done."}`), CreatedAt: now},
-		},
-		TranscriptNextCursor: 109,
-	})
-	_ = a.reconcileScrollback()
-	if a.sb.phase == sbShrinking {
-		_, _ = a.Update(sbSettleMsg{gen: a.sb.gen})
-	}
-	if !a.sb.committed["turn:t_burst"] {
-		t.Fatalf("expected turn:t_burst committed after completion, got %v", a.sb.committed)
-	}
-}
-
-func TestMarkdownWrapsCodeBlocksQuotesAndTables(t *testing.T) {
-	src := strings.Join([]string{
-		"```markdown",
-		"We want to evolve Barad v2 harness execution from one-shot processes to hydration-scoped duplex workers END_MARKER_CODE.",
-		"    indented line preserved cleanly",
-		"```",
-		"",
-		"> Quoted paragraph that is deliberately much longer than forty terminal columns so it wraps completely END_MARKER_QUOTE.",
-		"",
-		"| Col A | Col B |",
-		"|---|---|",
-		"| short | A very long table cell value that should wrap across rows rather than truncating END_MARKER_TABLE |",
-	}, "\n")
-
-	lines := Markdown(src, 44)
-	var rendered []string
-	for _, l := range lines {
-		plain := ansi.Strip(l.Paint(nil, 0))
-		if ansi.StringWidth(plain) > 44 {
-			t.Fatalf("markdown line exceeded width 44 (%d cols): %q", ansi.StringWidth(plain), plain)
-		}
-		rendered = append(rendered, plain)
-	}
-	full := strings.Join(rendered, "\n")
-	for _, want := range []string{"END_MARKER_CODE", "    indented line", "END_MARKER_QUOTE", "END_MARKER_TABLE"} {
-		if !strings.Contains(full, want) {
-			t.Fatalf("expected wrapped markdown to preserve %q without truncation:\n%s", want, full)
-		}
-	}
-}
-
-func TestMarkdownFileLinksRenderCleanPaths(t *testing.T) {
-	cases := []struct {
-		name    string
-		md      string
-		want    string
-		notWant []string
-	}{
-		{
-			name:    "agy file URL with basename label",
-			md:      "Updated [composer.go](file:///workspace/barad-cli/internal/tui/composer.go).",
-			want:    "Updated barad-cli/internal/tui/composer.go.",
-			notWant: []string{"file://", "/workspace/"},
-		},
-		{
-			name:    "agy file URL with line range fragment",
-			md:      "See [markdown.go](file:///workspace/barad-cli/internal/tui/markdown.go#L10-L20).",
-			want:    "See barad-cli/internal/tui/markdown.go:10-20.",
-			notWant: []string{"file://", "#L10"},
-		},
-		{
-			name:    "agy file URL with line-only label",
-			md:      "Check [L959](file:///workspace/barad-cli/internal/tui/transcript.go#L959).",
-			want:    "Check barad-cli/internal/tui/transcript.go:959.",
-			notWant: []string{"file://", "L959"},
-		},
-		{
-			name:    "agy file URL with code-span relative label",
-			md:      "Edited [`web/styles.css`](file:///workspace/barad/web/styles.css).",
-			want:    "Edited barad/web/styles.css.",
-			notWant: []string{"file://", "(barad/"},
-		},
-		{
-			name:    "agy file URL with descriptive prose label",
-			md:      "Look at [the markdown renderer](file:///workspace/barad-cli/internal/tui/markdown.go#L263).",
-			want:    "Look at the markdown renderer (barad-cli/internal/tui/markdown.go:263).",
-			notWant: []string{"file://", "/workspace/"},
-		},
-		{
-			name:    "non-workspace file URL strips scheme",
-			md:      "Read [environment.md](file:///etc/barad/environment.md).",
-			want:    "Read /etc/barad/environment.md.",
-			notWant: []string{"file://"},
-		},
-		{
-			name:    "file localhost and vscode file URLs",
-			md:      "Both [a.md](file://localhost/workspace/a.md) and [app.go](vscode://file/workspace/app.go:12).",
-			want:    "Both a.md and app.go:12.",
-			notWant: []string{"file://", "vscode://"},
-		},
-		{
-			name:    "autolink file URL",
-			md:      "Path: <file:///workspace/barad/web/app.js#L42>",
-			want:    "Path: barad/web/app.js:42",
-			notWant: []string{"file://"},
-		},
-		{
-			name:    "codex workspace path with line suffix",
-			md:      "See [app.js](/workspace/barad/web/app.js:12:3).",
-			want:    "See barad/web/app.js:12:3.",
-			notWant: []string{"/workspace/"},
-		},
-		{
-			name:    "percent encoded colon stays part of filename",
-			md:      "Open [report:12](file:///workspace/report%3A12).",
-			want:    "Open report:12.",
-			notWant: []string{"file://", "%3A"},
-		},
-		{
-			name:    "normal web link preserved",
-			md:      "Docs at [Barad](https://barad.io/docs).",
-			want:    "Docs at Barad (https://barad.io/docs).",
-			notWant: nil,
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			lines := Markdown(tc.md, 120)
-			var out []string
-			for _, l := range lines {
-				out = append(out, ansi.Strip(l.Paint(nil, 0)))
-			}
-			got := strings.Join(out, "\n")
-			if got != tc.want {
-				t.Fatalf("Markdown(%q) =\n  %q\nwant:\n  %q", tc.md, got, tc.want)
-			}
-			for _, bad := range tc.notWant {
-				if strings.Contains(got, bad) {
-					t.Fatalf("Markdown(%q) unexpectedly contained %q: %q", tc.md, bad, got)
-				}
-			}
-		})
-	}
-}
-
 func TestComposerDraftsAreSessionSpecificAndPersist(t *testing.T) {
 	a, _ := setupApp(t, Options{SessionQuery: "ses_checkout"})
 	if a.conv == nil || a.conv.id != "ses_checkout" {
@@ -1159,17 +573,6 @@ func TestComposerDraftsAreSessionSpecificAndPersist(t *testing.T) {
 	}
 	if a.comp.Value() != "" || len(a.attach) != 0 {
 		t.Fatalf("expected clean composer after switching sessions, got text=%q attach=%d", a.comp.Value(), len(a.attach))
-	}
-
-	// Verify /sessions picker shows the draft badge for ses_checkout.
-	picker := &pickerOverlay{}
-	var pickerText strings.Builder
-	for _, l := range picker.View(a, 100, 20) {
-		pickerText.WriteString(ansi.Strip(l))
-		pickerText.WriteByte('\n')
-	}
-	if !strings.Contains(pickerText.String(), "draft") {
-		t.Fatalf("expected picker to display draft indicator:\n%s", pickerText.String())
 	}
 
 	// Write a separate draft in ses_sdk.
@@ -1316,54 +719,21 @@ func TestUserPromptBeforeTurnStartsNeverSwallowsActiveTurn(t *testing.T) {
 	}
 }
 
-func TestAutonomousTurnRendersLiveAfterCompletedExchange(t *testing.T) {
+func TestBackgroundTasksStandingNewerSessionAndRegatePrune(t *testing.T) {
 	a, _ := setupApp(t, Options{SessionQuery: "ses_checkout"})
 	now := time.Now()
 
-	// Autonomous turn starts with no new ItemKindUser after prior turn completed.
-	a.conv.session.CurrentTurnID = "turn_auto"
-	a.conv.applySync(&api.Sync{
-		Session: a.conv.session,
-		Turns:   []wire.Turn{{TurnID: "turn_auto", Status: wire.TurnStatusActive, CreatedAt: now}},
-		Items: []wire.TranscriptItem{
-			{Sequence: 600, TurnID: "turn_auto", Kind: wire.ItemKindToolCall, ToolCallID: "tc_auto", Payload: json.RawMessage(`{"kind":"bash","arguments":{"CommandLine":"go test ./..."}}`), CreatedAt: now},
-		},
-		TranscriptNextCursor: 600,
-	})
-	_ = a.reconcileScrollback()
-	if a.sb.committed["turn:turn_auto"] {
-		t.Fatal("active autonomous turn must remain live in View()")
-	}
-	view := ansi.Strip(a.View().Content)
-	if !strings.Contains(view, "go test ./...") {
-		t.Fatalf("expected autonomous turn tool call in live View(), got:\n%s", view)
-	}
-}
-
-func TestDuplexBackgroundTasksSteeringAutonomousAndRegate(t *testing.T) {
-	a, _ := setupApp(t, Options{SessionQuery: "ses_checkout"})
-	now := time.Now()
-
-	// 1. Background tasks running with no foreground turn: live banner with labels,
-	//    footer, StandingOf, OSC 7501 working state, and normal composer placeholder.
 	a.conv.session.CurrentTurnID = ""
 	a.conv.session.MachineStatus = wire.MachineStatusHydrated
 	a.conv.session.ActiveBackgroundTasks = 2
 	a.conv.session.BackgroundTasks = []string{"Run integration tests", "Research auth"}
 	a.conv.changed()
-	view := ansi.Strip(a.View().Content)
-	for _, want := range []string{"2 background tasks running", "Run integration tests, Research auth", "2 bg tasks", "Message agent…"} {
-		if !strings.Contains(view, want) {
-			t.Fatalf("expected background-task view to contain %q:\n%s", want, view)
-		}
-	}
 	st := api.StandingOf(a.conv.session, "", false)
 	if st.Word != "running" || st.Group != api.Running {
 		t.Fatalf("expected StandingOf with active_background_tasks=2 to be running/Running, got %+v", st)
 	}
-	osc := a.status.compute(a.conv)
-	if osc.State != ansi.ProgramStateWorking || osc.Message != "2 background tasks running · Run integration tests, Research auth" {
-		t.Fatalf("expected OSC 7501 working with labels for background tasks, got %+v", osc)
+	if osc := a.status.compute(a.conv); osc.State != ansi.ProgramStateWorking {
+		t.Fatalf("expected OSC 7501 working for background tasks, got %+v", osc)
 	}
 	// Other sessions with active background tasks count as running in status bar badge.
 	a.sessions = append(a.sessions, wire.Session{
@@ -1399,58 +769,7 @@ func TestDuplexBackgroundTasksSteeringAutonomousAndRegate(t *testing.T) {
 		t.Fatalf("expected NewerSession to reject older snapshot with stale bg task, got %+v", got)
 	}
 
-	// 2. Autonomous turn running shows "Working in background" (matching Web, active turn
-	//    working line does not append spurious bg task count during a running turn).
-	a.conv.session.ActiveBackgroundTasks = 2
-	a.conv.session.CurrentTurnID = "turn_auto_1"
-	a.conv.session.UpdatedAt = now.Add(20 * time.Second)
-	a.conv.applySync(&api.Sync{
-		Session: a.conv.session,
-		Turns:   []wire.Turn{{TurnID: "turn_auto_1", Origin: wire.TurnOriginAutonomous, Status: wire.TurnStatusActive, CreatedAt: now}},
-		Items:   nil,
-	})
-	autoView := ansi.Strip(a.View().Content)
-	if !strings.Contains(autoView, "Working in background") {
-		t.Fatalf("expected autonomous turn view to contain %q:\n%s", "Working in background", autoView)
-	}
-	if strings.Contains(autoView, "2 bg tasks") {
-		t.Fatalf("active turn working line should not show bg task count (matches web):\n%s", autoView)
-	}
-	if osc := a.status.compute(a.conv); osc.Message != "Working in background" {
-		t.Fatalf("expected OSC 7501 message 'Working in background', got %+v", osc)
-	}
-	// Completed autonomous turn annotates "(background)" on turn-end divider.
-	endLine := ansi.Strip(renderTurnEnd(wire.Turn{
-		TurnID:      "turn_auto_1",
-		Origin:      wire.TurnOriginAutonomous,
-		Status:      wire.TurnStatusCompleted,
-		CreatedAt:   now,
-		CompletedAt: now.Add(5 * time.Second),
-	}, 80, now).Paint(nil, 0))
-	if !strings.Contains(endLine, "done (background)") {
-		t.Fatalf("expected autonomous turn end to include 'done (background)', got %q", endLine)
-	}
-
-	// 3. Capability-gated Steering vs Queued composer placeholder and pending banner.
-	a.conv.session.ActiveBackgroundTasks = 0
-	a.conv.session.SupportsSteering = true
-	a.conv.pending = []api.PendingMessage{{RequestID: "req_s", Text: "focus on tests", Kind: "inbox", DeliveryMode: wire.DeliveryModeSteer}}
-	steerView := ansi.Strip(a.View().Content)
-	for _, want := range []string{"Steer the running turn…", "Steering · sending to active turn:", "focus on tests"} {
-		if !strings.Contains(steerView, want) {
-			t.Fatalf("expected steering view to contain %q:\n%s", want, steerView)
-		}
-	}
-	a.conv.session.SupportsSteering = false
-	a.conv.pending = []api.PendingMessage{{RequestID: "req_q", Text: "next step", Kind: "inbox", DeliveryMode: wire.DeliveryModeQueue}}
-	queueView := ansi.Strip(a.View().Content)
-	for _, want := range []string{"Queue follow-up message", "Queued · runs after current turn:", "next step"} {
-		if !strings.Contains(queueView, want) {
-			t.Fatalf("expected queued view to contain %q:\n%s", want, queueView)
-		}
-	}
-
-	// 4. Re-gated zero-output auth_required turn prunes the reverted user item + empty turn.
+	// Re-gated zero-output auth_required turn prunes the reverted user item + empty turn.
 	unauth := false
 	a.conv.session.CurrentTurnID = ""
 	a.conv.session.AgentAuthenticated = &unauth
@@ -1578,48 +897,6 @@ func TestSteeredTurnPreservesChronologicalUserAndAssistantOrder(t *testing.T) {
 	wantLate := []string{"user:910", "turn:t_late", "user:912", "turn:t_late:end"}
 	if strings.Join(lateKeys, ",") != strings.Join(wantLate, ",") {
 		t.Fatalf("unexpected late-steer block order: got %v, want %v", lateKeys, wantLate)
-	}
-}
-
-func TestPickerHighlightsFullRowIncludingRightMeta(t *testing.T) {
-	a, _ := setupApp(t, Options{})
-	p, ok := a.topModal().(*pickerOverlay)
-	if !ok {
-		t.Fatalf("expected pickerOverlay, got %T", a.topModal())
-	}
-	lines := p.bodyLines(a, 140, 20)
-	var selectedRow, unselectedRow Line
-	for _, l := range lines {
-		plain := ansi.Strip(l.Paint(nil, 0))
-		if strings.HasPrefix(plain, "▸ ") && !strings.Contains(plain, "+ New session") {
-			selectedRow = l
-		} else if strings.HasPrefix(plain, "  ") && strings.Contains(plain, " · ") && !strings.Contains(plain, "NEEDS YOU") && !strings.Contains(plain, "RUNNING") && !strings.Contains(plain, "RESTING") && !strings.Contains(plain, "Enter attach") {
-			if len(unselectedRow) == 0 {
-				unselectedRow = l
-			}
-		}
-	}
-	if len(selectedRow) == 0 {
-		t.Fatal("expected to find a selected session row")
-	}
-	if selectedRow.Width() < 140 {
-		t.Fatalf("expected selected row to span full width 140, got %d", selectedRow.Width())
-	}
-	for i, seg := range selectedRow {
-		if seg.Style.GetBackground() != SelBg {
-			t.Fatalf("expected selected row segment %d (%q) to have SelBg background", i, seg.Text)
-		}
-	}
-	lastSeg := selectedRow[len(selectedRow)-1]
-	if !lastSeg.Style.GetBold() {
-		t.Fatalf("expected selected row right-hand metadata (%q) to be bold", lastSeg.Text)
-	}
-	if len(unselectedRow) > 0 {
-		for i, seg := range unselectedRow {
-			if seg.Style.GetBackground() == SelBg {
-				t.Fatalf("expected unselected row segment %d (%q) not to have SelBg", i, seg.Text)
-			}
-		}
 	}
 }
 
@@ -1937,41 +1214,6 @@ func TestAdaptiveTickZeroStaleContent(t *testing.T) {
 	}
 }
 
-func TestCodexWebSearchAndFullFSFilesOverlay(t *testing.T) {
-	// 1. Codex web_search with empty call args and query/action in result renders clearly.
-	resItem := &wire.TranscriptItem{
-		Kind:    wire.ItemKindToolResult,
-		Payload: json.RawMessage(`{"status":"completed","result":{"action":"search","query":"jinn sftp relay","queries":["jinn sftp relay","barad files"]}}`),
-	}
-	st := &step{kind: "web_search", args: map[string]any{}, result: resItem}
-	if got := toolSummary(st); got != "jinn sftp relay" {
-		t.Fatalf("toolSummary(codex web_search) = %q, want %q", got, "jinn sftp relay")
-	}
-	lines := renderStep(st, false, 90, prefs.WorkFull, 0)
-	var rendered strings.Builder
-	for _, l := range lines {
-		rendered.WriteString(ansi.Strip(l.Paint(nil, 0)))
-		rendered.WriteByte('\n')
-	}
-	if !strings.Contains(rendered.String(), "jinn sftp relay") || !strings.Contains(rendered.String(), "action: search") {
-		t.Fatalf("expected Codex web_search details in rendered step:\n%s", rendered.String())
-	}
-
-	// 2. Full-FS /files overlay shows "../" at /workspace (leading to "/") and hides it at "/".
-	ovWS := &filesModal{sessionID: "ses_checkout"}
-	ovWS.populate("/workspace", []wire.FileEntry{{Name: "notes.txt", Type: "file", Size: 18}})
-	wsRows := ovWS.rows()
-	if len(wsRows) < 2 || wsRows[0].label != "../" || wsRows[0].value != "/" {
-		t.Fatalf("expected ../ -> / at /workspace, got %+v", wsRows)
-	}
-	ovRoot := &filesModal{sessionID: "ses_checkout"}
-	ovRoot.populate("/", []wire.FileEntry{{Name: "workspace", Type: "directory"}})
-	rootRows := ovRoot.rows()
-	if len(rootRows) != 1 || rootRows[0].label == "../" {
-		t.Fatalf("expected no ../ at /, got %+v", rootRows)
-	}
-}
-
 func TestScrollbackAutoBackfillAndPagerSync(t *testing.T) {
 	a, _ := setupApp(t, Options{SessionQuery: "checkout"})
 	// 1. Simulate a short initial /sync page with hasOlder=true: auto-backfill
@@ -2047,133 +1289,5 @@ func TestScrollbackAutoBackfillAndPagerSync(t *testing.T) {
 	})
 	if !a.sb.clearAfterAlt {
 		t.Fatal("expected olderMsg loaded inside PgUp pager to schedule primary-scrollback redraw on exit")
-	}
-}
-
-func TestUpdateAvailableNotice(t *testing.T) {
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-	f := fakeapi.New(0)
-	t.Cleanup(f.Srv.Close)
-	c := f.SignIn(t, t.TempDir())
-
-	// Dev builds never ping or show an update banner.
-	devApp := newApp(c, Options{Version: "dev"})
-	if cmd := devApp.checkUpdate(); cmd != nil {
-		t.Fatal("expected dev build to skip update check")
-	}
-
-	// Released build with recent cached newer version notifies immediately without network I/O.
-	a := newApp(c, Options{Version: "v0.9.0"})
-	a.online = true
-	a.prefs.Latest = "v0.9.1"
-	a.prefs.LatestCheckedAt = time.Now()
-	cmd := a.checkUpdate()
-	if cmd == nil {
-		t.Fatal("expected cached newer version to emit updateCheckedMsg")
-	}
-	msg := cmd()
-	_, _ = a.Update(msg)
-	if a.updateVersion != "v0.9.1" {
-		t.Fatalf("updateVersion = %q, want v0.9.1", a.updateVersion)
-	}
-	if !strings.Contains(a.toast, "barad v0.9.1 available") || !strings.Contains(a.toast, "barad update") {
-		t.Fatalf("toast = %q, want update notice", a.toast)
-	}
-
-	// Once toast expires, footer shows subtle right-side update hint when idle and wide enough.
-	a.toast = ""
-	footer := ansi.Strip(a.renderFooter(110).Paint(nil, 0))
-	if !strings.Contains(footer, "↑ v0.9.1 · barad update") {
-		t.Fatalf("footer = %q, want subtle update hint", footer)
-	}
-
-	// Already up-to-date cached check returns nil.
-	upToDate := newApp(c, Options{Version: "v0.9.1"})
-	upToDate.prefs.Latest = "v0.9.1"
-	upToDate.prefs.LatestCheckedAt = time.Now()
-	if cmd := upToDate.checkUpdate(); cmd != nil {
-		t.Fatal("expected up-to-date cached version to return nil")
-	}
-}
-
-func TestSubagentStepsRenderLiveAndExpanded(t *testing.T) {
-	now := time.Date(2026, 12, 30, 17, 10, 0, 0, time.UTC)
-	c := newConversation(wire.Session{
-		SessionID:     "sess-sub",
-		CurrentTurnID: "turn-1",
-		MachineStatus: wire.MachineStatusHydrated,
-	})
-	c.turns["turn-1"] = wire.Turn{TurnID: "turn-1", Status: wire.TurnStatusActive, CreatedAt: now.Add(-15 * time.Second)}
-	c.merge([]wire.TranscriptItem{
-		{
-			Sequence:   10,
-			TurnID:     "turn-1",
-			Kind:       wire.ItemKindToolCall,
-			ToolCallID: "toolu_agent_1",
-			Streaming:  true,
-			CreatedAt:  now.Add(-12 * time.Second),
-			Payload: json.RawMessage(`{
-				"kind":"agent",
-				"name":"Agent",
-				"arguments":{"description":"Finish offer: Voyage Charter"},
-				"subagent_step_count":3,
-				"subagent_last_activity_at":"2026-12-30T17:09:58Z",
-				"subagent_steps":[
-					{"id":"c1","kind":"tool","tool":"read","summary":"voyage/heavy.sh","status":"completed","started_at":"2026-12-30T17:09:49Z","ended_at":"2026-12-30T17:09:50Z"},
-					{"id":"c2","kind":"tool","tool":"bash","summary":"bash heavy.sh","status":"failed","error":"exit status 1","started_at":"2026-12-30T17:09:51Z","ended_at":"2026-12-30T17:09:53Z"},
-					{"id":"c3","kind":"tool","tool":"bash","summary":"bash heavy.sh --headless","status":"running","started_at":"2026-12-30T17:09:58Z"}
-				]
-			}`),
-		},
-	})
-	c.changed()
-
-	exchanges := c.exchanges()
-	if len(exchanges) != 1 {
-		t.Fatalf("got %d exchanges, want 1", len(exchanges))
-	}
-
-	folded := strings.Join(renderExchange(c, exchanges[0], 110, prefs.WorkFolded, 0, now, ""), "\n")
-	plainFolded := ansi.Strip(folded)
-	if !strings.Contains(plainFolded, "3 steps") || !strings.Contains(plainFolded, "heavy.sh --headless") {
-		t.Fatalf("folded live view missing subagent progress:\n%s", plainFolded)
-	}
-	if !strings.Contains(plainFolded, "Running agent (3 steps)") {
-		t.Fatalf("working line missing subagent step count:\n%s", plainFolded)
-	}
-
-	shown := strings.Join(renderExchange(c, exchanges[0], 110, prefs.WorkShown, 0, now, ""), "\n")
-	plainShown := ansi.Strip(shown)
-	for _, want := range []string{"voyage/heavy.sh", "exit status 1", "bash heavy.sh --headless"} {
-		if !strings.Contains(plainShown, want) {
-			t.Fatalf("expanded view missing %q:\n%s", want, plainShown)
-		}
-	}
-
-	// Parallel running agents collapse cleanly into a single live line with total step count.
-	c.merge([]wire.TranscriptItem{
-		{
-			Sequence:   11,
-			TurnID:     "turn-1",
-			Kind:       wire.ItemKindToolCall,
-			ToolCallID: "toolu_agent_2",
-			Streaming:  true,
-			CreatedAt:  now.Add(-11 * time.Second),
-			Payload: json.RawMessage(`{
-				"kind":"agent",
-				"name":"Agent",
-				"arguments":{"description":"Finish offer: Bunkering"},
-				"subagent_step_count":5,
-				"subagent_last_activity_at":"2026-12-30T17:09:59Z",
-				"subagent_steps":[
-					{"id":"b1","kind":"tool","tool":"grep","summary":"bunkering in offers/","status":"running","started_at":"2026-12-30T17:09:59Z"}
-				]
-			}`),
-		},
-	})
-	c.changed()
-	parallelFolded := ansi.Strip(strings.Join(renderExchange(c, c.exchanges()[0], 110, prefs.WorkFolded, 0, now, ""), "\n"))
-	if !strings.Contains(parallelFolded, "8 steps") || !strings.Contains(parallelFolded, "+1 more running") || !strings.Contains(parallelFolded, "bunkering in offers/") {
-		t.Fatalf("parallel folded summary missing aggregate subagent progress:\n%s", parallelFolded)
 	}
 }

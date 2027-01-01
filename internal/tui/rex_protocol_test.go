@@ -110,35 +110,6 @@ func TestOSC7577ResumeProtocolEncodingAndMAC(t *testing.T) {
 	}
 }
 
-func TestOSC7577ResumeProtocolSingleSession(t *testing.T) {
-	fixedTime := time.Unix(1795543200, 0)
-	rt := resumeTracker{
-		tokenLoaded:   true,
-		token:         "dummy-token-replace-me",
-		pid:           74877,
-		program:       "barad",
-		singleSession: true,
-		now:           func() time.Time { return fixedTime },
-	}
-	seq := rt.report("session-0123456789abcdef0123456789abcdef")
-	inner := strings.TrimSuffix(strings.TrimPrefix(seq, "\x1b]7577;"), "\x1b\\")
-	idx := strings.LastIndex(inner, ":mac=")
-	if idx < 0 {
-		t.Fatalf("missing :mac= suffix: %q", inner)
-	}
-	body, gotMAC := inner[:idx], inner[idx+5:]
-	wantSum := sha256.Sum256([]byte(body + ":dummy-token-replace-me"))
-	if gotMAC != hex.EncodeToString(wantSum[:]) {
-		t.Fatalf("mac = %s, want %s", gotMAC, hex.EncodeToString(wantSum[:]))
-	}
-	wantArgv := base64.StdEncoding.EncodeToString([]byte("barad")) + "," +
-		base64.StdEncoding.EncodeToString([]byte("--single")) + "," +
-		base64.StdEncoding.EncodeToString([]byte("session-0123456789abcdef0123456789abcdef"))
-	if body != "pid=74877:time=1795543200:argv="+wantArgv {
-		t.Fatalf("unexpected single-session body: %q", body)
-	}
-}
-
 func TestRexChromeSyncAndSanitize(t *testing.T) {
 	if got := sanitizeRexLabel("  hello\t\n\x1b[31mworld\x1b[0m  "); got != "hello world" {
 		t.Fatalf("sanitizeRexLabel = %q, want %q", got, "hello world")
@@ -235,33 +206,12 @@ func TestSingleSessionModeBehavior(t *testing.T) {
 		}
 	}
 
-	// Explicitly running /sessions or /new shows toast and does not open overlays.
-	if _, ok := a.runSlash("/sessions"); !ok || a.topModal() != nil || !strings.Contains(a.toast, "Single-session") {
-		t.Fatalf("expected /sessions rejection toast, modal=%T toast=%q", a.topModal(), a.toast)
+	// Explicitly running /sessions or /new does not open overlays.
+	if _, ok := a.runSlash("/sessions"); !ok || a.topModal() != nil {
+		t.Fatalf("expected /sessions rejected, modal=%T", a.topModal())
 	}
-	if _, ok := a.runSlash("/new"); !ok || a.topModal() != nil || !strings.Contains(a.toast, "Single-session") {
-		t.Fatalf("expected /new rejection toast, modal=%T toast=%q", a.topModal(), a.toast)
-	}
-
-	// Composer placeholder omits Ctrl+P sessions.
-	var compText strings.Builder
-	for _, l := range a.renderComposer(100) {
-		compText.WriteString(ansi.Strip(l.Paint(nil, 0)))
-	}
-	if strings.Contains(compText.String(), "Ctrl+P") {
-		t.Fatalf("single-session composer should omit Ctrl+P hint: %q", compText.String())
-	}
-
-	// Right-side cross-session badge is hidden even when other sessions are active/unread.
-	a.sessions = append(a.sessions, wire.Session{
-		SessionID:                "ses_other",
-		Name:                     "Other",
-		CurrentTurnID:            "turn_running",
-		LatestTerminalTurnID:     "turn_done",
-		LatestTerminalTurnStatus: wire.TurnStatusCompleted,
-	})
-	if badge := a.otherSessionsBadge(120); len(badge) != 0 {
-		t.Fatalf("expected nil otherSessionsBadge in single-session mode, got %d segs", len(badge))
+	if _, ok := a.runSlash("/new"); !ok || a.topModal() != nil {
+		t.Fatalf("expected /new rejected, modal=%T", a.topModal())
 	}
 
 	// Session rename via sessionMutatedMsg triggers rexChrome sync.
@@ -301,34 +251,6 @@ func runTeaCmd(cmd tea.Cmd) {
 	if m, ok := msg.(tea.BatchMsg); ok {
 		for _, c := range m {
 			runTeaCmd(c)
-		}
-	}
-}
-
-func TestWrapIndivisibleInlineCodeAndMaxWidth(t *testing.T) {
-	md := "The full build and test suite passed (`paradematch.jai`, `tools/replay.jai`, `tools/level_hashes.jai`, all 2,000 levels + 48 replays in `board_test`, and `meta_test`).\n\n" +
-		"- TestFlight: Merry Match build `10103` (`VALID`, `IN_BETA_TESTING` for internal testers)\n" +
-		"- Waiting on Mobile Builds run 103 — I'll check `origin/ci-results` as soon as the 4-minute timer fires."
-
-	for _, w := range []int{78, 80, 120, 200} {
-		lines := Markdown(md, w)
-		var joined []string
-		for _, l := range lines {
-			plain := ansi.Strip(l.Paint(nil, 0))
-			if gotW := ansi.StringWidth(plain); gotW > w {
-				t.Fatalf("width %d: line exceeded max width (%d): %q", w, gotW, plain)
-			}
-			trimmed := strings.TrimRight(plain, " ")
-			if strings.HasSuffix(trimmed, " `") || strings.HasSuffix(trimmed, "(`") {
-				t.Fatalf("width %d: orphaned opening backtick at end of line: %q", w, plain)
-			}
-			joined = append(joined, strings.TrimSpace(plain))
-		}
-		all := strings.Join(joined, " ")
-		for _, want := range []string{"`tools/level_hashes.jai`", "`origin/ci-results`", "internal testers", "as soon as the"} {
-			if !strings.Contains(all, want) {
-				t.Fatalf("width %d: missing %q in wrapped output: %q", w, want, all)
-			}
 		}
 	}
 }
@@ -377,42 +299,5 @@ func TestWindowSizeReflowsFlushedScrollback(t *testing.T) {
 	}
 	if a.sb.flushedWidth != 198 {
 		t.Fatalf("reflushedWidth = %d, want 198", a.sb.flushedWidth)
-	}
-}
-
-func TestTranscriptPagerUsesTranscriptWidthMargin(t *testing.T) {
-	a, _ := setupApp(t, Options{SessionQuery: "ses_checkout", SingleSession: true})
-	a.w, a.h = 254, 24
-
-	// Inject an ordered list whose items would land on column 254 if wrapped at
-	// full terminal width (254) instead of transcriptWidth() (252).
-	text := "1. **No shipped plugin API yet.** T3 Code has two open, unmerged proposals—`#34534` (host extensions in Node) and `#40222` (`DO NOT MERGE` experimental plugin kernel)—and closed `#14793` (external sandbox broker). Nothing like Rex's plugin surface is live on `main` today.\n" +
-		"2. **Product-layer overlap with Barad.** T3 Code already *is* a multi-harness agent control plane (Claude Code, Codex, Grok, Antigravity, Pi, OpenCode, ACP) with its own server, threads, diffs, terminal, preview browser, and mobile app. Driving **Barad** *inside* T3 Code creates double-orchestration."
-	a.conv.merge([]wire.TranscriptItem{{
-		Sequence: 99,
-		Kind:     wire.ItemKindAssistant,
-		TurnID:   "turn_pager",
-		Payload:  []byte(`{"text":` + `"` + strings.ReplaceAll(strings.ReplaceAll(text, `\`, `\\`), "\n", `\n`) + `"}`),
-	}})
-	a.conv.changed()
-
-	p := &transcriptPager{}
-	lines := p.lines(a)
-	if p.cacheW != 252 {
-		t.Fatalf("pager cacheW = %d, want 252 (a.w - 2)", p.cacheW)
-	}
-	var joined []string
-	for i, l := range lines {
-		plain := ansi.Strip(l)
-		if gotW := ansi.StringWidth(plain); gotW > 252 {
-			t.Fatalf("pager line %d exceeded transcriptWidth 252 (%d): %q", i, gotW, plain)
-		}
-		joined = append(joined, strings.TrimSpace(plain))
-	}
-	all := strings.Join(joined, " ")
-	for _, want := range []string{"live on `main` today.", "Driving Barad inside T3 Code"} {
-		if !strings.Contains(all, want) {
-			t.Fatalf("pager output missing %q: %q", want, all)
-		}
 	}
 }

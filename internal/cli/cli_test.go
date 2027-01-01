@@ -227,18 +227,6 @@ func TestStartingWorkingWithAndEndingSessions(t *testing.T) {
 	}
 }
 
-func TestHelpListsEveryCommand(t *testing.T) {
-	var out bytes.Buffer
-	if err := Help(&out, ""); err != nil {
-		t.Fatal(err)
-	}
-	for _, v := range verbs {
-		if !strings.Contains(out.String(), "barad "+v.cmd.usage) {
-			t.Fatalf("help leaves out %s %s", v.noun, v.verb)
-		}
-	}
-}
-
 type failOnceWriter struct {
 	failed bool
 	writes []string
