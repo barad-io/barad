@@ -54,5 +54,5 @@ golang.org/x/sys v0.49.0 h1:XbzkgYJHdqh/8m2Uu0W/dQv8nktxx4BFHp1M0gROTXA=
 golang.org/x/sys v0.49.0/go.mod h1:hNLxWAXmnKAxqDtdwIYC4bM9oQPEecfsnNMuSxOs3og=
 golang.org/x/term v0.47.0 h1:cpyOwQkr2Nzxe2p6KnrTG7Ei2wtzjsuSjhpXXepZ/BM=
 golang.org/x/term v0.47.0/go.mod h1:efAfAuG6RKABvg1ArGebRkvX6LXul14SM67o2e4mUCY=
-usejinn.com/go v0.13.0 h1:QB982EeC/dIq6HY+F2arBpECExgKcCDxzFfnJUlhWWQ=
-usejinn.com/go v0.13.0/go.mod h1:sldSkrcMn0WuEMnCAJBE8SU1O4U+55xQvg0nB/JPsVg=
+usejinn.com/go v0.14.0 h1:c4YwFYOHzkx52IjFMGONKP3g4248VDgnv+FCzPhgAfw=
+usejinn.com/go v0.14.0/go.mod h1:sldSkrcMn0WuEMnCAJBE8SU1O4U+55xQvg0nB/JPsVg=

@@ -82,28 +82,24 @@ type TokenUsage struct {
 }
 
 type Session struct {
-	SessionID             string          `json:"session_id"`
-	Name                  string          `json:"name,omitempty"`
-	ProviderResourceID    string          `json:"provider_resource_id"`
-	Provider              Provider        `json:"provider"`
-	Agent                 string          `json:"agent,omitempty"`
-	RuntimeVersion        int             `json:"runtime_version,omitempty"`
-	Size                  string          `json:"size,omitempty"`
-	AgentAuthenticated    *bool           `json:"agent_authenticated,omitempty"`
-	AgentAuthMethod       string          `json:"agent_auth_method,omitempty"`
-	SupportsSteering      bool            `json:"supports_steering,omitempty"`
-	ActiveBackgroundTasks int             `json:"active_background_tasks,omitempty"`
-	BackgroundTasks       []string        `json:"background_tasks,omitempty"`
-	LegacySourceID        string          `json:"legacy_source_id,omitempty"`
-	Model                 string          `json:"model"`
-	ReasoningEffort       ReasoningEffort `json:"reasoning_effort,omitempty"`
-	FastMode              bool            `json:"fast_mode"`
-	MachineStatus         MachineStatus   `json:"machine_status"`
-	HydrationEpoch        int64           `json:"hydration_epoch,omitempty"`
-	// When an idle awake computer sleeps: ten minutes after its last activity. A turn or a
-	// running command keeps it awake.
-	DehydrateAfter            time.Time         `json:"dehydrate_after,omitzero"`
-	ActiveCommandCount        int               `json:"active_command_count,omitempty"`
+	SessionID                 string            `json:"session_id"`
+	Name                      string            `json:"name,omitempty"`
+	ProviderResourceID        string            `json:"provider_resource_id"`
+	Provider                  Provider          `json:"provider"`
+	Agent                     string            `json:"agent,omitempty"`
+	RuntimeVersion            int               `json:"runtime_version,omitempty"`
+	Size                      string            `json:"size,omitempty"`
+	AgentAuthenticated        *bool             `json:"agent_authenticated,omitempty"`
+	AgentAuthMethod           string            `json:"agent_auth_method,omitempty"`
+	SupportsSteering          bool              `json:"supports_steering,omitempty"`
+	ActiveBackgroundTasks     int               `json:"active_background_tasks,omitempty"`
+	BackgroundTasks           []string          `json:"background_tasks,omitempty"`
+	LegacySourceID            string            `json:"legacy_source_id,omitempty"`
+	Model                     string            `json:"model"`
+	ReasoningEffort           ReasoningEffort   `json:"reasoning_effort,omitempty"`
+	FastMode                  bool              `json:"fast_mode"`
+	MachineStatus             MachineStatus     `json:"machine_status"`
+	HydrationEpoch            int64             `json:"hydration_epoch,omitempty"`
 	PendingTurn               bool              `json:"pending_turn,omitempty"`
 	CurrentTurnID             string            `json:"current_turn_id,omitempty"`
 	LatestTerminalTurnID      string            `json:"latest_terminal_turn_id,omitempty"`
