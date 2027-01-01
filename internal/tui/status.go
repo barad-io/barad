@@ -195,12 +195,4 @@ func (st *statusTracker) clear() tea.Cmd {
 	return tea.Raw(ansi.ClearProgramStatus)
 }
 
-func sessionTitle(s wire.Session) string {
-	if n := sessionutil.CleanLabel(s.Name, 256); n != "" {
-		return n
-	}
-	if s.SessionID != "" {
-		return sessionutil.CleanLabel(s.SessionID, 128)
-	}
-	return "Untitled session"
-}
+func sessionTitle(s wire.Session) string { return sessionutil.SessionTitle(s) }

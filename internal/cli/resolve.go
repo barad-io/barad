@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -68,21 +67,18 @@ func (c *call) session(query string) (wire.Session, error) {
 	if err != nil {
 		return wire.Session{}, err
 	}
-	var live, archived []wire.Session
-	for _, s := range all {
-		switch {
-		case s.MachineStatus == wire.MachineStatusDeleting:
-		case !sessionutil.IsArchived(s):
-			live = append(live, s)
-		default:
-			archived = append(archived, s)
+	s, amb, ok := sessionutil.MatchSession(all, query)
+	if ok {
+		return s, nil
+	}
+	if len(amb) > 1 {
+		names := make([]string, len(amb))
+		for i, t := range amb {
+			names[i] = fmt.Sprintf("%s (%s)", sessionName(t), t.SessionID)
 		}
+		return wire.Session{}, fmt.Errorf("%q could be any of: %s; use the ID", query, strings.Join(names, ", "))
 	}
-	s, err := pick("session", query, live, func(s wire.Session) string { return s.SessionID }, sessionName)
-	if errors.As(err, &noMatch{}) {
-		return pick("session", query, archived, func(s wire.Session) string { return s.SessionID }, sessionName)
-	}
-	return s, err
+	return wire.Session{}, noMatch{"session", query}
 }
 
 // live resolves an active (non-archived) session.

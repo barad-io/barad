@@ -10,12 +10,17 @@ import (
 	"fmt"
 	"mime"
 	"net/http"
+	"net/url"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/barad-io/barad/wire"
 )
@@ -82,63 +87,215 @@ func truncateUTF8(s string, maxBytes int) string {
 	return s[:n]
 }
 
-// CleanLabel strips control characters, collapses whitespace, and truncates
-// UTF-8-safely to at most maxBytes bytes, returning "" when nothing remains.
-func CleanLabel(raw string, maxBytes int) string {
+var utf8C1Replacer = strings.NewReplacer(
+	"\u009b", "\x1b[", // CSI
+	"\u009d", "\x1b]", // OSC
+	"\u0090", "\x1bP", // DCS
+	"\u0098", "\x1bX", // SOS
+	"\u009e", "\x1b^", // PM
+	"\u009f", "\x1b_", // APC
+	"\u009c", "\x1b\\", // ST
+)
+
+// SanitizeText strips ANSI/OSC/CSI/DCS escape sequences, UTF-8 C1 control
+// introducers, invalid UTF-8 bytes, and C0/DEL/C1 control characters
+// (preserving \n and \t) so untrusted remote text can never inject terminal
+// control sequences into the host terminal.
+func SanitizeText(s string) string {
+	if s == "" {
+		return ""
+	}
+	hasEsc := false
+	hasUTF8C1 := false
+	clean := true
+	for i := 0; i < len(s); {
+		b := s[i]
+		if b < 0x80 {
+			if b == 0x1b {
+				hasEsc = true
+				clean = false
+			} else if b == '\r' || (b < 0x20 && b != '\n' && b != '\t') || b == 0x7f {
+				clean = false
+			}
+			i++
+			continue
+		}
+		r, sz := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && sz == 1 {
+			if b >= 0x80 && b <= 0x9f {
+				hasEsc = true
+			}
+			clean = false
+		} else if r >= 0x80 && r <= 0x9f {
+			hasUTF8C1 = true
+			hasEsc = true
+			clean = false
+		}
+		i += sz
+	}
+	if clean {
+		return s
+	}
+	if hasUTF8C1 {
+		s = utf8C1Replacer.Replace(s)
+	}
+	if hasEsc {
+		s = ansi.Strip(s)
+	}
 	var b strings.Builder
-	b.Grow(len(raw))
-	for i := 0; i < len(raw); {
-		r, sz := utf8.DecodeRuneInString(raw[i:])
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		r, sz := utf8.DecodeRuneInString(s[i:])
 		i += sz
 		if r == utf8.RuneError && sz == 1 {
 			continue
 		}
-		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
-			b.WriteByte(' ')
+		if r == '\r' || (r < 0x20 && r != '\n' && r != '\t') || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
 			continue
 		}
 		b.WriteRune(r)
 	}
-	clean := strings.Join(strings.Fields(b.String()), " ")
+	return b.String()
+}
+
+// SanitizeLine strips terminal escape sequences and control characters,
+// collapses whitespace into single spaces, trims, and UTF-8-safely truncates
+// to at most maxBytes bytes (when maxBytes > 0).
+func SanitizeLine(raw string, maxBytes int) string {
+	clean := strings.Join(strings.Fields(SanitizeText(raw)), " ")
 	if clean == "" {
 		return ""
 	}
 	return strings.TrimSpace(truncateUTF8(clean, maxBytes))
 }
 
-// SanitizeInput strips invalid UTF-8 and C0/DEL/C1 control characters while
-// preserving ordinary spaces (including trailing spaces during interactive
-// editing), and truncates UTF-8-safely to at most maxBytes bytes.
-func SanitizeInput(raw string, maxBytes int) string {
-	var b strings.Builder
-	b.Grow(len(raw))
-	for i := 0; i < len(raw); {
-		r, sz := utf8.DecodeRuneInString(raw[i:])
-		i += sz
-		if r == utf8.RuneError && sz == 1 {
-			continue
-		}
-		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
-			if r == '\r' || r == '\n' || r == '\t' {
-				b.WriteByte(' ')
-			}
-			continue
-		}
-		b.WriteRune(r)
-	}
-	return truncateUTF8(b.String(), maxBytes)
-}
-
-// SanitizeLabel strips control characters, collapses whitespace, applies
-// fallback when empty, and truncates UTF-8-safely to at most maxBytes bytes.
+// SanitizeLabel applies SanitizeLine to raw, falling back to fallback (also
+// sanitized) and finally "barad".
 func SanitizeLabel(raw, fallback string, maxBytes int) string {
-	if clean := CleanLabel(raw, maxBytes); clean != "" {
+	if clean := SanitizeLine(raw, maxBytes); clean != "" {
 		return clean
 	}
-	if clean := CleanLabel(fallback, maxBytes); clean != "" {
+	if clean := SanitizeLine(fallback, maxBytes); clean != "" {
 		return clean
 	}
 	return "barad"
+}
+
+// Openable reports whether address is a safe http, https, or mailto URL with
+// no control characters.
+func Openable(address string) bool {
+	if address == "" || !utf8.ValidString(address) {
+		return false
+	}
+	for _, r := range address {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+			return false
+		}
+	}
+	u, err := url.Parse(address)
+	if err != nil {
+		return false
+	}
+	switch u.Scheme {
+	case "https", "http":
+		return u.Host != ""
+	case "mailto":
+		return u.Opaque != ""
+	default:
+		return false
+	}
+}
+
+// OpenURL hands a safe URL to the system's browser. Tests replace it.
+var OpenURL = func(address string) error {
+	if !Openable(address) {
+		return fmt.Errorf("refusing to open unsupported URL %q", address)
+	}
+	switch runtime.GOOS {
+	case "darwin":
+		return exec.Command("open", address).Start()
+	case "windows":
+		return exec.Command("rundll32", "url.dll,FileProtocolHandler", address).Start()
+	}
+	return exec.Command("xdg-open", address).Start()
+}
+
+// SessionTitle returns s's sanitized display title, falling back to its ID or
+// "Untitled session".
+func SessionTitle(s wire.Session) string {
+	if n := SanitizeLine(s.Name, 256); n != "" {
+		return n
+	}
+	if id := SanitizeLine(s.SessionID, 128); id != "" {
+		return id
+	}
+	return "Untitled session"
+}
+
+// MatchSession resolves query against sessions by exact ID, exact name
+// (case-insensitive), or substring match on name or ID. Live sessions are
+// checked before archived ones (and deleting sessions are skipped).
+// Returns (match, nil, true) on a unique match, (zero, candidates, false) when
+// ambiguous, or (zero, nil, false) when nothing matches.
+func MatchSession(sessions []wire.Session, query string) (wire.Session, []wire.Session, bool) {
+	q := strings.TrimSpace(query)
+	if q == "" {
+		return wire.Session{}, nil, false
+	}
+	var live, archived []wire.Session
+	for _, s := range sessions {
+		switch {
+		case s.MachineStatus == wire.MachineStatusDeleting:
+		case !IsArchived(s):
+			live = append(live, s)
+		default:
+			archived = append(archived, s)
+		}
+	}
+	for _, group := range [][]wire.Session{live, archived} {
+		if len(group) == 0 {
+			continue
+		}
+		if s, amb, ok := matchSessionGroup(group, q); ok || len(amb) > 0 {
+			return s, amb, ok
+		}
+	}
+	return wire.Session{}, nil, false
+}
+
+func matchSessionGroup(group []wire.Session, q string) (wire.Session, []wire.Session, bool) {
+	ql := strings.ToLower(q)
+	for _, s := range group {
+		if strings.EqualFold(s.SessionID, q) {
+			return s, nil, true
+		}
+	}
+	var exact, partial []wire.Session
+	for _, s := range group {
+		name := strings.TrimSpace(s.Name)
+		if name == "" {
+			name = "Untitled session"
+		}
+		nl := strings.ToLower(name)
+		switch {
+		case nl == ql:
+			exact = append(exact, s)
+		case strings.Contains(nl, ql) || strings.Contains(strings.ToLower(s.SessionID), ql):
+			partial = append(partial, s)
+		}
+	}
+	matches := exact
+	if len(matches) == 0 {
+		matches = partial
+	}
+	switch len(matches) {
+	case 0:
+		return wire.Session{}, nil, false
+	case 1:
+		return matches[0], nil, true
+	default:
+		return wire.Session{}, matches, false
+	}
 }
 
 // DisplayModel formats a session's model, showing "default (<resolved>)" when

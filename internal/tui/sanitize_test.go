@@ -35,7 +35,7 @@ func TestSanitizeTerminalTextStripsUntrustedEscapes(t *testing.T) {
 		{"cr_and_c0_controls", "line1\r\nline2\t\x00\x07\x08\x7fok", "line1\nline2\tok"},
 	}
 	for _, tc := range cases {
-		if got := SanitizeTerminalText(tc.in); got != tc.want {
+		if got := sessionutil.SanitizeText(tc.in); got != tc.want {
 			t.Errorf("%s: got %q, want %q", tc.name, got, tc.want)
 		}
 	}
@@ -85,7 +85,10 @@ func TestRegatedCommittedUserItemResetsScrollback(t *testing.T) {
 		}},
 		Turns: []wire.Turn{{TurnID: "turn-1", Status: wire.TurnStatusActive}},
 	})
-	_ = a.flushCommitted()
+	_ = a.reconcileScrollback()
+	if a.sb.phase == sbShrinking {
+		_, _ = a.Update(sbSettleMsg{gen: a.sb.gen})
+	}
 	if !a.sb.committed["user:10"] {
 		t.Fatalf("expected user:10 committed in scrollback, got %v", a.sb.committed)
 	}
@@ -109,8 +112,8 @@ func TestRegatedCommittedUserItemResetsScrollback(t *testing.T) {
 
 func TestOpenableRejectsControlsAndUnsafeSchemes(t *testing.T) {
 	for _, good := range []string{"https://app.barad.io/path?a=1", "http://127.0.0.1:3000", "mailto:support@barad.io"} {
-		if !openable(good) {
-			t.Errorf("openable(%q) = false, want true", good)
+		if !sessionutil.Openable(good) {
+			t.Errorf("Openable(%q) = false, want true", good)
 		}
 	}
 	for _, bad := range []string{
@@ -125,8 +128,8 @@ func TestOpenableRejectsControlsAndUnsafeSchemes(t *testing.T) {
 		"https://example.com/\u009b31m",
 		"https://example.com/\x9c\x9d52;c;YmFk\x9c",
 	} {
-		if openable(bad) {
-			t.Errorf("openable(%q) = true, want false", bad)
+		if sessionutil.Openable(bad) {
+			t.Errorf("Openable(%q) = true, want false", bad)
 		}
 	}
 }
@@ -162,36 +165,35 @@ func TestWave5TUIHardeningAndUX(t *testing.T) {
 		t.Fatalf("windowTitle leaked control chars: %q", wt)
 	}
 
-	// 4. Paste routes into active overlay editor and is ignored in transcript pager.
+	// 4. Paste routes into active modal editor and is ignored in transcript pager.
 	a.comp.Reset()
-	a.transcript = &transcriptPager{}
+	a.openModal(&transcriptPager{})
 	_, _ = a.Update(tea.PasteMsg{Content: "ignored-in-pager"})
 	if a.comp.Value() != "" {
 		t.Fatalf("paste leaked to composer while in pager: %q", a.comp.Value())
 	}
-	a.transcript = nil
+	a.closeModals()
 
-	a.ov = &listOverlay{kind: ovSettings, input: &inputPrompt{label: "Rename:"}}
+	sm := &settingsModal{}
+	sm.pr.openInput("Rename:", "", false, false, nil)
+	a.openModal(sm)
 	_, _ = a.Update(tea.PasteMsg{Content: "new-name\nline2"})
-	lo := a.ov.(*listOverlay)
-	if got := lo.input.editor.Value(); got != "new-name line2" {
-		t.Fatalf("paste into listOverlay input = %q, want %q", got, "new-name line2")
+	if got := sm.pr.input.ed.Value(); got != "new-name line2" {
+		t.Fatalf("paste into settingsModal input = %q, want %q", got, "new-name line2")
 	}
 
-	// 5. Stable listOverlay controller sync preserves active input/confirm/viewer/parent/busy.
-	parent := &listOverlay{kind: ovProjects}
-	loSettings := a.openOverlay(a.newSettingsOverlay())
-	loSettings.parent = parent
-	loSettings.input = &inputPrompt{label: "Rename:"}
-	loSettings.input.editor.Insert("new-name")
-	a.notifyOverlay(topicSession)
-	lo2 := a.ov.(*listOverlay)
-	if lo2 != loSettings || lo2.input == nil || lo2.input.editor.Value() != "new-name" || lo2.parent != parent {
-		t.Fatalf("notifyOverlay dropped controller state: same=%v input=%v parent=%v", lo2 == loSettings, lo2.input, lo2.parent)
+	// 5. Modal stack and active prompt survive live syncMsg updates untouched.
+	a.openModal(&projectsModal{})
+	child := &settingsModal{}
+	child.pr.openInput("Rename:", "new-name", false, false, nil)
+	a.pushModal(child)
+	_, _ = a.Update(syncMsg{id: a.conv.id, data: &api.Sync{Session: a.conv.session}})
+	if a.topModal() != child || child.pr.input == nil || child.pr.input.ed.Value() != "new-name" || len(a.modals) != 2 {
+		t.Fatalf("syncMsg dropped modal state: top=%T stack=%d input=%v", a.topModal(), len(a.modals), child.pr.input)
 	}
 
 	// 6. Silent preference suppresses background transition toasts.
-	a.ov = nil
+	a.closeModals()
 	a.toast = ""
 	a.prefs.Silent = true
 	prev := map[string]wire.Session{
@@ -208,8 +210,8 @@ func TestWave5TUIHardeningAndUX(t *testing.T) {
 		t.Fatalf("expected silent mode to suppress background toast, got %q", a.toast)
 	}
 
-	// 7. SanitizeLabel also sanitizes and bounds fallback.
-	if got := sessionutil.SanitizeLabel("   ", "bad\x1b]52;c;abc\x07fallback", 64); strings.Contains(got, "\x1b") || got != "bad ]52;c;abc fallback" {
+	// 7. SanitizeLabel strips ANSI/OSC sequences from fallback too.
+	if got := sessionutil.SanitizeLabel("   ", "bad\x1b]52;c;abc\x07fallback", 64); strings.Contains(got, "\x1b") || got != "badfallback" {
 		t.Fatalf("SanitizeLabel fallback = %q", got)
 	}
 
@@ -223,12 +225,13 @@ func TestWave5TUIHardeningAndUX(t *testing.T) {
 		t.Fatalf("wrapCodeLine corrupted ANSI text: got %q, want %q", joined.String(), "abcdef")
 	}
 
-	// 9. queuePrint during sbClearing queues without clobbering sbClearing/gen.
+	// 9. queueAdHoc during sbClearing queues without clobbering sbClearing/gen.
 	sb := newScrollbackState()
-	_ = sb.startClear("ses_1")
+	_ = sb.startClear()
 	clearGen := sb.gen
-	if cmd := sb.queuePrint([]string{"deferred"}); cmd != nil || sb.phase != sbClearing || sb.gen != clearGen || len(sb.pending) != 1 {
-		t.Fatalf("queuePrint during sbClearing clobbered state: phase=%v gen=%d/%d pending=%v", sb.phase, sb.gen, clearGen, sb.pending)
+	sb.queueAdHoc([]string{"deferred"})
+	if sb.phase != sbClearing || sb.gen != clearGen || len(sb.adHoc) != 1 {
+		t.Fatalf("queueAdHoc during sbClearing clobbered state: phase=%v gen=%d/%d adHoc=%v", sb.phase, sb.gen, clearGen, sb.adHoc)
 	}
 }
 
@@ -237,8 +240,7 @@ func TestWave5TUIHardeningAndUX(t *testing.T) {
 // paths pasted into an empty composer auto-attach.
 func TestPasteDoesNotExfiltrateLocalFiles(t *testing.T) {
 	a, _ := setupApp(t, Options{SessionQuery: "checkout"})
-	a.ov = nil
-	a.transcript = nil
+	a.closeModals()
 
 	dir := t.TempDir()
 	secretPath := filepath.Join(dir, ".env")
@@ -299,87 +301,63 @@ func TestPasteDoesNotExfiltrateLocalFiles(t *testing.T) {
 	}
 }
 
-func TestListOverlayRegressions(t *testing.T) {
+func TestModalRegressions(t *testing.T) {
 	a, _ := setupApp(t, Options{SessionQuery: "checkout"})
-	a.agents = []wire.AgentSpec{{
+	a.agents.data = []wire.AgentSpec{{
 		ID: "claude", Label: "Claude Code", DefaultModel: "default",
 		Models: []wire.AgentModelSpec{{ID: "default", Label: "CLI Default"}},
 	}}
 
-	// 1. listOverlay.Key blocks re-entrant enter/cycle while busy != "" (Esc still closes),
-	//    and endBusy ignores mismatched overlay/generation tokens.
-	runs := 0
-	ov := a.openOverlay(&listOverlay{
-		kind:  ovSettings,
-		title: "Busy",
-		items: []listItem{{
-			label: "Action",
-			run:   func(*app) tea.Cmd { runs++; return nil },
-			cycle: func(*app, int) tea.Cmd { runs++; return nil },
-		}},
-	})
-	tok := ov.beginBusy("Saving…")
-	_ = ov.Key(a, tea.KeyPressMsg{Code: tea.KeyEnter})
-	_ = ov.Key(a, tea.KeyPressMsg{Code: tea.KeyRight})
-	if runs != 0 {
-		t.Fatalf("busy overlay ran %d actions, want 0", runs)
+	// 1. Busy modal blocks re-entrant enter/cycle (Esc still dismisses).
+	_ = a.openModelOverlay()
+	mo := a.topModal().(*modelModal)
+	mo.busy = "Saving…"
+	if cmd := mo.Update(a, tea.KeyPressMsg{Code: tea.KeyEnter}); cmd != nil {
+		t.Fatalf("busy modal executed Enter action")
 	}
-	a.endBusy(busyToken{ovID: ov.id + 99, gen: tok.gen})
-	if ov.busy == "" {
-		t.Fatalf("endBusy with mismatched ovID cleared busy lock")
-	}
-	a.endBusy(tok)
-	if ov.busy != "" {
-		t.Fatalf("endBusy with matching token did not clear busy lock")
-	}
-	ov.beginBusy("Saving again…")
-	_ = ov.Key(a, tea.KeyPressMsg{Code: tea.KeyEscape})
-	if a.ov != nil {
-		t.Fatalf("Esc did not dismiss busy overlay")
+	_ = mo.Update(a, tea.KeyPressMsg{Code: tea.KeyEscape})
+	if a.topModal() != nil {
+		t.Fatalf("Esc did not dismiss busy modal")
 	}
 
-	// 2. /new overlay updates Project list live when projectsMsg arrives, and handles
-	//    createdMsg errors on the main goroutine (no race).
+	// 2. /new modal derives Project list live when projectsMsg arrives, and shows
+	//    sessionCreatedMsg errors cleanly in its header.
 	_ = a.openNewSession("")
 	_, _ = a.Update(projectsMsg{projects: []wire.Project{
 		{ProjectID: wire.DefaultProjectID, Name: wire.DefaultProjectName},
 		{ProjectID: "proj_2", Name: "Infra"},
 	}})
-	lo := a.ov.(*listOverlay)
-	_ = lo.Key(a, tea.KeyPressMsg{Code: tea.KeyRight}) // cycle Project
-	lo = a.ov.(*listOverlay)
-	if !strings.Contains(lo.items[0].value, "Infra") {
-		t.Fatalf("Project row did not refresh on projectsMsg: %q", lo.items[0].value)
+	ns := a.topModal().(*newSessionModal)
+	_ = ns.Update(a, tea.KeyPressMsg{Code: tea.KeyRight}) // cycle Project
+	_, rows := ns.rows(a)
+	if !strings.Contains(rows[0].value, "Infra") {
+		t.Fatalf("Project row did not refresh on projectsMsg: %q", rows[0].value)
 	}
-	_, _ = a.Update(createdMsg{err: errors.New("quota exceeded"), ovID: lo.id})
-	lo = a.ov.(*listOverlay)
-	hdr := lo.headerFn(a, 80)
-	if len(hdr) == 0 || !strings.Contains(ansi.Strip(hdr[0].Paint(nil, 0)), "quota exceeded") {
-		t.Fatalf("createdMsg error did not render in /new header: %+v", hdr)
+	_, _ = a.Update(sessionCreatedMsg{err: errors.New("quota exceeded")})
+	view := ansi.Strip(strings.Join(ns.View(a, 80, 20), "\n"))
+	if !strings.Contains(view, "quota exceeded") {
+		t.Fatalf("sessionCreatedMsg error did not render in /new view:\n%s", view)
 	}
 
 	// 3. Multiline prompt renders multiple editor lines when editing and single line in row value;
 	//    single-line Editor rejects Shift+Enter newlines.
-	var promptIdx int
-	for i, it := range lo.items {
-		if it.label == "Prompt" {
-			promptIdx = i
+	fields, _ := ns.rows(a)
+	for i, f := range fields {
+		if f == nsPrompt {
+			ns.nav.sel = i
 			break
 		}
 	}
-	lo.sel = promptIdx
-	_ = lo.Key(a, tea.KeyPressMsg{Code: tea.KeyEnter})
-	a.pasteIntoOverlay("line one\nline two")
-	edLines := lo.View(a, 60, 12)
+	_ = ns.Update(a, tea.KeyPressMsg{Code: tea.KeyEnter})
+	_, _ = a.Update(tea.PasteMsg{Content: "line one\nline two"})
+	edLines := ns.pr.view(60, 12)
 	if len(edLines) < 4 {
 		t.Fatalf("multiline input rendered %d lines, want >= 4 (label + 2 editor + hint)", len(edLines))
 	}
-	_ = lo.Key(a, tea.KeyPressMsg{Code: tea.KeyEnter})
-	lo = a.ov.(*listOverlay)
-	rowLines := lo.View(a, 60, 20)
-	for _, rl := range rowLines {
-		if strings.Contains(rl.Paint(nil, 0), "\n") {
-			t.Fatalf("row view leaked embedded newline: %q", rl.Paint(nil, 0))
+	_ = ns.Update(a, tea.KeyPressMsg{Code: tea.KeyEnter})
+	for _, rl := range ns.View(a, 60, 20) {
+		if strings.Contains(rl, "\n") {
+			t.Fatalf("row view leaked embedded newline: %q", rl)
 		}
 	}
 	sl := Editor{SingleLine: true}
@@ -390,43 +368,47 @@ func TestListOverlayRegressions(t *testing.T) {
 		t.Fatalf("SingleLine editor = %q, want %q", sl.Value(), "abcdef ghi")
 	}
 
-	// 4. /model refreshes live turnActive on syncMsg without wiping errMsg, and closeOverlayID never clobbers another overlay.
+	// 4. /model derives live turnActive on syncMsg without wiping errMsg, and closeModal never clobbers another modal.
 	a.conv.session.CurrentTurnID = "turn-live"
 	_ = a.openModelOverlay()
-	mLo := a.ov.(*listOverlay)
+	mLo := a.topModal().(*modelModal)
 	mLo.errMsg = "save failed"
-	if len(mLo.headerFn(a, 80)) < 2 {
-		t.Fatalf("expected active turn warning + errMsg in /model header")
+	v1 := ansi.Strip(strings.Join(mLo.View(a, 80, 20), "\n"))
+	if !strings.Contains(v1, "Turn active") || !strings.Contains(v1, "save failed") {
+		t.Fatalf("expected active turn warning + errMsg in /model view:\n%s", v1)
 	}
 	a.conv.session.CurrentTurnID = ""
 	_, _ = a.Update(syncMsg{id: a.conv.id, data: &api.Sync{Session: a.conv.session}})
-	mLo = a.ov.(*listOverlay)
-	if got := mLo.headerFn(a, 80); len(got) != 1 || !strings.Contains(ansi.Strip(got[0].Paint(nil, 0)), "save failed") {
-		t.Fatalf("syncMsg wiped errMsg or left stale active turn warning: %+v", got)
+	v2 := ansi.Strip(strings.Join(mLo.View(a, 80, 20), "\n"))
+	if strings.Contains(v2, "Turn active") || !strings.Contains(v2, "save failed") {
+		t.Fatalf("syncMsg wiped errMsg or left stale active turn warning:\n%s", v2)
 	}
-	other := a.openOverlay(&listOverlay{kind: ovSettings, title: "Settings"})
-	a.closeOverlayID(mLo.id)
-	if a.ov != other {
-		t.Fatalf("closeOverlayID(oldModel) clobbered active ovSettings")
+	other := &settingsModal{}
+	a.openModal(other)
+	a.closeModal(mLo)
+	if a.topModal() != other {
+		t.Fatalf("closeModal(oldModel) clobbered active settingsModal")
 	}
 
-	// 5. ovEnv for project P is never corrupted by an envLoadedMsg for session A.
-	projEnv := a.openOverlay(a.newEnvOverlay(api.EnvironmentOwner{Kind: "projects", ID: "proj_p"}, "Project env · P"))
+	// 5. envModal for project P is never corrupted by an envLoadedMsg for session A.
+	projEnv := &envModal{owner: api.EnvironmentOwner{Kind: "projects", ID: "proj_p"}, title: "Project env · P"}
+	a.openModal(projEnv)
 	_, _ = a.Update(envLoadedMsg{
 		key:  "sessions/ses_other",
 		view: &wire.EnvironmentView{Variables: []wire.EnvironmentVariable{{Name: "LEAKED_VAR", Value: "1"}}},
 	})
-	for _, it := range projEnv.items {
+	_, envRows := projEnv.vars(a)
+	for _, it := range envRows {
 		if it.label == "LEAKED_VAR" {
-			t.Fatalf("cross-owner envLoadedMsg corrupted project env overlay")
+			t.Fatalf("cross-owner envLoadedMsg corrupted project env modal")
 		}
 	}
 
-	// 6. doneMsg{detachSessionID: other} never detaches the current session, and flash flattens newlines.
+	// 6. sessionDeletedMsg for another session never detaches the current session, and flash flattens newlines.
 	origConv := a.conv
-	_, _ = a.Update(doneMsg{detachSessionID: "ses_other"})
+	_, _ = a.Update(sessionDeletedMsg{sessionID: "ses_other"})
 	if a.conv != origConv {
-		t.Fatalf("doneMsg for another session detached current conversation")
+		t.Fatalf("sessionDeletedMsg for another session detached current conversation")
 	}
 	a.flash("error line 1\nerror line 2", true)
 	if strings.Contains(a.toast, "\n") {

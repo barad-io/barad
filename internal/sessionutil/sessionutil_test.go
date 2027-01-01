@@ -70,17 +70,28 @@ func TestValidateAttachmentsTotalCap(t *testing.T) {
 	}
 }
 
-func TestCleanLabelAndSanitizeInput(t *testing.T) {
-	if got := CleanLabel("   \t\n\x1b", 64); got != "" {
-		t.Fatalf("CleanLabel(blank) = %q, want empty", got)
+func TestSanitizePrimitivesAndMatchSession(t *testing.T) {
+	if got := SanitizeLine("   \t\n\x1b", 64); got != "" {
+		t.Fatalf("SanitizeLine(blank) = %q, want empty", got)
 	}
-	if got := SanitizeInput("", 64); got != "" {
-		t.Fatalf("SanitizeInput(empty) = %q, want empty", got)
+	if got := SanitizeLabel("   ", "bad\x1b]52;c;abc\x07fallback", 64); got != "badfallback" {
+		t.Fatalf("SanitizeLabel(OSC52 fallback) = %q, want %q", got, "badfallback")
 	}
-	if got := SanitizeInput("my box ", 64); got != "my box " {
-		t.Fatalf("SanitizeInput trailing space = %q, want %q", got, "my box ")
+	if got := SanitizeText("hello\x1b]52;c;cHduZWQ=\x07\u009b31mworld\r\n\t!"); got != "helloworld\n\t!" {
+		t.Fatalf("SanitizeText = %q", got)
 	}
-	if got := SanitizeInput("a\x1bb\nc", 64); got != "ab c" {
-		t.Fatalf("SanitizeInput controls = %q, want %q", got, "ab c")
+	sessions := []wire.Session{
+		{SessionID: "ses_live", Name: "Auth fix"},
+		{SessionID: "ses_arch", Name: "Auth fix", MachineStatus: wire.MachineStatusArchived},
+		{SessionID: "ses_del", Name: "Deleting", MachineStatus: wire.MachineStatusDeleting},
+	}
+	if s, _, ok := MatchSession(sessions, "auth fix"); !ok || s.SessionID != "ses_live" {
+		t.Fatalf("MatchSession live preferred = %+v ok=%v", s, ok)
+	}
+	if s, _, ok := MatchSession(sessions, "ses_arch"); !ok || s.SessionID != "ses_arch" {
+		t.Fatalf("MatchSession archived by ID = %+v ok=%v", s, ok)
+	}
+	if _, _, ok := MatchSession(sessions, "Deleting"); ok {
+		t.Fatal("MatchSession should skip deleting sessions")
 	}
 }

@@ -7,8 +7,6 @@ import (
 	"strings"
 	"testing"
 
-	tea "charm.land/bubbletea/v2"
-
 	"github.com/barad-io/barad/wire"
 )
 
@@ -38,7 +36,7 @@ func TestDetectActiveSessionFallsBackToSiblingPaneInSameTab(t *testing.T) {
 			{PaneID: "w1:p2", TabID: "w1:t1", WorkspaceID: "w1", Focused: true},
 		},
 	}
-	// Invoked from a popup over the VM shell pane w1:p2; should resolve sibling w1:p1!
+	// Invoked from a popup over the VM shell pane w1:p2; should resolve sibling w1:p1.
 	got := DetectActiveSession(snap, `{"pane_id":"w1:p2","tab_id":"w1:t1"}`, "", "")
 	if got.SessionID != "session-111" || got.PaneID != "w1:p1" || got.TabID != "w1:t1" {
 		t.Fatalf("DetectActiveSession = %+v, want session-111 on w1:p1", got)
@@ -77,7 +75,7 @@ func TestOpenSessionCreatesWorkspaceReusesTabFocusesAndMoves(t *testing.T) {
 	}
 	joined := joinCalls(calls)
 	for _, want := range []string{
-		"workspace create --label ☁  Fix auth --no-focus",
+		"workspace create --label ☁ Fix auth --no-focus",
 		"workspace report-metadata w1 --source barad --token barad_session_id=session-1 --token barad_project_id=default",
 		"tab rename w1:t1 codex",
 		"pane report-metadata w1:p1 --source barad --token barad_session_id=session-1 --token barad_project_id=default",
@@ -93,7 +91,7 @@ func TestOpenSessionCreatesWorkspaceReusesTabFocusesAndMoves(t *testing.T) {
 	// 2. Re-opening session-1 focuses existing VM space without creating a duplicate.
 	calls = nil
 	snap = Snapshot{
-		Workspaces: []Workspace{{WorkspaceID: "w1", Label: "☁  Fix auth", Tokens: map[string]string{"barad_session_id": "session-1", "barad_project_id": "default"}}},
+		Workspaces: []Workspace{{WorkspaceID: "w1", Label: "☁ Fix auth", Tokens: map[string]string{"barad_session_id": "session-1", "barad_project_id": "default"}}},
 		Tabs:       []Tab{{TabID: "w1:t1", WorkspaceID: "w1", Label: "codex"}},
 		Panes:      []Pane{{PaneID: "w1:p1", TabID: "w1:t1", WorkspaceID: "w1", Tokens: map[string]string{"barad_session_id": "session-1", "barad_project_id": "default"}}},
 	}
@@ -118,7 +116,7 @@ func TestOpenSessionCreatesWorkspaceReusesTabFocusesAndMoves(t *testing.T) {
 	}
 	joined = joinCalls(calls)
 	for _, want := range []string{
-		"workspace rename w1 ☁  Fix OAuth",
+		"workspace rename w1 ☁ Fix OAuth",
 		"workspace report-metadata w1 --source barad --token barad_session_id=session-1 --token barad_project_id=proj-core",
 		"pane report-metadata w1:p1 --source barad --token barad_session_id=session-1 --token barad_project_id=proj-core",
 	} {
@@ -136,50 +134,6 @@ func TestOpenSessionCreatesWorkspaceReusesTabFocusesAndMoves(t *testing.T) {
 	wantShell := "plugin pane open --plugin barad.cloud --entrypoint shell --placement split --target-pane w1:p1 --direction right --focus --env BARAD_HERDR_SESSION=session-1"
 	if !strings.Contains(joined, wantShell) {
 		t.Fatalf("OpenShell = %q, want %q", joined, wantShell)
-	}
-}
-
-func TestPaletteFilteringAndNewSessionWizard(t *testing.T) {
-	authed := false
-	sessions := []wire.Session{
-		{SessionID: "session-a", Name: "Auth bug", ProjectID: "default", RuntimeVersion: 2, Agent: "codex", AgentAuthenticated: &authed},
-		{SessionID: "session-b", Name: "Landing polish", ProjectID: "proj-web", RuntimeVersion: 2, Agent: "opencode", MachineStatus: wire.MachineStatusHydrated},
-	}
-	projects := []wire.Project{
-		{ProjectID: "default", Name: "Default"},
-		{ProjectID: "proj-web", Name: "Web"},
-	}
-	m := newPaletteModel(sessions, projects, nil, map[string]bool{"session-a": true}, ActivePane{PaneID: "w1:p1", TabID: "w1:t1", SessionID: "session-a"}, false)
-
-	// Auth-required active session pins Sign in first.
-	entries := m.entries()
-	if len(entries) == 0 || entries[0].kind != entryLogin {
-		t.Fatalf("expected entryLogin first for unauthenticated active session, got %+v", entries)
-	}
-
-	// Filtering narrows to opencode session.
-	m.query = "opencode"
-	filtered := m.entries()
-	if len(filtered) != 1 || filtered[0].session.SessionID != "session-b" {
-		t.Fatalf("filtered = %+v, want only session-b", filtered)
-	}
-
-	// Start in New Session wizard -> pick Web (down + enter) -> pick OpenCode (5x down + enter).
-	wiz := newPaletteModel(sessions, projects, nil, nil, ActivePane{}, true)
-	if wiz.mode != modeNewProject {
-		t.Fatalf("expected modeNewProject, got %v", wiz.mode)
-	}
-	var mod tea.Model = wiz
-	mod, _ = mod.Update(tea.KeyPressMsg{Code: tea.KeyDown})
-	mod, _ = mod.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
-	wiz = mod.(paletteModel)
-	if wiz.mode != modeNewAgent || wiz.newProjID != "proj-web" {
-		t.Fatalf("expected modeNewAgent with proj-web, got mode=%v proj=%q", wiz.mode, wiz.newProjID)
-	}
-	mod, _ = mod.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
-	wiz = mod.(paletteModel)
-	if wiz.outcome == nil || wiz.outcome.action != entryNew || wiz.outcome.projectID != "proj-web" || wiz.outcome.agentID != "claude" {
-		t.Fatalf("unexpected wizard outcome: %+v", wiz.outcome)
 	}
 }
 
@@ -241,45 +195,9 @@ func TestHerdrHardeningBlocksShellAndFlagInjection(t *testing.T) {
 	if strings.HasPrefix(calls[0][2], "-") || strings.HasPrefix(calls[0][4], "-") || strings.Contains(calls[0][4], "\x1b") {
 		t.Fatalf("Notify allowed leading dash or escape: %v", calls[0])
 	}
-}
-
-func TestPalettePasteAndRenameBlankAndTrailingSpace(t *testing.T) {
-	sess := wire.Session{SessionID: "ses_1", Name: ""}
-	m := paletteModel{
-		w:       80,
-		h:       24,
-		mode:    modeBrowse,
-		activeS: &sess,
-	}
-
-	// Whitespace-only paste must not inject "barad".
-	next, _ := m.Update(tea.PasteMsg{Content: "   \n\t"})
-	m = next.(paletteModel)
-	if m.query != "" {
-		t.Fatalf("whitespace paste mutated query to %q, want empty", m.query)
-	}
-
-	// Renaming an unnamed session must start blank, not "barad".
-	m.mode = modeRename
-	m.input = ""
-	view := m.View().Content
-	if strings.Contains(view, "barad") {
-		t.Fatalf("empty rename view rendered fallback 'barad': %q", view)
-	}
-
-	// Typing a trailing space must stay visible while editing.
-	m.input = "my box "
-	view = m.View().Content
-	if !strings.Contains(view, "my box ") {
-		t.Fatalf("rename view dropped trailing space: %q", view)
-	}
 
 	// Notify with control-only body must omit --body rather than sending "--body barad".
-	var calls [][]string
-	hc := NewClientWithRunner(func(_ context.Context, args ...string) ([]byte, error) {
-		calls = append(calls, slices.Clone(args))
-		return []byte(`{"result":{}}`), nil
-	})
+	calls = nil
 	if err := hc.Notify(context.Background(), "Done", "\x1b"); err != nil {
 		t.Fatalf("Notify: %v", err)
 	}

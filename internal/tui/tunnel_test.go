@@ -63,8 +63,8 @@ func TestSlashTunnelStartBadgeOverlayAndStop(t *testing.T) {
 
 	// `/tunnel` with no args opens the Tunnels overlay listing the active forward.
 	_, ok = a.runSlash("/tunnel")
-	if !ok || a.ov == nil || a.ov.Title() != "Tunnels" {
-		t.Fatalf("expected Tunnels overlay, got %v", a.ov)
+	if _, isTM := a.topModal().(*tunnelModal); !ok || !isTM {
+		t.Fatalf("expected tunnelModal, got %T", a.topModal())
 	}
 
 	// `/tunnel stop` closes the session's tunnel cleanly.

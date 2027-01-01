@@ -7,6 +7,8 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/mattn/go-runewidth"
+
+	"github.com/barad-io/barad/internal/sessionutil"
 )
 
 // Editor is a text field: the multi-line message box or single-line filters/names.
@@ -127,10 +129,12 @@ func (e *Editor) vertical(dir, width int) {
 	}
 }
 
-// Insert puts s at the cursor (typing, or a paste).
+// Insert puts s at the cursor (typing, or a paste), sanitizing terminal
+// escape sequences and control characters at the input boundary.
 func (e *Editor) Insert(s string) {
 	s = strings.ReplaceAll(s, "\r\n", "\n")
 	s = strings.ReplaceAll(s, "\r", "\n")
+	s = sessionutil.SanitizeText(s)
 	if e.SingleLine {
 		s = strings.ReplaceAll(s, "\n", " ")
 		s = strings.ReplaceAll(s, "\t", " ")
@@ -145,14 +149,8 @@ func (e *Editor) Reset()        { e.Text, e.Pos = nil, 0 }
 
 // Set replaces the editor's entire text and places the cursor at the end.
 func (e *Editor) Set(s string) {
-	s = strings.ReplaceAll(s, "\r\n", "\n")
-	s = strings.ReplaceAll(s, "\r", "\n")
-	if e.SingleLine {
-		s = strings.ReplaceAll(s, "\n", " ")
-		s = strings.ReplaceAll(s, "\t", " ")
-	}
-	e.Text = []rune(s)
-	e.Pos = len(e.Text)
+	e.Reset()
+	e.Insert(s)
 }
 
 // AtFirstRow reports whether the cursor sits on the top visual row for width.

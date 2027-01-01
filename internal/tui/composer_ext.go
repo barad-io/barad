@@ -5,7 +5,6 @@ import (
 	"os"
 	"os/exec"
 	"path"
-	"slices"
 	"sort"
 	"strings"
 
@@ -376,7 +375,7 @@ func (a *app) maybeFetchAtDir() tea.Cmd {
 		return nil
 	}
 	a.wsFetchedDirs[sid][dir] = true
-	return a.fetchFiles(sid, dir, false)
+	return a.fetchFiles(sid, dir)
 }
 
 func rankAtMatch(prefix, candidate string) (int, bool) {
@@ -497,36 +496,7 @@ func (a *app) popQueuedPrompt(reqID string) tea.Cmd {
 		if res != nil && res.Text != "" {
 			text = res.Text
 		}
-		return effectMsg(func(a *app) tea.Cmd {
-			if err != nil {
-				a.flash("Could not cancel queued prompt: "+err.Error(), true)
-				if a.conv != nil && a.conv.id == sid {
-					return a.syncConv(a.conv)
-				}
-				return nil
-			}
-			if a.conv != nil && a.conv.id == sid {
-				a.conv.pending = slices.DeleteFunc(a.conv.pending, func(p api.PendingMessage) bool {
-					return p.RequestID == rid
-				})
-				a.conv.changed()
-				if trimmed := strings.TrimSpace(text); trimmed != "" {
-					cur := a.comp.Value()
-					if strings.TrimSpace(cur) == "" {
-						a.comp.Set(trimmed)
-					} else {
-						a.comp.Set(trimmed + "\n" + cur)
-					}
-					a.resetHistory()
-					a.saveCurrentDraft()
-					a.flash("Pulled queued prompt back into composer", false)
-				} else {
-					a.flash("Cancelled queued prompt", false)
-				}
-				return a.syncConv(a.conv)
-			}
-			return nil
-		})
+		return popPendingDoneMsg{sessionID: sid, reqID: rid, text: text, err: err}
 	})
 }
 
@@ -539,42 +509,74 @@ func (a *app) openQueueOverlay() tea.Cmd {
 		a.flash("No queued prompts", false)
 		return nil
 	}
-	ov := &listOverlay{
-		kind:   ovQueuedPrompts,
-		hint:   "Enter pop back to composer · Esc close",
-		topics: topicSession,
-		refresh: func(a *app, o *listOverlay) {
-			o.items = nil
-			if a.conv == nil {
-				o.title = "Queued prompts"
-				return
-			}
-			o.title = "Queued prompts (" + sessionTitle(a.conv.session) + ")"
-			for i := len(a.conv.pending) - 1; i >= 0; i-- {
-				p := a.conv.pending[i]
-				first, _, more := strings.Cut(strings.TrimSpace(p.Text), "\n")
-				if more {
-					first += " …"
-				}
-				if first == "" && len(p.Media) > 0 {
-					first = "[attachment]"
-				}
-				val := "queued"
-				if p.DeliveryMode == wire.DeliveryModeSteer {
-					val = "steering"
-				}
-				rid := p.RequestID
-				o.items = append(o.items, listItem{
-					label: first,
-					value: val,
-					run: func(a *app) tea.Cmd {
-						a.closeOverlayID(o.id)
-						return a.popQueuedPrompt(rid)
-					},
-				})
-			}
-		},
-	}
-	a.openOverlay(ov)
+	a.openModal(&queueModal{})
 	return nil
+}
+
+type queueModal struct {
+	nav listNav
+}
+
+func (m *queueModal) Animating(*app) bool { return false }
+
+func (m *queueModal) entries(a *app) ([]string, []modalRow) {
+	if a.conv == nil {
+		return nil, nil
+	}
+	n := len(a.conv.pending)
+	ids := make([]string, 0, n)
+	rows := make([]modalRow, 0, n)
+	for i := n - 1; i >= 0; i-- {
+		p := a.conv.pending[i]
+		first, _, more := strings.Cut(strings.TrimSpace(p.Text), "\n")
+		if more {
+			first += " …"
+		}
+		if first == "" && len(p.Media) > 0 {
+			first = "[attachment]"
+		}
+		val := "queued"
+		if p.DeliveryMode == wire.DeliveryModeSteer {
+			val = "steering"
+		}
+		ids = append(ids, p.RequestID)
+		rows = append(rows, modalRow{label: first, value: val})
+	}
+	return ids, rows
+}
+
+func (m *queueModal) Update(a *app, msg tea.Msg) tea.Cmd {
+	k, ok := msg.(tea.KeyPressMsg)
+	if !ok {
+		return nil
+	}
+	ks := k.String()
+	if ks == "esc" {
+		a.popModal()
+		return nil
+	}
+	ids, _ := m.entries(a)
+	if len(ids) == 0 {
+		return nil
+	}
+	if m.nav.key(ks, len(ids)) {
+		return nil
+	}
+	if ks == "enter" {
+		m.nav.clamp(len(ids))
+		rid := ids[m.nav.sel]
+		a.closeModal(m)
+		return a.popQueuedPrompt(rid)
+	}
+	return nil
+}
+
+func (m *queueModal) View(a *app, w, h int) []string {
+	title := "Queued prompts"
+	if a.conv != nil {
+		title = "Queued prompts (" + sessionTitle(a.conv.session) + ")"
+	}
+	_, rows := m.entries(a)
+	return renderModal(a, title, nil, "", rows, &m.nav, nil,
+		"Enter pop back to composer · Esc close", w, h)
 }

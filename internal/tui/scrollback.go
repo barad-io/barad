@@ -20,52 +20,48 @@ const (
 	scrollbackShrinkSettle  = 20 * time.Millisecond
 )
 
+// sbSettleMsg is the single timer message emitted after any alt-screen exit,
+// scrollback clear, or 1-frame cursor-parking shrink finishes settling.
+type sbSettleMsg struct{ gen uint64 }
+
 // scrollbackState coordinates primary-buffer raw CRLF commits with alt-screen
 // transitions, atomic scrollback clears (session switch / Ctrl+T / resize
 // redraw), and 1-frame cursor-parking shrinks so Bubble Tea's inline renderer
-// never emits CSI IL (which breaks scrollback in foot/Alacritty), never leaks
-// loading lines into scrollback, and never flashes blank frames on open.
+// never emits CSI IL (which breaks scrollback in foot/Alacritty) and never
+// diverges between committed block state and what was actually written.
 type scrollbackState struct {
-	phase           scrollbackPhase
-	wasAlt          bool
-	clearAfterAlt   bool
-	clearSessionID  string
-	needsClear      bool
-	gen             uint64
-	lastViewLines   int
-	lastChromeLines int
-	pending         []string
-	committed       map[string]bool
-	headerPrinted   bool
-	flushedWidth    int
+	phase         scrollbackPhase
+	wasAlt        bool
+	clearAfterAlt bool
+	needsClear    bool
+	gen           uint64
+	lastViewLines int
+	committed     map[string]bool
+	headerPrinted bool
+	flushedWidth  int
+	adHoc         []string // rare non-block lines (e.g. published share link)
 }
 
 func newScrollbackState() scrollbackState {
 	return scrollbackState{committed: map[string]bool{}}
 }
 
-func (sb *scrollbackState) canFlush(inAlt bool) bool {
-	return !inAlt && sb.phase != sbExitingAlt && sb.phase != sbClearing
-}
+func (sb *scrollbackState) isClearing() bool { return sb.phase == sbClearing }
 
-func (sb *scrollbackState) isClearing() bool {
-	return sb.phase == sbClearing
-}
-
-func (sb *scrollbackState) recordView(totalLines, chromeLines int) {
+func (sb *scrollbackState) recordView(totalLines int) {
 	sb.lastViewLines = totalLines
-	sb.lastChromeLines = chromeLines
 }
 
-func (sb *scrollbackState) startClear(sid string) tea.Cmd {
+func (sb *scrollbackState) startClear() tea.Cmd {
 	sb.phase = sbClearing
 	sb.needsClear = false
+	sb.clearAfterAlt = false
 	sb.gen++
 	gen := sb.gen
 	return tea.Sequence(
 		clearTerminalScrollback(),
 		tea.Tick(scrollbackClearSettle, func(time.Time) tea.Msg {
-			return scrollbackClearedMsg{id: sid, gen: gen}
+			return sbSettleMsg{gen: gen}
 		}),
 	)
 }
@@ -77,7 +73,7 @@ func (sb *scrollbackState) startShrink() tea.Cmd {
 	return tea.Sequence(
 		tea.ClearScreen,
 		tea.Tick(scrollbackShrinkSettle, func(time.Time) tea.Msg {
-			return flushPendingMsg{gen: gen}
+			return sbSettleMsg{gen: gen}
 		}),
 	)
 }
@@ -85,108 +81,51 @@ func (sb *scrollbackState) startShrink() tea.Cmd {
 // scheduleReset invalidates committed primary-scrollback blocks and schedules a
 // clean terminal scrollback wipe + re-flush (immediately if on primary buffer,
 // or right after exiting alt-screen if currently inside an overlay/pager).
-func (sb *scrollbackState) scheduleReset(sid string, inAlt bool) tea.Cmd {
+func (sb *scrollbackState) scheduleReset(inAlt bool) tea.Cmd {
 	sb.committed = map[string]bool{}
 	sb.headerPrinted = false
 	sb.flushedWidth = 0
-	sb.pending = nil
+	sb.adHoc = nil
 	sb.needsClear = false
 	if inAlt || sb.wasAlt {
 		sb.gen++
 		sb.clearAfterAlt = true
-		sb.clearSessionID = sid
 		if !inAlt && sb.phase == sbShrinking {
 			sb.phase = sbReady
 		}
 		return nil
 	}
-	return sb.startClear(sid)
+	return sb.startClear()
 }
 
 // onAltExit waits one FPS frame after leaving alt-screen before writing to or
 // clearing the primary buffer.
-func (sb *scrollbackState) onAltExit(currentSID string) tea.Cmd {
+func (sb *scrollbackState) onAltExit() tea.Cmd {
 	sb.phase = sbExitingAlt
 	sb.gen++
 	gen := sb.gen
-	clearAfter := sb.clearAfterAlt
-	sid := sb.clearSessionID
-	if sid == "" {
-		sid = currentSID
-	}
-	sb.clearAfterAlt = false
-	sb.clearSessionID = ""
 	return tea.Tick(scrollbackAltExitSettle, func(time.Time) tea.Msg {
-		return altExitedMsg{gen: gen, sessionID: sid, clearScrollback: clearAfter}
+		return sbSettleMsg{gen: gen}
 	})
 }
 
-func (sb *scrollbackState) onAltExited(msg altExitedMsg, currentSID string) (shouldFlush bool, cmd tea.Cmd) {
-	if msg.gen != sb.gen {
-		return false, nil
-	}
-	if msg.clearScrollback {
-		if currentSID != "" && (msg.sessionID == "" || currentSID == msg.sessionID) {
-			return false, sb.startClear(currentSID)
-		}
-		sb.phase = sbReady
-		return false, nil
-	}
-	if len(sb.pending) > 0 {
-		if sb.lastViewLines <= 1 {
-			sb.phase = sbReady
-			return true, sb.drain()
-		}
-		return false, sb.startShrink()
-	}
-	sb.phase = sbReady
-	return true, nil
-}
-
-func (sb *scrollbackState) onCleared(msg scrollbackClearedMsg, currentSID string) bool {
-	if msg.gen != sb.gen {
+// onSettle advances out of any settling phase when gen matches.
+func (sb *scrollbackState) onSettle(gen uint64) bool {
+	if gen != sb.gen {
 		return false
 	}
-	sb.phase = sbReady
-	return currentSID != "" && currentSID == msg.id
-}
-
-// queuePrint emits lines directly into the terminal's primary scrollback using
-// plain CRLF writes (zero CSI IL).
-//
-// When the previous inline View() was <= 1 line tall, Bubble Tea's relative
-// cursor y is already 0, so lines stream immediately in one atomic DECSET 2026
-// frame with zero blank-frame flicker. Otherwise, collapse the inline frame to
-// 1 line for one tick so Bubble Tea parks y at 0 before streaming; bursts
-// arriving while already shrinking coalesce into the same flush rather than
-// resetting the timer.
-func (sb *scrollbackState) queuePrint(lines []string) tea.Cmd {
-	if len(lines) == 0 {
-		return nil
-	}
-	if !sb.wasAlt && sb.phase == sbReady && len(sb.pending) == 0 && sb.lastViewLines <= 1 {
-		clearFirst := sb.needsClear
-		sb.needsClear = false
-		return writeScrollbackRaw(lines, clearFirst)
-	}
-	sb.pending = append(sb.pending, lines...)
-	if sb.wasAlt || sb.phase != sbReady {
-		return nil
-	}
-	return sb.startShrink()
-}
-
-func (sb *scrollbackState) onFlushPending(msg flushPendingMsg, inAlt bool) (bool, tea.Cmd) {
-	if msg.gen != sb.gen || len(sb.pending) == 0 || inAlt || sb.phase != sbShrinking {
-		return false, nil
+	if sb.phase == sbShrinking || sb.phase == sbClearing {
+		sb.lastViewLines = 1
 	}
 	sb.phase = sbReady
-	return true, sb.drain()
+	return true
 }
 
-func (sb *scrollbackState) drain() tea.Cmd {
-	lines := sb.pending
-	sb.pending = nil
+func (sb *scrollbackState) queueAdHoc(lines []string) {
+	sb.adHoc = append(sb.adHoc, lines...)
+}
+
+func (sb *scrollbackState) emit(lines []string) tea.Cmd {
 	if len(lines) == 0 {
 		return nil
 	}

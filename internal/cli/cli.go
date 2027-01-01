@@ -5,6 +5,7 @@ package cli
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -15,11 +16,12 @@ import (
 	"strings"
 	"text/tabwriter"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/term"
 
 	"github.com/barad-io/barad/internal/api"
-	"github.com/barad-io/barad/internal/tui"
+	"github.com/barad-io/barad/internal/sessionutil"
 )
 
 // pollEvery is how often a command that waits asks again: for a reply, a
@@ -29,10 +31,11 @@ var pollEvery = 2 * time.Second
 // A command runs one verb of a noun. Its flags are declared on fs; run gets
 // the arguments that are not flags.
 type command struct {
-	usage string // "projects new NAME [--provider P] …"
-	about string
-	flags func(fs *flag.FlagSet, c *call)
-	run   func(c *call) error
+	usage  string // "projects new NAME [--provider P] …"
+	about  string
+	rawOut bool // true for interactive shells or raw binary streams (files cat)
+	flags  func(fs *flag.FlagSet, c *call)
+	run    func(c *call) error
 }
 
 // call is one command's run: its client, arguments, flags and output.
@@ -118,7 +121,71 @@ func Run(ctx context.Context, client *api.Client, args []string, in io.Reader, o
 		return fmt.Errorf("%v\nusage: barad %s", err, cmd.usage)
 	}
 	c.args = positional
+	if !c.asJSON && !cmd.rawOut {
+		if _, tty := c.outTerminal(); tty {
+			sw := &sanitizingWriter{dst: c.out}
+			c.out = sw
+			defer sw.Flush()
+		}
+	}
 	return cmd.run(c)
+}
+
+// sanitizingWriter enforces terminal escape/control sanitization once at the
+// CLI output boundary for all human-readable TTY commands. Complete lines and
+// escape-free prompts flush immediately; bytes starting an escape or partial
+// UTF-8 rune wait until the line completes or Flush().
+type sanitizingWriter struct {
+	dst io.Writer
+	buf []byte
+}
+
+func (w *sanitizingWriter) Write(p []byte) (int, error) {
+	w.buf = append(w.buf, p...)
+	if nl := bytes.LastIndexByte(w.buf, '\n'); nl >= 0 {
+		if err := w.writeClean(w.buf[:nl+1]); err != nil {
+			return 0, err
+		}
+		w.buf = w.buf[nl+1:]
+	}
+	// Flush interactive prompts without a trailing newline (e.g. "[y/N] ")
+	// immediately when they contain no pending escape introducer or partial rune.
+	if len(w.buf) > 0 && !bytes.ContainsAny(w.buf, "\x1b\r") && utf8.Valid(w.buf) && !hasC1Rune(w.buf) {
+		if err := w.writeClean(w.buf); err != nil {
+			return 0, err
+		}
+		w.buf = w.buf[:0]
+	}
+	return len(p), nil
+}
+
+func (w *sanitizingWriter) Flush() error {
+	if len(w.buf) == 0 {
+		return nil
+	}
+	err := w.writeClean(w.buf)
+	w.buf = w.buf[:0]
+	return err
+}
+
+func (w *sanitizingWriter) writeClean(raw []byte) error {
+	clean := sessionutil.SanitizeText(string(raw))
+	if clean == "" {
+		return nil
+	}
+	_, err := io.WriteString(w.dst, clean)
+	return err
+}
+
+func hasC1Rune(b []byte) bool {
+	for i := 0; i < len(b); {
+		r, sz := utf8.DecodeRune(b[i:])
+		if r >= 0x80 && r <= 0x9f {
+			return true
+		}
+		i += sz
+	}
+	return false
 }
 
 // parse parses flags wherever they are among the arguments, stopping flag
@@ -205,23 +272,12 @@ func (c *call) say(value any, format string, args ...any) error {
 	if c.asJSON {
 		return c.json(value)
 	}
-	_, err := fmt.Fprintln(c.out, c.safeOut(fmt.Sprintf(format, args...)))
+	_, err := fmt.Fprintf(c.out, format+"\n", args...)
 	return err
 }
 
-func (c *call) safeOut(s string) string {
-	if _, tty := c.outTerminal(); tty {
-		return tui.SanitizeTerminalText(s)
-	}
-	return s
-}
-
 func (c *call) safeCell(s string) string {
-	if _, tty := c.outTerminal(); tty {
-		s = tui.SanitizeTerminalText(s)
-		s = strings.NewReplacer("\t", " ", "\r", " ", "\n", " ").Replace(s)
-	}
-	return s
+	return strings.NewReplacer("\t", " ", "\r", " ", "\n", " ").Replace(s)
 }
 
 // arg is the i-th positional argument, named for the error when it is missing.
@@ -241,7 +297,7 @@ func (c *call) confirm(question string) error {
 	if _, ok := c.terminal(); !ok {
 		return errors.New(question + " Run again with --yes to confirm.")
 	}
-	fmt.Fprint(c.out, c.safeOut(question)+" [y/N] ")
+	fmt.Fprint(c.out, question+" [y/N] ")
 	line, _ := bufio.NewReader(c.in).ReadString('\n')
 	if a := strings.ToLower(strings.TrimSpace(line)); a != "y" && a != "yes" {
 		return errors.New("nothing changed")
@@ -304,8 +360,8 @@ func (c *call) outTerminal() (int, bool) {
 
 // browse opens a page in the browser, and prints the URL if none opened.
 func (c *call) browse(page string) {
-	safe := tui.SanitizeTerminalText(page)
-	if tui.OpenURL(page) == nil {
+	safe := sessionutil.SanitizeText(page)
+	if sessionutil.OpenURL(page) == nil {
 		fmt.Fprintf(c.out, "If no browser opened, go to %s\n", safe)
 	} else {
 		fmt.Fprintf(c.out, "Open %s\n", safe)

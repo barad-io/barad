@@ -10,7 +10,7 @@ import (
 	"time"
 
 	"github.com/barad-io/barad/internal/fakeapi"
-	"github.com/barad-io/barad/internal/tui"
+	"github.com/barad-io/barad/internal/sessionutil"
 	"github.com/barad-io/barad/wire"
 )
 
@@ -28,9 +28,9 @@ func newBarad(t *testing.T) *barad {
 	t.Cleanup(f.Srv.Close)
 	b := &barad{t: t, f: f, dir: t.TempDir()}
 	pollEvery = 5 * time.Millisecond
-	open := tui.OpenURL
-	tui.OpenURL = func(u string) error { b.opened = append(b.opened, u); return nil }
-	t.Cleanup(func() { tui.OpenURL = open })
+	open := sessionutil.OpenURL
+	sessionutil.OpenURL = func(u string) error { b.opened = append(b.opened, u); return nil }
+	t.Cleanup(func() { sessionutil.OpenURL = open })
 	return b
 }
 

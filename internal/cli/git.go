@@ -36,23 +36,22 @@ var gitStatus = command{
 		}
 		switch {
 		case gh.SignedIn:
-			fmt.Fprintf(c.out, "GitHub     signed in as %s\n", c.safeOut(gh.Login))
+			fmt.Fprintf(c.out, "GitHub     signed in as %s\n", gh.Login)
 		case gh.Login != "":
-			fmt.Fprintf(c.out, "GitHub     %s must sign in again: barad git login\n", c.safeOut(gh.Login))
+			fmt.Fprintf(c.out, "GitHub     %s must sign in again: barad git login\n", gh.Login)
 		default:
 			fmt.Fprintln(c.out, "GitHub     signed out: barad git login")
 		}
-		fmt.Fprintf(c.out, "Commits    %s\n\nSOURCES\n", c.safeOut(describeIdentity(*id)))
+		fmt.Fprintf(c.out, "Commits    %s\n\nSOURCES\n", describeIdentity(*id))
 		for _, s := range sources {
-			fmt.Fprintf(c.out, "  %-24s %s\n", c.safeOut(s.Name), c.safeOut(s.ResourceID))
+			fmt.Fprintf(c.out, "  %-24s %s\n", s.Name, s.ResourceID)
 		}
 		if len(sources) == 0 {
 			fmt.Fprintln(c.out, "  none yet: barad git connect")
 		}
 		for _, in := range gh.Installations {
 			if in.SourceID == "" {
-				login := c.safeOut(in.AccountLogin)
-				fmt.Fprintf(c.out, "  %-24s not connected: barad git connect %s\n", login, login)
+				fmt.Fprintf(c.out, "  %-24s not connected: barad git connect %s\n", in.AccountLogin, in.AccountLogin)
 			}
 		}
 		return nil

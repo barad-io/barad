@@ -96,7 +96,7 @@ func TestHerdrReporterLifecycleAndResumeArgs(t *testing.T) {
 	if !strings.Contains(c1, "pane report-metadata w1:p1") || !strings.Contains(c1, "--display-agent cloud VM · Core") || !strings.Contains(c1, "barad_session_id=session-abc123") || !strings.Contains(c1, "barad_project_id=proj-core") {
 		t.Fatalf("unexpected metadata call: %q", c1)
 	}
-	if strings.Join(calls[2], " ") != "workspace rename w1 ☁  Fix auth" {
+	if strings.Join(calls[2], " ") != "workspace rename w1 ☁ Fix auth" {
 		t.Fatalf("unexpected workspace rename call: %v", calls[2])
 	}
 	if strings.Join(calls[3], " ") != "tab rename w1:t1 codex" {

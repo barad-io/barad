@@ -40,7 +40,8 @@ type tunnelClosedMsg struct {
 func (a *app) handleTunnelCommand(arg string) tea.Cmd {
 	fields := strings.Fields(strings.TrimSpace(arg))
 	if len(fields) == 0 {
-		return a.openTunnelOverlay()
+		a.openModal(&tunnelModal{})
+		return nil
 	}
 	sub := strings.ToLower(fields[0])
 	if sub == "stop" || sub == "close" || sub == "rm" {
@@ -86,7 +87,6 @@ func (a *app) startTunnels(rawSpecs []string) tea.Cmd {
 			added = append(added, formatForwardShort(fwd))
 		}
 		a.flash("Tunneling "+strings.Join(added, ", "), false)
-		a.refreshTunnelOverlay()
 		return nil
 	}
 
@@ -112,7 +112,6 @@ func (a *app) onTunnelOpened(msg tunnelOpenedMsg) tea.Cmd {
 	if a.tunnels == nil {
 		a.tunnels = map[string]*activeTunnel{}
 	}
-	// If another dial finished concurrently, reuse it and close the duplicate.
 	at := a.tunnels[msg.sessionID]
 	var watchCmd tea.Cmd
 	if at == nil {
@@ -137,13 +136,11 @@ func (a *app) onTunnelOpened(msg tunnelOpenedMsg) tea.Cmd {
 				watchCmd = nil
 			}
 			a.flash(err.Error(), true)
-			a.refreshTunnelOverlay()
 			return watchCmd
 		}
 		added = append(added, formatForwardShort(fwd))
 	}
 	a.flash("Tunneling "+strings.Join(added, ", "), false)
-	a.refreshTunnelOverlay()
 	return watchCmd
 }
 
@@ -160,7 +157,6 @@ func (a *app) onTunnelClosed(msg tunnelClosedMsg) {
 		return
 	}
 	delete(a.tunnels, msg.sessionID)
-	a.refreshTunnelOverlay()
 	if msg.err != nil {
 		a.flash("Tunnel disconnected ("+at.sessionName+")", true)
 	}
@@ -177,19 +173,16 @@ func (a *app) stopTunnelArgs(args []string) tea.Cmd {
 				delete(a.tunnels, a.conv.id)
 				at.sess.Close()
 				a.flash("Stopped tunnels for "+at.sessionName, false)
-				a.refreshTunnelOverlay()
 				return nil
 			}
 		}
 		a.closeAllTunnels()
 		a.flash("Stopped all tunnels", false)
-		a.refreshTunnelOverlay()
 		return nil
 	}
 	if strings.EqualFold(args[0], "all") {
 		a.closeAllTunnels()
 		a.flash("Stopped all tunnels", false)
-		a.refreshTunnelOverlay()
 		return nil
 	}
 	port, err := strconv.Atoi(strings.TrimPrefix(args[0], ":"))
@@ -204,7 +197,6 @@ func (a *app) stopTunnelArgs(args []string) tea.Cmd {
 				at.sess.Close()
 			}
 			a.flash(fmt.Sprintf("Stopped tunnel on :%d", port), false)
-			a.refreshTunnelOverlay()
 			return nil
 		}
 	}
@@ -219,117 +211,126 @@ func (a *app) closeAllTunnels() {
 	}
 }
 
-func (a *app) openTunnelOverlay() tea.Cmd {
-	a.openOverlay(a.newTunnelOverlay())
+type tunnelModal struct {
+	nav listNav
+	pr  promptState
+}
+
+func (m *tunnelModal) Animating(*app) bool { return false }
+
+type tunnelRowInfo struct {
+	sid  string
+	name string
+	fwd  tunnel.Forward
+}
+
+func (m *tunnelModal) entries(a *app) ([]tunnelRowInfo, []modalRow) {
+	var fwds []tunnelRowInfo
+	for sid, at := range a.tunnels {
+		for _, f := range at.sess.Forwards() {
+			fwds = append(fwds, tunnelRowInfo{sid: sid, name: at.sessionName, fwd: f})
+		}
+	}
+	sort.Slice(fwds, func(i, j int) bool {
+		if fwds[i].fwd.LocalPort != fwds[j].fwd.LocalPort {
+			return fwds[i].fwd.LocalPort < fwds[j].fwd.LocalPort
+		}
+		return fwds[i].sid < fwds[j].sid
+	})
+	rows := make([]modalRow, 0, len(fwds)+2)
+	for _, r := range fwds {
+		val := fmt.Sprintf("vm:%d", r.fwd.RemotePort)
+		if r.fwd.ActiveConns > 0 {
+			val += fmt.Sprintf(" · %d active", r.fwd.ActiveConns)
+		}
+		if a.conv == nil || r.sid != a.conv.id {
+			val += " · " + r.name
+		}
+		val += " · Enter to stop"
+		rows = append(rows, modalRow{label: r.fwd.LocalAddr(), value: val})
+	}
+	rows = append(rows, modalRow{label: "+ Forward port(s)…", value: "3000 or 8080:3000"})
+	if len(fwds) > 0 {
+		rows = append(rows, modalRow{label: "Stop all tunnels", value: fmt.Sprintf("%d active", len(fwds)), danger: true})
+	}
+	return fwds, rows
+}
+
+func (m *tunnelModal) Update(a *app, msg tea.Msg) tea.Cmd {
+	if cmd, handled := m.pr.update(a, msg, false); handled {
+		return cmd
+	}
+	k, ok := msg.(tea.KeyPressMsg)
+	if !ok {
+		return nil
+	}
+	ks := k.String()
+	if ks == "esc" {
+		a.popModal()
+		return nil
+	}
+	fwds, rows := m.entries(a)
+	if m.nav.key(ks, len(rows)) {
+		return nil
+	}
+	if ks == "enter" {
+		m.nav.clamp(len(rows))
+		switch {
+		case m.nav.sel < len(fwds):
+			return a.stopTunnelArgs([]string{strconv.Itoa(fwds[m.nav.sel].fwd.LocalPort)})
+		case m.nav.sel == len(fwds):
+			m.pr.openInput("Port(s) to forward (e.g. 3000 or 8080:3000 5173):", "", false, false, func(a *app, value string) tea.Cmd {
+				fields := strings.Fields(strings.TrimSpace(value))
+				if len(fields) == 0 {
+					return nil
+				}
+				return a.startTunnels(fields)
+			})
+		default:
+			return a.stopTunnelArgs([]string{"all"})
+		}
+	}
 	return nil
 }
 
-func (a *app) refreshTunnelOverlay() {
-	a.notifyOverlay(topicTunnels)
+func (m *tunnelModal) View(a *app, w, h int) []string {
+	_, rows := m.entries(a)
+	return renderModal(a, "Tunnels", nil, "", rows, &m.nav, &m.pr,
+		"Enter select · /tunnel 3000 · /tunnel stop · Esc close", w, h)
 }
 
-func (a *app) newTunnelOverlay() *listOverlay {
-	return &listOverlay{
-		kind:   ovTunnels,
-		title:  "Tunnels",
-		hint:   "Enter select · /tunnel 3000 · /tunnel stop · Esc close",
-		topics: topicTunnels,
-		refresh: func(a *app, o *listOverlay) {
-			var items []listItem
-			type row struct {
-				sid  string
-				name string
-				fwd  tunnel.Forward
+func (a *app) tunnelBadge() string {
+	var ports []int
+	if a.conv != nil {
+		if at := a.tunnels[a.conv.id]; at != nil {
+			for _, f := range at.sess.Forwards() {
+				ports = append(ports, f.LocalPort)
 			}
-			var rows []row
-			for sid, at := range a.tunnels {
-				for _, f := range at.sess.Forwards() {
-					rows = append(rows, row{sid: sid, name: at.sessionName, fwd: f})
-				}
-			}
-			sort.Slice(rows, func(i, j int) bool {
-				if rows[i].fwd.LocalPort != rows[j].fwd.LocalPort {
-					return rows[i].fwd.LocalPort < rows[j].fwd.LocalPort
-				}
-				return rows[i].sid < rows[j].sid
-			})
-			for _, r := range rows {
-				r := r
-				val := fmt.Sprintf("vm:%d", r.fwd.RemotePort)
-				if r.fwd.ActiveConns > 0 {
-					val += fmt.Sprintf(" · %d active", r.fwd.ActiveConns)
-				}
-				if a.conv == nil || r.sid != a.conv.id {
-					val += " · " + r.name
-				}
-				val += " · Enter to stop"
-				items = append(items, listItem{
-					label: r.fwd.LocalAddr(),
-					value: val,
-					run: func(a *app) tea.Cmd {
-						return a.stopTunnelArgs([]string{strconv.Itoa(r.fwd.LocalPort)})
-					},
-				})
-			}
-			items = append(items, listItem{
-				label: "+ Forward port(s)…",
-				value: "3000 or 8080:3000",
-				run: func(a *app) tea.Cmd {
-					o.input = &inputPrompt{
-						label:  "Port(s) to forward (e.g. 3000 or 8080:3000 5173):",
-						editor: Editor{SingleLine: true},
-						submit: func(a *app, value string) tea.Cmd {
-							fields := strings.Fields(strings.TrimSpace(value))
-							if len(fields) == 0 {
-								return nil
-							}
-							return a.startTunnels(fields)
-						},
-					}
-					return nil
-				},
-			})
-			if len(rows) > 0 {
-				items = append(items, listItem{
-					label:  "Stop all tunnels",
-					value:  fmt.Sprintf("%d active", len(rows)),
-					danger: true,
-					run: func(a *app) tea.Cmd {
-						return a.stopTunnelArgs([]string{"all"})
-					},
-				})
-			}
-			o.items = items
-		},
+		}
 	}
+	if len(ports) == 0 {
+		for _, at := range a.tunnels {
+			for _, f := range at.sess.Forwards() {
+				ports = append(ports, f.LocalPort)
+			}
+		}
+	}
+	if len(ports) == 0 {
+		return ""
+	}
+	sort.Ints(ports)
+	if len(ports) == 1 {
+		return fmt.Sprintf("⇄ :%d", ports[0])
+	}
+	if len(ports) == 2 {
+		return fmt.Sprintf("⇄ :%d,:%d", ports[0], ports[1])
+	}
+	return fmt.Sprintf("⇄ :%d +%d", ports[0], len(ports)-1)
 }
 
 func formatForwardShort(f tunnel.Forward) string {
 	if f.LocalPort == int(f.RemotePort) {
-		return fmt.Sprintf("%s:%d", f.BindHost, f.LocalPort)
+		return fmt.Sprintf(":%d", f.LocalPort)
 	}
-	return fmt.Sprintf("%s:%d→%d", f.BindHost, f.LocalPort, f.RemotePort)
-}
-
-// tunnelBadge returns a compact footer badge when local tunnels are active.
-func (a *app) tunnelBadge() string {
-	var fwds []tunnel.Forward
-	for _, at := range a.tunnels {
-		fwds = append(fwds, at.sess.Forwards()...)
-	}
-	if len(fwds) == 0 {
-		return ""
-	}
-	sort.Slice(fwds, func(i, j int) bool { return fwds[i].LocalPort < fwds[j].LocalPort })
-	if len(fwds) == 1 {
-		f := fwds[0]
-		if f.LocalPort == int(f.RemotePort) {
-			return fmt.Sprintf("⇄ :%d", f.LocalPort)
-		}
-		return fmt.Sprintf("⇄ :%d→%d", f.LocalPort, f.RemotePort)
-	}
-	if len(fwds) == 2 {
-		return fmt.Sprintf("⇄ :%d,:%d", fwds[0].LocalPort, fwds[1].LocalPort)
-	}
-	return fmt.Sprintf("⇄ %d ports", len(fwds))
+	return fmt.Sprintf(":%d→%d", f.LocalPort, f.RemotePort)
 }

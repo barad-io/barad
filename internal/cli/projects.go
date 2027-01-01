@@ -50,10 +50,10 @@ var projectsShow = command{
 		if c.asJSON {
 			return c.json(map[string]any{"project": p, "environment": env.Variables})
 		}
-		fmt.Fprintf(c.out, "%s  (%s)\n\n", c.safeOut(p.Name), c.safeOut(p.ProjectID))
-		fmt.Fprintf(c.out, "  agent         %s\n", c.safeOut(describeAgent(p.Agent)))
-		fmt.Fprintf(c.out, "  repositories  %s\n", c.safeOut(describeRepos(p.Repositories)))
-		fmt.Fprintf(c.out, "  environment   %s\n", c.safeOut(describeEnv(env.Variables)))
+		fmt.Fprintf(c.out, "%s  (%s)\n\n", p.Name, p.ProjectID)
+		fmt.Fprintf(c.out, "  agent         %s\n", describeAgent(p.Agent))
+		fmt.Fprintf(c.out, "  repositories  %s\n", describeRepos(p.Repositories))
+		fmt.Fprintf(c.out, "  environment   %s\n", describeEnv(env.Variables))
 		return nil
 	},
 }

@@ -16,30 +16,6 @@ import (
 	"github.com/barad-io/barad/wire"
 )
 
-// overlay is any on-demand modal rendered inside the live bottom region
-// without touching primary scrollback.
-type overlay interface {
-	Title() string
-	Key(a *app, k tea.KeyPressMsg) tea.Cmd
-	View(a *app, w, maxH int) []Line
-}
-
-// renderOverlayFrame wraps an overlay's lines in a crisp minimal top/bottom
-// divider frame (no heavy box borders that break narrow Rex/tmux splits).
-func renderOverlayFrame(ov overlay, a *app, w, maxH int) []Line {
-	w = max(w, 28)
-	title := ansi.Truncate(singleLinePaste(ov.Title()), max(8, w-4), "…")
-	head := Line{S("── ", Fg(BorderDefault)), S(title, SAccent.Bold(true)), S(" ", Fg(BorderDefault))}
-	if rem := w - head.Width(); rem > 0 {
-		head = append(head, S(strings.Repeat("─", rem), Fg(BorderDefault)))
-	}
-	body := ov.View(a, w, max(6, maxH-2))
-	out := make([]Line, 0, len(body)+2)
-	out = append(out, head)
-	out = append(out, body...)
-	return out
-}
-
 // ---------------------------------------------------------------- /sessions fuzzy picker
 
 const (
@@ -55,6 +31,8 @@ type pickerOverlay struct {
 	lastSel     int
 	preselected bool
 }
+
+func (p *pickerOverlay) Animating(*app) bool { return false }
 
 func (p *pickerOverlay) selIDFor(idx int, rows []wire.Session, newIdx, markAllIdx int) string {
 	switch {
@@ -121,15 +99,13 @@ func (a *app) openPicker(initialQuery string) tea.Cmd {
 	if initialQuery != "" {
 		ov.filter.Insert(initialQuery)
 	}
-	a.ov = ov
+	a.openModal(ov)
 	return a.list()
 }
 
-func (p *pickerOverlay) Title() string { return "Sessions  (Ctrl+P)" }
-
 func (p *pickerOverlay) projectTabs(a *app) []struct{ id, label string } {
 	tabs := []struct{ id, label string }{{"", "All"}, {wire.DefaultProjectID, wire.DefaultProjectName}}
-	for _, pr := range a.projects {
+	for _, pr := range a.projects.data {
 		if pr.ProjectID != wire.DefaultProjectID && pr.ClosingAt.IsZero() {
 			tabs = append(tabs, struct{ id, label string }{pr.ProjectID, pr.Name})
 		}
@@ -192,7 +168,21 @@ func (p *pickerOverlay) filtered(a *app) []wire.Session {
 	return out
 }
 
-func (p *pickerOverlay) Key(a *app, k tea.KeyPressMsg) tea.Cmd {
+func (p *pickerOverlay) Update(a *app, msg tea.Msg) tea.Cmd {
+	switch m := msg.(type) {
+	case tea.PasteMsg:
+		p.filter.SingleLine = true
+		p.filter.Insert(m.Content)
+		p.sel = 0
+		p.selID = ""
+		return nil
+	case tea.KeyPressMsg:
+		return p.key(a, m)
+	}
+	return nil
+}
+
+func (p *pickerOverlay) key(a *app, k tea.KeyPressMsg) tea.Cmd {
 	rows := p.filtered(a)
 	var unreadRows []wire.Session
 	for _, s := range rows {
@@ -239,7 +229,7 @@ func (p *pickerOverlay) Key(a *app, k tea.KeyPressMsg) tea.Cmd {
 	switch k.String() {
 	case "esc":
 		if a.conv != nil {
-			a.ov = nil
+			a.closeModals()
 			return nil
 		}
 		return a.quit()
@@ -283,7 +273,7 @@ func (p *pickerOverlay) Key(a *app, k tea.KeyPressMsg) tea.Cmd {
 			return markAllRead()
 		}
 		chosen := rows[p.sel]
-		a.ov = nil
+		a.closeModals()
 		return a.attachSession(chosen)
 	}
 	p.filter.SingleLine = true
@@ -296,7 +286,11 @@ func (p *pickerOverlay) Key(a *app, k tea.KeyPressMsg) tea.Cmd {
 	return nil
 }
 
-func (p *pickerOverlay) View(a *app, w, maxH int) []Line {
+func (p *pickerOverlay) View(a *app, w, h int) []string {
+	return modalFrame(a, "Sessions  (Ctrl+P)", p.bodyLines(a, max(w, 28), max(6, h-3)), w, h)
+}
+
+func (p *pickerOverlay) bodyLines(a *app, w, maxH int) []Line {
 	tabs := p.projectTabs(a)
 	if p.projectIdx >= len(tabs) {
 		p.projectIdx = 0
@@ -319,7 +313,6 @@ func (p *pickerOverlay) View(a *app, w, maxH int) []Line {
 	p.syncSelection(a, rows, newIdx, markAllIdx, total)
 
 	var out []Line
-	// Project filter tabs.
 	var tabLine Line
 	for i, t := range tabs {
 		if i > 0 {
@@ -345,10 +338,9 @@ func (p *pickerOverlay) View(a *app, w, maxH int) []Line {
 		return out
 	}
 
-	// Build display rows with explicit section headers so sort order is obvious.
 	type dispRow struct {
 		header string
-		selIdx int // -1 for header, 0..len(rows)-1 for session, newIdx for "+ New session", markAllIdx for "Mark all read"
+		selIdx int
 	}
 	var disp []dispRow
 	groupName := func(g api.Group) string {
@@ -380,7 +372,6 @@ func (p *pickerOverlay) View(a *app, w, maxH int) []Line {
 		disp = append(disp, dispRow{selIdx: markAllIdx})
 	}
 
-	// Find display row matching p.sel and keep it scrolled into view.
 	selDisp := 0
 	for i, d := range disp {
 		if d.selIdx == p.sel {
@@ -393,7 +384,6 @@ func (p *pickerOverlay) View(a *app, w, maxH int) []Line {
 	if selDisp >= listH {
 		start = selDisp - listH + 1
 	}
-	// If the row immediately above start is the header for our first visible item, include it when possible.
 	if start > 0 && disp[start-1].selIdx == -1 && selDisp-start < listH-1 {
 		start--
 	}
@@ -503,7 +493,21 @@ func (p *pickerOverlay) View(a *app, w, maxH int) []Line {
 
 // ---------------------------------------------------------------- /new modal
 
-type newSessionForm struct {
+type newSessionField uint8
+
+const (
+	nsProject newSessionField = iota
+	nsHarness
+	nsModel
+	nsEffort
+	nsFast
+	nsName
+	nsRepos
+	nsPrompt
+	nsSubmit
+)
+
+type newSessionModal struct {
 	projectIdx  int
 	agentIdx    int
 	modelIdx    int
@@ -511,57 +515,64 @@ type newSessionForm struct {
 	effortIdx   int
 	fastMode    bool
 	name        string
-	prompt      string
+	promptText  string
 	selectedRep map[string]bool
 	touched     bool
 	errMsg      string
+	busy        string
+	nav         listNav
+	pr          promptState
 }
 
 func (a *app) openNewSession(initialPrompt string) tea.Cmd {
-	f := &newSessionForm{
-		prompt:      initialPrompt,
+	m := &newSessionModal{
+		promptText:  initialPrompt,
 		selectedRep: map[string]bool{},
 	}
-	f.applyProjectDefaults(a)
+	m.applyProjectDefaults(a)
 	var cmds []tea.Cmd
-	if len(a.agents) == 0 {
+	if len(a.agents.data) == 0 {
 		cmds = append(cmds, a.loadAgents())
 	}
-	if !a.projectsLoaded && !a.projectsLoading {
+	if !a.projects.loaded && !a.projects.loading {
 		cmds = append(cmds, a.loadProjects())
 	}
-	if !a.reposLoaded {
+	if !a.repos.loaded {
 		cmds = append(cmds, a.loadRepos())
 	}
-	a.openOverlay(a.newNewSessionOverlay(f))
+	a.openModal(m)
 	return tea.Batch(cmds...)
 }
 
-func (f *newSessionForm) projects(a *app) []wire.Project {
-	return sessionutil.OpenProjects(a.projects)
+func (m *newSessionModal) Animating(a *app) bool {
+	return m.busy != "" || (a.agents.loading && len(a.agents.data) == 0) || a.repos.loading
 }
 
-func (f *newSessionForm) currentAgent(a *app) wire.AgentSpec {
-	if len(a.agents) == 0 {
+func (m *newSessionModal) projects(a *app) []wire.Project {
+	return sessionutil.OpenProjects(a.projects.data)
+}
+
+func (m *newSessionModal) currentAgent(a *app) wire.AgentSpec {
+	if len(a.agents.data) == 0 {
 		return wire.AgentSpec{ID: "claude", Label: "Claude Code", DefaultModel: "default"}
 	}
-	if f.agentIdx >= len(a.agents) {
-		f.agentIdx = 0
+	if m.agentIdx >= len(a.agents.data) {
+		m.agentIdx = 0
 	}
-	return a.agents[f.agentIdx]
+	return a.agents.data[m.agentIdx]
 }
 
-func (f *newSessionForm) currentModel(a *app) wire.AgentModelSpec {
-	ag := f.currentAgent(a)
-	if f.modelIdx == len(ag.Models) {
-		id := strings.TrimSpace(f.customModel)
+func (m *newSessionModal) currentModel(a *app) wire.AgentModelSpec {
+	ag := m.currentAgent(a)
+	if m.modelIdx == len(ag.Models) {
+		id := strings.TrimSpace(m.customModel)
 		if id == "" {
 			id = "custom…"
 		}
 		ms := wire.AgentModelSpec{ID: id, Label: id, SupportsReasoningEffort: true, Efforts: []wire.ReasoningEffort{"low", "medium", "high"}, DefaultEffort: "high"}
-		for _, m := range ag.Models {
-			if m.ID == ag.DefaultModel || m.ID == "default" {
-				ms.SupportsReasoningEffort, ms.Efforts, ms.DefaultEffort = m.SupportsReasoningEffort, m.Efforts, m.DefaultEffort
+		for _, spec := range ag.Models {
+			if spec.ID == ag.DefaultModel || spec.ID == "default" {
+				ms.SupportsReasoningEffort, ms.Efforts, ms.DefaultEffort = spec.SupportsReasoningEffort, spec.Efforts, spec.DefaultEffort
 				break
 			}
 		}
@@ -570,55 +581,55 @@ func (f *newSessionForm) currentModel(a *app) wire.AgentModelSpec {
 	if len(ag.Models) == 0 {
 		return wire.AgentModelSpec{ID: "default", Label: "CLI Default"}
 	}
-	if f.modelIdx >= len(ag.Models) {
-		f.modelIdx = 0
+	if m.modelIdx >= len(ag.Models) {
+		m.modelIdx = 0
 	}
-	return ag.Models[f.modelIdx]
+	return ag.Models[m.modelIdx]
 }
 
-func (f *newSessionForm) applyProjectDefaults(a *app) {
-	ps := f.projects(a)
-	if f.projectIdx >= len(ps) {
-		f.projectIdx = 0
+func (m *newSessionModal) applyProjectDefaults(a *app) {
+	ps := m.projects(a)
+	if m.projectIdx >= len(ps) {
+		m.projectIdx = 0
 	}
-	p := ps[f.projectIdx]
-	f.selectedRep = map[string]bool{}
+	p := ps[m.projectIdx]
+	m.selectedRep = map[string]bool{}
 	for _, r := range p.Repositories {
-		f.selectedRep[strings.ToLower(r.Repository)] = true
+		m.selectedRep[strings.ToLower(r.Repository)] = true
 	}
 	if p.Agent != nil {
 		if p.Agent.Agent != "" {
-			for i, ag := range a.agents {
+			for i, ag := range a.agents.data {
 				if strings.EqualFold(ag.ID, p.Agent.Agent) {
-					f.agentIdx = i
+					m.agentIdx = i
 					break
 				}
 			}
 		}
-		ag := f.currentAgent(a)
-		f.modelIdx = 0
+		ag := m.currentAgent(a)
+		m.modelIdx = 0
 		if p.Agent.Model != "" {
 			found := false
-			for i, m := range ag.Models {
-				if m.ID == p.Agent.Model {
-					f.modelIdx, found = i, true
+			for i, spec := range ag.Models {
+				if spec.ID == p.Agent.Model {
+					m.modelIdx, found = i, true
 					break
 				}
 			}
 			if !found {
-				f.modelIdx = len(ag.Models)
-				f.customModel = p.Agent.Model
+				m.modelIdx = len(ag.Models)
+				m.customModel = p.Agent.Model
 			}
 		}
-		f.syncEffortDefault(a, p.Agent.ReasoningEffort)
+		m.syncEffortDefault(a, p.Agent.ReasoningEffort)
 	} else {
-		f.syncEffortDefault(a, "")
+		m.syncEffortDefault(a, "")
 	}
 }
 
-func (f *newSessionForm) syncEffortDefault(a *app, prefer wire.ReasoningEffort) {
-	ms := f.currentModel(a)
-	f.effortIdx = 0
+func (m *newSessionModal) syncEffortDefault(a *app, prefer wire.ReasoningEffort) {
+	ms := m.currentModel(a)
+	m.effortIdx = 0
 	if !ms.SupportsReasoningEffort || len(ms.Efforts) == 0 {
 		return
 	}
@@ -627,294 +638,267 @@ func (f *newSessionForm) syncEffortDefault(a *app, prefer wire.ReasoningEffort) 
 		target = ms.DefaultEffort
 	}
 	if i := slices.Index(ms.Efforts, target); i >= 0 {
-		f.effortIdx = i
+		m.effortIdx = i
 	}
 }
 
-func (a *app) newNewSessionOverlay(f *newSessionForm) *listOverlay {
-	ov := &listOverlay{
-		kind:   ovNewSession,
-		title:  "New session",
-		hint:   "↑/↓ move · ←/→ cycle · Enter edit/create · Esc cancel",
-		topics: topicAgents | topicProjects | topicRepos,
-		animating: func(a *app) bool {
-			return a.reposLoading
-		},
+func (m *newSessionModal) rows(a *app) ([]newSessionField, []modalRow) {
+	if !m.touched {
+		m.applyProjectDefaults(a)
 	}
-	ov.onCreateErr = func(a *app, err error) {
-		f.errMsg = err.Error()
-		ov.sync(a)
+	if a.agents.loading && len(a.agents.data) == 0 {
+		return nil, nil
 	}
-	ov.refresh = func(a *app, o *listOverlay) {
-		if !f.touched {
-			f.applyProjectDefaults(a)
+	ps := m.projects(a)
+	projName := wire.DefaultProjectName
+	if m.projectIdx < len(ps) {
+		projName = ps[m.projectIdx].Name
+	}
+	ag := m.currentAgent(a)
+	ms := m.currentModel(a)
+	modelVal := formatModelOptionLabel(ag, ms)
+	if m.modelIdx == len(ag.Models) {
+		if v := strings.TrimSpace(m.customModel); v != "" {
+			modelVal = "custom: " + v + " (Enter to edit)"
+		} else {
+			modelVal = "Custom model ID… (Enter to type)"
 		}
-		o.items = nil
-		o.headerFn = nil
-		o.onKey = nil
-		if a.agentsLoading && len(a.agents) == 0 {
-			o.loading = "Loading harnesses & models…"
-			return
+	}
+	fields := []newSessionField{nsProject, nsHarness, nsModel}
+	rows := []modalRow{
+		{label: "Project", value: "◂ " + projName + " ▸"},
+		{label: "Harness", value: "◂ " + ag.Label + " (" + ag.ID + ") ▸"},
+		{label: "Model", value: "◂ " + modelVal + " ▸"},
+	}
+	if ms.SupportsReasoningEffort && len(ms.Efforts) > 0 {
+		effortVal := string(ms.Efforts[min(m.effortIdx, len(ms.Efforts)-1)])
+		fields = append(fields, nsEffort)
+		rows = append(rows, modalRow{label: "Effort", value: "◂ " + effortVal + " ▸"})
+	}
+	if ag.ID == "codex" {
+		fm := "off"
+		if m.fastMode {
+			fm = "on (fast tier)"
 		}
-		o.loading = ""
-		if f.errMsg != "" {
-			o.headerFn = func(a *app, w int) []Line { return []Line{{S("  ✕ "+singleLinePaste(f.errMsg), SDanger)}} }
+		fields = append(fields, nsFast)
+		rows = append(rows, modalRow{label: "Fast mode", value: "◂ " + fm + " ▸"})
+	}
+	nameVal := strings.TrimSpace(m.name)
+	if nameVal == "" {
+		nameVal = "(auto-generated)"
+	}
+	promptVal := strings.TrimSpace(m.promptText)
+	if promptVal == "" {
+		promptVal = "(optional)"
+	}
+	var repNames []string
+	for k, v := range m.selectedRep {
+		if v {
+			repNames = append(repNames, k)
 		}
-		promptInput := func(label, initial string, multiline bool, apply func(string)) {
-			ed := Editor{SingleLine: !multiline}
-			if initial != "" {
-				ed.Insert(initial)
-			}
-			o.input = &inputPrompt{
-				label:     label,
-				editor:    ed,
-				multiline: multiline,
-				submit: func(a *app, val string) tea.Cmd {
-					apply(val)
-					o.sync(a)
-					return nil
-				},
-			}
+	}
+	sort.Strings(repNames)
+	reposVal := "none (Enter to pick)"
+	if a.repos.loading {
+		if len(repNames) > 0 {
+			reposVal = strings.Join(repNames, ", ") + " · " + Spinner[a.frame%len(Spinner)] + " loading repos…"
+		} else {
+			reposVal = Spinner[a.frame%len(Spinner)] + " loading repositories…"
 		}
+	} else if len(repNames) > 0 {
+		reposVal = strings.Join(repNames, ", ") + " (Enter to pick)"
+	}
+	fields = append(fields, nsName, nsRepos, nsPrompt, nsSubmit)
+	rows = append(rows,
+		modalRow{label: "Name", value: nameVal},
+		modalRow{label: "Repos", value: reposVal},
+		modalRow{label: "Prompt", value: promptVal},
+		modalRow{label: "[ Create session ]", accent: true},
+	)
+	return fields, rows
+}
 
-		ps := f.projects(a)
-		projName := wire.DefaultProjectName
-		if f.projectIdx < len(ps) {
-			projName = ps[f.projectIdx].Name
+func (m *newSessionModal) Update(a *app, msg tea.Msg) tea.Cmd {
+	if cm, ok := msg.(sessionCreatedMsg); ok {
+		m.busy = ""
+		if cm.err != nil {
+			m.errMsg = cm.err.Error()
 		}
-		ag := f.currentAgent(a)
-		ms := f.currentModel(a)
-		modelVal := formatModelOptionLabel(ag, ms)
-		if f.modelIdx == len(ag.Models) {
-			if v := strings.TrimSpace(f.customModel); v != "" {
-				modelVal = "custom: " + v + " (Enter to edit)"
-			} else {
-				modelVal = "Custom model ID… (Enter to type)"
+		return nil
+	}
+	if cmd, handled := m.pr.update(a, msg, m.busy != ""); handled {
+		return cmd
+	}
+	k, ok := msg.(tea.KeyPressMsg)
+	if !ok {
+		return nil
+	}
+	ks := k.String()
+	if ks == "esc" {
+		a.popModal()
+		return nil
+	}
+	if m.busy != "" {
+		return nil
+	}
+	fields, _ := m.rows(a)
+	if len(fields) == 0 {
+		return nil
+	}
+	if ks == "tab" {
+		if m.nav.sel < len(fields)-1 {
+			m.nav.sel++
+		}
+		return nil
+	}
+	if m.nav.key(ks, len(fields)) {
+		return nil
+	}
+	m.nav.clamp(len(fields))
+	field := fields[m.nav.sel]
+
+	cycle := func(dir int) {
+		ag := m.currentAgent(a)
+		ms := m.currentModel(a)
+		switch field {
+		case nsProject:
+			if ps := m.projects(a); len(ps) > 0 {
+				m.touched = true
+				m.projectIdx = (m.projectIdx + dir + len(ps)) % len(ps)
+				m.applyProjectDefaults(a)
 			}
-		}
-		cycleProj := func(a *app, dir int) tea.Cmd {
-			cur := f.projects(a)
-			if len(cur) > 0 {
-				f.touched = true
-				f.projectIdx = (f.projectIdx + dir + len(cur)) % len(cur)
-				f.applyProjectDefaults(a)
-				o.sync(a)
-			}
-			return nil
-		}
-		cycleAgent := func(a *app, dir int) tea.Cmd {
-			if len(a.agents) > 0 {
-				f.touched = true
-				f.agentIdx = (f.agentIdx + dir + len(a.agents)) % len(a.agents)
-				f.modelIdx = 0
-				if a.agents[f.agentIdx].ID != "codex" {
-					f.fastMode = false
+		case nsHarness:
+			if len(a.agents.data) > 0 {
+				m.touched = true
+				m.agentIdx = (m.agentIdx + dir + len(a.agents.data)) % len(a.agents.data)
+				m.modelIdx = 0
+				if a.agents.data[m.agentIdx].ID != "codex" {
+					m.fastMode = false
 				}
-				f.syncEffortDefault(a, "")
-				o.sync(a)
+				m.syncEffortDefault(a, "")
 			}
-			return nil
-		}
-		cycleModel := func(a *app, dir int) tea.Cmd {
-			f.touched = true
+		case nsModel:
+			m.touched = true
 			total := len(ag.Models) + 1
-			f.modelIdx = (f.modelIdx + dir + total) % total
-			f.syncEffortDefault(a, "")
-			o.sync(a)
-			return nil
-		}
-
-		o.items = append(o.items,
-			listItem{label: "Project", value: "◂ " + projName + " ▸", cycle: cycleProj, run: func(a *app) tea.Cmd { return cycleProj(a, 1) }},
-			listItem{label: "Harness", value: "◂ " + ag.Label + " (" + ag.ID + ") ▸", cycle: cycleAgent, run: func(a *app) tea.Cmd { return cycleAgent(a, 1) }},
-			listItem{label: "Model", value: "◂ " + modelVal + " ▸", cycle: cycleModel, run: func(a *app) tea.Cmd {
-				if f.modelIdx == len(ag.Models) {
-					promptInput("Custom model ID:", f.customModel, false, func(v string) { f.touched = true; f.customModel = v })
-					return nil
-				}
-				return cycleModel(a, 1)
-			}},
-		)
-		if ms.SupportsReasoningEffort && len(ms.Efforts) > 0 {
-			effortVal := string(ms.Efforts[min(f.effortIdx, len(ms.Efforts)-1)])
-			cycleEffort := func(a *app, dir int) tea.Cmd {
-				f.touched = true
-				f.effortIdx = (f.effortIdx + dir + len(ms.Efforts)) % len(ms.Efforts)
-				o.sync(a)
-				return nil
+			m.modelIdx = (m.modelIdx + dir + total) % total
+			m.syncEffortDefault(a, "")
+		case nsEffort:
+			if len(ms.Efforts) > 0 {
+				m.touched = true
+				m.effortIdx = (m.effortIdx + dir + len(ms.Efforts)) % len(ms.Efforts)
 			}
-			o.items = append(o.items, listItem{label: "Effort", value: "◂ " + effortVal + " ▸", cycle: cycleEffort, run: func(a *app) tea.Cmd { return cycleEffort(a, 1) }})
-		}
-		if ag.ID == "codex" {
-			fm := "off"
-			if f.fastMode {
-				fm = "on (fast tier)"
-			}
-			toggleFast := func(a *app, _ int) tea.Cmd {
-				f.touched = true
-				f.fastMode = !f.fastMode
-				o.sync(a)
-				return nil
-			}
-			o.items = append(o.items, listItem{label: "Fast mode", value: "◂ " + fm + " ▸", cycle: toggleFast, run: func(a *app) tea.Cmd { return toggleFast(a, 1) }})
-		}
-
-		nameVal := strings.TrimSpace(f.name)
-		if nameVal == "" {
-			nameVal = "(auto-generated)"
-		}
-		promptVal := strings.TrimSpace(f.prompt)
-		if promptVal == "" {
-			promptVal = "(optional)"
-		}
-		o.items = append(o.items,
-			listItem{label: "Name", value: nameVal, run: func(a *app) tea.Cmd {
-				promptInput("Session name (blank for auto):", f.name, false, func(v string) { f.name = v })
-				return nil
-			}},
-			listItem{label: "Repos", valueFn: func(a *app) string {
-				var names []string
-				for k, v := range f.selectedRep {
-					if v {
-						names = append(names, k)
-					}
-				}
-				sort.Strings(names)
-				if a.reposLoading {
-					if len(names) > 0 {
-						return strings.Join(names, ", ") + " · " + Spinner[a.frame%len(Spinner)] + " loading repos…"
-					}
-					return Spinner[a.frame%len(Spinner)] + " loading repositories…"
-				}
-				if len(names) == 0 {
-					return "none (Enter to pick)"
-				}
-				return strings.Join(names, ", ") + " (Enter to pick)"
-			}, run: func(a *app) tea.Cmd {
-				a.pushOverlay(a.newNewSessionReposOverlay(f))
-				if !a.reposLoaded && !a.reposLoading {
-					return a.loadRepos()
-				}
-				return nil
-			}},
-			listItem{label: "Prompt", value: promptVal, run: func(a *app) tea.Cmd {
-				promptInput("Initial prompt (optional):", f.prompt, true, func(v string) { f.prompt = v })
-				return nil
-			}},
-			listItem{label: "[ Create session ]", accent: true, run: func(a *app) tea.Cmd { return f.submit(a, o) }},
-		)
-		o.onKey = func(a *app, k tea.KeyPressMsg) (tea.Cmd, bool) {
-			if k.String() == "tab" && o.sel < len(o.items)-1 {
-				o.sel++
-				return nil, true
-			}
-			return nil, false
+		case nsFast:
+			m.touched = true
+			m.fastMode = !m.fastMode
 		}
 	}
-	return ov
-}
 
-func (a *app) newNewSessionReposOverlay(f *newSessionForm) *listOverlay {
-	return &listOverlay{
-		kind:   ovNewSessionRepos,
-		title:  "New session · GitHub repositories",
-		hint:   "Space/Enter toggle · Esc done",
-		topics: topicRepos,
-		refresh: func(a *app, o *listOverlay) {
-			o.items = nil
-			o.headerFn = nil
-			switch {
-			case a.reposLoading:
-				o.loading = "Loading GitHub repositories…"
-				return
-			case a.reposErr != "":
-				o.loading = ""
-				o.headerFn = func(a *app, w int) []Line {
-					return []Line{{S("  ✕ Could not load repositories: "+a.reposErr, SDanger)}}
-				}
-				return
-			case len(a.repos) == 0:
-				o.loading = ""
-				o.headerFn = func(a *app, w int) []Line {
-					return []Line{{S("  No GitHub repositories connected. Connect via barad git login.", SFaint)}}
-				}
-				return
-			}
-			o.loading = ""
-			for _, r := range a.repos {
-				repo := r
-				key := strings.ToLower(repo.FullName)
-				mark := "☐ "
-				if f.selectedRep[key] {
-					mark = "☑ "
-				}
-				toggle := func(a *app) tea.Cmd {
-					f.touched = true
-					f.selectedRep[key] = !f.selectedRep[key]
-					o.sync(a)
+	switch ks {
+	case "left", "h":
+		cycle(-1)
+	case "right", "l", "space":
+		cycle(1)
+	case "enter":
+		switch field {
+		case nsProject, nsHarness, nsEffort, nsFast:
+			cycle(1)
+		case nsModel:
+			ag := m.currentAgent(a)
+			if m.modelIdx == len(ag.Models) {
+				m.pr.openInput("Custom model ID:", m.customModel, false, false, func(_ *app, v string) tea.Cmd {
+					m.touched = true
+					m.customModel = v
 					return nil
-				}
-				o.items = append(o.items, listItem{
-					label: mark + repo.FullName,
-					run:   toggle,
-					cycle: func(a *app, _ int) tea.Cmd { return toggle(a) },
 				})
+				return nil
 			}
-		},
+			cycle(1)
+		case nsName:
+			m.pr.openInput("Session name (blank for auto):", m.name, false, false, func(_ *app, v string) tea.Cmd {
+				m.name = v
+				return nil
+			})
+		case nsRepos:
+			a.pushModal(&newSessionReposModal{parent: m})
+			if !a.repos.loaded && !a.repos.loading {
+				return a.loadRepos()
+			}
+		case nsPrompt:
+			m.pr.openInput("Initial prompt (optional):", m.promptText, false, true, func(_ *app, v string) tea.Cmd {
+				m.promptText = v
+				return nil
+			})
+		case nsSubmit:
+			return m.submit(a)
+		}
 	}
+	return nil
 }
 
-func (f *newSessionForm) submit(a *app, o *listOverlay) tea.Cmd {
-	ag := f.currentAgent(a)
-	ms := f.currentModel(a)
+func (m *newSessionModal) View(a *app, w, h int) []string {
+	_, rows := m.rows(a)
+	var header []Line
+	if m.errMsg != "" {
+		header = []Line{{S("  ✕ "+singleLinePaste(m.errMsg), SDanger)}}
+	}
+	status := m.busy
+	if status == "" && a.agents.loading && len(a.agents.data) == 0 {
+		status = "Loading harnesses & models…"
+	}
+	return renderModal(a, "New session", header, status, rows, &m.nav, &m.pr,
+		"↑/↓ move · ←/→ cycle · Enter edit/create · Esc cancel", w, h)
+}
+
+func (m *newSessionModal) submit(a *app) tea.Cmd {
+	ag := m.currentAgent(a)
+	ms := m.currentModel(a)
 	modelID := ms.ID
-	if f.modelIdx == len(ag.Models) {
-		modelID = strings.TrimSpace(f.customModel)
+	if m.modelIdx == len(ag.Models) {
+		modelID = strings.TrimSpace(m.customModel)
 		if modelID == "" {
-			f.errMsg = "Enter a custom model ID or pick one from the list"
-			o.sync(a)
+			m.errMsg = "Enter a custom model ID or pick one from the list"
 			return nil
 		}
 	}
 	var effort wire.ReasoningEffort
-	if ms.SupportsReasoningEffort && len(ms.Efforts) > 0 && f.effortIdx < len(ms.Efforts) {
-		effort = ms.Efforts[f.effortIdx]
+	if ms.SupportsReasoningEffort && len(ms.Efforts) > 0 && m.effortIdx < len(ms.Efforts) {
+		effort = ms.Efforts[m.effortIdx]
 	}
-	ps := f.projects(a)
+	ps := m.projects(a)
 	projID := wire.DefaultProjectID
-	if f.projectIdx < len(ps) {
-		projID = ps[f.projectIdx].ProjectID
+	if m.projectIdx < len(ps) {
+		projID = ps[m.projectIdx].ProjectID
 	}
 	var repoReqs []api.RepositoryRequest
 	added := map[string]bool{}
-	for _, r := range a.repos {
+	for _, r := range a.repos.data {
 		key := strings.ToLower(r.FullName)
-		if f.selectedRep[key] && !added[key] {
+		if m.selectedRep[key] && !added[key] {
 			added[key] = true
 			repoReqs = append(repoReqs, api.RepositoryRequest{SourceID: r.SourceID, Repository: r.FullName})
 		}
 	}
-	if f.projectIdx < len(ps) {
-		for _, r := range ps[f.projectIdx].Repositories {
+	if m.projectIdx < len(ps) {
+		for _, r := range ps[m.projectIdx].Repositories {
 			key := strings.ToLower(r.Repository)
-			if f.selectedRep[key] && !added[key] {
+			if m.selectedRep[key] && !added[key] {
 				added[key] = true
 				repoReqs = append(repoReqs, api.RepositoryRequest{SourceID: r.SourceID, Repository: r.Repository})
 			}
 		}
 	}
 	in := api.NewSession{
-		Name:            strings.TrimSpace(f.name),
+		Name:            strings.TrimSpace(m.name),
 		Agent:           ag.ID,
 		Model:           modelID,
 		ReasoningEffort: effort,
-		FastMode:        ag.ID == "codex" && f.fastMode,
+		FastMode:        ag.ID == "codex" && m.fastMode,
 		ProjectID:       projID,
 		Repositories:    repoReqs,
 	}
-	prompt := strings.TrimSpace(f.prompt)
-	f.errMsg = ""
-	tok := o.beginBusy("Creating session…")
+	prompt := strings.TrimSpace(m.promptText)
+	m.errMsg = ""
+	m.busy = "Creating session…"
 	return call(func(ctx context.Context) (*wire.Session, error) {
 		s, err := a.api.CreateSession(ctx, in)
 		if err != nil {
@@ -925,8 +909,65 @@ func (f *newSessionForm) submit(a *app, o *listOverlay) tea.Cmd {
 		}
 		return s, nil
 	}, func(s *wire.Session, err error) tea.Msg {
-		return createdMsg{session: s, err: err, ovID: o.id, busy: tok}
+		return sessionCreatedMsg{session: s, err: err}
 	})
+}
+
+type newSessionReposModal struct {
+	parent *newSessionModal
+	nav    listNav
+}
+
+func (m *newSessionReposModal) Animating(a *app) bool { return a.repos.loading }
+
+func (m *newSessionReposModal) Update(a *app, msg tea.Msg) tea.Cmd {
+	k, ok := msg.(tea.KeyPressMsg)
+	if !ok {
+		return nil
+	}
+	ks := k.String()
+	if ks == "esc" {
+		a.popModal()
+		return nil
+	}
+	if a.repos.loading || len(a.repos.data) == 0 {
+		return nil
+	}
+	if m.nav.key(ks, len(a.repos.data)) {
+		return nil
+	}
+	switch ks {
+	case "enter", "space", "left", "right", "h", "l":
+		m.nav.clamp(len(a.repos.data))
+		key := strings.ToLower(a.repos.data[m.nav.sel].FullName)
+		m.parent.touched = true
+		m.parent.selectedRep[key] = !m.parent.selectedRep[key]
+	}
+	return nil
+}
+
+func (m *newSessionReposModal) View(a *app, w, h int) []string {
+	var header []Line
+	var status string
+	var rows []modalRow
+	switch {
+	case a.repos.loading:
+		status = "Loading GitHub repositories…"
+	case a.repos.err != "":
+		header = []Line{{S("  ✕ Could not load repositories: "+a.repos.err, SDanger)}}
+	case len(a.repos.data) == 0:
+		header = []Line{{S("  No GitHub repositories connected. Connect via barad git login.", SFaint)}}
+	default:
+		for _, r := range a.repos.data {
+			mark := "☐ "
+			if m.parent.selectedRep[strings.ToLower(r.FullName)] {
+				mark = "☑ "
+			}
+			rows = append(rows, modalRow{label: mark + r.FullName})
+		}
+	}
+	return renderModal(a, "New session · GitHub repositories", header, status, rows, &m.nav, nil,
+		"Space/Enter toggle · Esc done", w, h)
 }
 
 // ---------------------------------------------------------------- /model overlay
@@ -937,15 +978,15 @@ func (a *app) openModelOverlay() tea.Cmd {
 		return nil
 	}
 	var cmd tea.Cmd
-	if len(a.agents) == 0 {
+	if len(a.agents.data) == 0 {
 		cmd = a.loadAgents()
 	}
-	a.openOverlay(a.newModelOverlay())
+	a.openModal(&modelModal{})
 	return cmd
 }
 
 func (a *app) agentSpecFor(id string) wire.AgentSpec {
-	for _, ag := range a.agents {
+	for _, ag := range a.agents.data {
 		if strings.EqualFold(ag.ID, id) {
 			return ag
 		}
@@ -967,178 +1008,206 @@ func effortsForModel(ag wire.AgentSpec, modelID string) []wire.ReasoningEffort {
 	return nil
 }
 
-func (a *app) newModelOverlay() *listOverlay {
-	return &listOverlay{
-		kind:   ovModel,
-		title:  "Model & Reasoning",
-		hint:   "↑/↓ move · Enter apply · ←/→ cycle effort/fast · Esc close",
-		topics: topicAgents | topicSession,
-		refresh: func(a *app, o *listOverlay) {
-			o.items = nil
-			o.headerFn = nil
-			if a.conv == nil {
-				return
-			}
-			if a.agentsLoading && len(a.agents) == 0 {
-				o.loading = "Loading models…"
-				return
-			}
-			o.loading = ""
-			s := a.conv.session
-			ag := a.agentSpecFor(s.HarnessID())
-			efforts := effortsForModel(ag, s.Model)
+type modelEntryKind uint8
 
-			o.headerFn = func(a *app, w int) []Line {
-				var lines []Line
-				if a.conv != nil && a.conv.session.CurrentTurnID != "" {
-					lines = append(lines, Line{S("⚠ Turn active — model switching is locked until the turn ends", SWarn)})
-				}
-				if o.errMsg != "" {
-					lines = append(lines, Line{S("  ✕ "+singleLinePaste(o.errMsg), SDanger)})
-				}
-				return lines
-			}
+const (
+	meCatalog modelEntryKind = iota
+	meCustom
+	meEffort
+	meFast
+)
 
-			save := func(a *app, modelID string, effort wire.ReasoningEffort, fast bool) tea.Cmd {
-				if a.conv == nil {
-					return nil
-				}
-				cur := a.conv.session
-				st := api.SettingsOf(cur)
-				st.Model = modelID
-				st.ReasoningEffort = effort
-				st.FastMode = fast
-				o.errMsg = ""
-				tok := o.beginBusy("Saving model settings…")
-				return call(func(ctx context.Context) (*wire.Session, error) {
-					return a.api.UpdateSettings(ctx, cur.SessionID, st)
-				}, func(updated *wire.Session, err error) tea.Msg {
-					return effectMsg(func(a *app) tea.Cmd {
-						a.endBusy(tok)
-						if err != nil {
-							a.flash(err.Error(), true)
-							if lo, ok := a.ov.(*listOverlay); ok && lo.id == o.id {
-								lo.errMsg = err.Error()
-								lo.sync(a)
-							}
-							return nil
-						}
-						if a.conv != nil && updated != nil && a.conv.id == updated.SessionID {
-							a.conv.session = *updated
-						}
-						a.closeOverlayID(o.id)
-						a.flash("Updated model settings", false)
-						return a.list()
-					})
-				})
-			}
+type modelEntry struct {
+	kind modelEntryKind
+	spec wire.AgentModelSpec
+	row  modalRow
+}
 
-			inCatalog := false
-			for _, ms := range ag.Models {
-				spec := ms
-				if spec.ID == s.Model {
-					inCatalog = true
-				}
-				lbl := formatModelOptionLabel(ag, spec)
-				if !strings.EqualFold(spec.ID, "default") && !strings.EqualFold(spec.Label, spec.ID) {
-					lbl += " (" + spec.ID + ")"
-				}
-				val := ""
-				if spec.ID == s.Model {
-					val = "✓"
-				}
-				o.items = append(o.items, listItem{label: lbl, value: val, run: func(a *app) tea.Cmd {
-					cur := s
-					if a.conv != nil {
-						cur = a.conv.session
-					}
-					if cur.CurrentTurnID != "" && spec.ID != cur.Model {
-						o.errMsg = "Model cannot be changed while a turn is active (press Esc in chat to stop)"
-						o.sync(a)
-						return nil
-					}
-					effort := cur.ReasoningEffort
-					if effs := effortsForModel(ag, spec.ID); len(effs) > 0 && !slices.Contains(effs, effort) {
-						effort = spec.DefaultEffort
-						if effort == "" {
-							effort = effs[0]
-						}
-					}
-					return save(a, spec.ID, effort, cur.FastMode)
-				}})
-			}
+type modelModal struct {
+	nav    listNav
+	pr     promptState
+	busy   string
+	errMsg string
+}
 
-			customLabel, customVal := "Custom model ID…", ""
-			if !inCatalog && s.Model != "" {
-				customLabel, customVal = "Custom model ID: "+s.Model, "✓"
-			}
-			o.items = append(o.items, listItem{label: customLabel, value: customVal, run: func(a *app) tea.Cmd {
-				cur := s
-				if a.conv != nil {
-					cur = a.conv.session
-				}
-				if cur.CurrentTurnID != "" {
-					o.errMsg = "Model cannot be changed while a turn is active"
-					o.sync(a)
-					return nil
-				}
-				o.input = &inputPrompt{
-					label:  "Custom model ID:",
-					editor: Editor{SingleLine: true},
-					submit: func(a *app, v string) tea.Cmd {
-						if v == "" {
-							return nil
-						}
-						c := cur
-						if a.conv != nil {
-							c = a.conv.session
-						}
-						return save(a, v, c.ReasoningEffort, c.FastMode)
-					},
-				}
-				return nil
-			}})
+func (m *modelModal) Animating(a *app) bool {
+	return m.busy != "" || (a.agents.loading && len(a.agents.data) == 0)
+}
 
-			if len(efforts) > 0 {
-				cycleEffort := func(a *app, dir int) tea.Cmd {
-					cur := s
-					if a.conv != nil {
-						cur = a.conv.session
-					}
-					i := slices.Index(efforts, cur.ReasoningEffort)
-					if i < 0 {
-						i = 0
-					}
-					return save(a, cur.Model, efforts[(i+dir+len(efforts))%len(efforts)], cur.FastMode)
-				}
-				o.items = append(o.items, listItem{
-					label: "Reasoning effort",
-					value: "◂ " + string(s.ReasoningEffort) + " ▸",
-					cycle: cycleEffort,
-					run:   func(a *app) tea.Cmd { return cycleEffort(a, 1) },
-				})
-			}
-			if ag.ID == "codex" {
-				fm := "off"
-				if s.FastMode {
-					fm = "on (fast service tier)"
-				}
-				toggleFast := func(a *app, _ int) tea.Cmd {
-					cur := s
-					if a.conv != nil {
-						cur = a.conv.session
-					}
-					return save(a, cur.Model, cur.ReasoningEffort, !cur.FastMode)
-				}
-				o.items = append(o.items, listItem{
-					label: "Codex fast mode",
-					value: "◂ " + fm + " ▸",
-					cycle: toggleFast,
-					run:   func(a *app) tea.Cmd { return toggleFast(a, 1) },
-				})
-			}
-		},
+func (m *modelModal) entries(a *app) (wire.AgentSpec, []wire.ReasoningEffort, []modelEntry) {
+	if a.conv == nil || (a.agents.loading && len(a.agents.data) == 0) {
+		return wire.AgentSpec{}, nil, nil
 	}
+	s := a.conv.session
+	ag := a.agentSpecFor(s.HarnessID())
+	efforts := effortsForModel(ag, s.Model)
+	var out []modelEntry
+	inCatalog := false
+	for _, ms := range ag.Models {
+		if ms.ID == s.Model {
+			inCatalog = true
+		}
+		lbl := formatModelOptionLabel(ag, ms)
+		if !strings.EqualFold(ms.ID, "default") && !strings.EqualFold(ms.Label, ms.ID) {
+			lbl += " (" + ms.ID + ")"
+		}
+		val := ""
+		if ms.ID == s.Model {
+			val = "✓"
+		}
+		out = append(out, modelEntry{kind: meCatalog, spec: ms, row: modalRow{label: lbl, value: val}})
+	}
+	customLabel, customVal := "Custom model ID…", ""
+	if !inCatalog && s.Model != "" {
+		customLabel, customVal = "Custom model ID: "+s.Model, "✓"
+	}
+	out = append(out, modelEntry{kind: meCustom, row: modalRow{label: customLabel, value: customVal}})
+	if len(efforts) > 0 {
+		out = append(out, modelEntry{kind: meEffort, row: modalRow{label: "Reasoning effort", value: "◂ " + string(s.ReasoningEffort) + " ▸"}})
+	}
+	if ag.ID == "codex" {
+		fm := "off"
+		if s.FastMode {
+			fm = "on (fast service tier)"
+		}
+		out = append(out, modelEntry{kind: meFast, row: modalRow{label: "Codex fast mode", value: "◂ " + fm + " ▸"}})
+	}
+	return ag, efforts, out
+}
+
+func (m *modelModal) save(a *app, modelID string, effort wire.ReasoningEffort, fast bool) tea.Cmd {
+	if a.conv == nil {
+		return nil
+	}
+	cur := a.conv.session
+	st := api.SettingsOf(cur)
+	st.Model = modelID
+	st.ReasoningEffort = effort
+	st.FastMode = fast
+	m.errMsg = ""
+	m.busy = "Saving model settings…"
+	return call(func(ctx context.Context) (*wire.Session, error) {
+		return a.api.UpdateSettings(ctx, cur.SessionID, st)
+	}, func(updated *wire.Session, err error) tea.Msg {
+		return sessionMutatedMsg{say: "Updated model settings", session: updated, err: err, relist: true}
+	})
+}
+
+func (m *modelModal) Update(a *app, msg tea.Msg) tea.Cmd {
+	if sm, ok := msg.(sessionMutatedMsg); ok {
+		m.busy = ""
+		if sm.err != nil {
+			m.errMsg = sm.err.Error()
+		} else {
+			a.closeModal(m)
+		}
+		return nil
+	}
+	if cmd, handled := m.pr.update(a, msg, m.busy != ""); handled {
+		return cmd
+	}
+	k, ok := msg.(tea.KeyPressMsg)
+	if !ok {
+		return nil
+	}
+	ks := k.String()
+	if ks == "esc" {
+		a.popModal()
+		return nil
+	}
+	if m.busy != "" || a.conv == nil {
+		return nil
+	}
+	ag, efforts, entries := m.entries(a)
+	if len(entries) == 0 {
+		return nil
+	}
+	if m.nav.key(ks, len(entries)) {
+		return nil
+	}
+	m.nav.clamp(len(entries))
+	e := entries[m.nav.sel]
+	cur := a.conv.session
+
+	cycleDir := 0
+	switch ks {
+	case "left", "h":
+		cycleDir = -1
+	case "right", "l", "space":
+		cycleDir = 1
+	}
+	if cycleDir != 0 {
+		switch e.kind {
+		case meEffort:
+			i := slices.Index(efforts, cur.ReasoningEffort)
+			if i < 0 {
+				i = 0
+			}
+			return m.save(a, cur.Model, efforts[(i+cycleDir+len(efforts))%len(efforts)], cur.FastMode)
+		case meFast:
+			return m.save(a, cur.Model, cur.ReasoningEffort, !cur.FastMode)
+		}
+		return nil
+	}
+	if ks == "enter" {
+		switch e.kind {
+		case meCatalog:
+			if cur.CurrentTurnID != "" && e.spec.ID != cur.Model {
+				m.errMsg = "Model cannot be changed while a turn is active (press Esc in chat to stop)"
+				return nil
+			}
+			effort := cur.ReasoningEffort
+			if effs := effortsForModel(ag, e.spec.ID); len(effs) > 0 && !slices.Contains(effs, effort) {
+				effort = e.spec.DefaultEffort
+				if effort == "" {
+					effort = effs[0]
+				}
+			}
+			return m.save(a, e.spec.ID, effort, cur.FastMode)
+		case meCustom:
+			if cur.CurrentTurnID != "" {
+				m.errMsg = "Model cannot be changed while a turn is active"
+				return nil
+			}
+			m.pr.openInput("Custom model ID:", "", false, false, func(a *app, v string) tea.Cmd {
+				if v == "" || a.conv == nil {
+					return nil
+				}
+				c := a.conv.session
+				return m.save(a, v, c.ReasoningEffort, c.FastMode)
+			})
+		case meEffort:
+			i := slices.Index(efforts, cur.ReasoningEffort)
+			if i < 0 {
+				i = 0
+			}
+			return m.save(a, cur.Model, efforts[(i+1)%len(efforts)], cur.FastMode)
+		case meFast:
+			return m.save(a, cur.Model, cur.ReasoningEffort, !cur.FastMode)
+		}
+	}
+	return nil
+}
+
+func (m *modelModal) View(a *app, w, h int) []string {
+	_, _, entries := m.entries(a)
+	rows := make([]modalRow, len(entries))
+	for i, e := range entries {
+		rows[i] = e.row
+	}
+	var header []Line
+	if a.conv != nil && a.conv.session.CurrentTurnID != "" {
+		header = append(header, Line{S("⚠ Turn active — model switching is locked until the turn ends", SWarn)})
+	}
+	if m.errMsg != "" {
+		header = append(header, Line{S("  ✕ "+singleLinePaste(m.errMsg), SDanger)})
+	}
+	status := m.busy
+	if status == "" && a.agents.loading && len(a.agents.data) == 0 {
+		status = "Loading models…"
+	}
+	return renderModal(a, "Model & Reasoning", header, status, rows, &m.nav, &m.pr,
+		"↑/↓ move · Enter apply · ←/→ cycle effort/fast · Esc close", w, h)
 }
 
 // formatModelOptionLabel renders a catalog model option, annotating "default"
@@ -1161,5 +1230,5 @@ func formatModelOptionLabel(ag wire.AgentSpec, ms wire.AgentModelSpec) string {
 // showing "default (<resolved>)" when using the harness default and the actual
 // model name is known from GET /agents.
 func (a *app) displayModel(s wire.Session) string {
-	return sessionutil.DisplayModel(s, a.agents)
+	return sessionutil.DisplayModel(s, a.agents.data)
 }

@@ -42,34 +42,26 @@ type app struct {
 	prefs         prefs.Prefs
 	terminalLight *bool
 	exit          error
+	quitting      bool
 
-	// Account state.
-	sessions            []wire.Session
-	archived            []wire.Session
-	listed              bool
-	listing             bool
-	relist              bool
-	projects            []wire.Project
-	projectsLoaded      bool
-	projectsLoading     bool
-	agents              []wire.AgentSpec
-	agentsLoading       bool
-	repos               []api.Repository
-	reposLoaded         bool
-	reposLoading        bool
-	reposErr            string
-	sessionRepos        map[string][]wire.SessionGitRepository
-	sessionReposLoaded  map[string]bool
-	sessionReposLoading map[string]bool
-	envs                map[string]*wire.EnvironmentView
-	envLoading          map[string]bool
-	wsFiles             map[string][]string
-	wsFetchedDirs       map[string]map[string]bool
-	online              bool
-	status              statusTracker
-	resume              resumeTracker
-	chrome              rexChrome
-	herdr               *herdrReporter
+	// Account caches.
+	sessions      []wire.Session
+	archived      []wire.Session
+	listed        bool
+	listing       bool
+	relist        bool
+	projects      remote[[]wire.Project]
+	agents        remote[[]wire.AgentSpec]
+	repos         remote[[]api.Repository]
+	sessionRepos  map[string]*remote[[]wire.SessionGitRepository]
+	envs          map[string]*remote[*wire.EnvironmentView]
+	wsFiles       map[string][]string
+	wsFetchedDirs map[string]map[string]bool
+	online        bool
+	status        statusTracker
+	resume        resumeTracker
+	chrome        rexChrome
+	herdr         *herdrReporter
 
 	// Active session + primary-buffer scrollback state.
 	conv              *conversation
@@ -84,7 +76,7 @@ type app struct {
 	lastSyncPoll time.Time
 	lastListPoll time.Time
 
-	// Composer & overlays.
+	// Composer & modal stack (picker, panels, transcript pager).
 	comp        Editor
 	attach      []attachment
 	drafts      map[string]sessionDraft
@@ -92,9 +84,7 @@ type app struct {
 	histIdx     int
 	histDraft   string
 	compSel     int
-	ov          overlay
-	nextOvID    uint64
-	transcript  *transcriptPager
+	modals      []overlay
 
 	toast         string
 	toastBad      bool
@@ -132,26 +122,23 @@ func Run(client *api.Client, opts Options) error {
 
 func newApp(client *api.Client, opts Options) *app {
 	a := &app{
-		api:                 client,
-		opts:                opts,
-		w:                   100,
-		h:                   30,
-		now:                 time.Now(),
-		prefs:               prefs.Load(),
-		sessionRepos:        map[string][]wire.SessionGitRepository{},
-		sessionReposLoaded:  map[string]bool{},
-		sessionReposLoading: map[string]bool{},
-		envs:                map[string]*wire.EnvironmentView{},
-		envLoading:          map[string]bool{},
-		wsFiles:             map[string][]string{},
-		wsFetchedDirs:       map[string]map[string]bool{},
-		resume:              resumeTracker{singleSession: opts.SingleSession},
-		chrome:              newRexChrome(opts.SingleSession),
-		herdr:               newHerdrReporter(opts.SingleSession),
-		sb:                  newScrollbackState(),
-		drafts:              map[string]sessionDraft{},
-		sentHistory:         map[string][]string{},
-		histIdx:             -1,
+		api:           client,
+		opts:          opts,
+		w:             100,
+		h:             30,
+		now:           time.Now(),
+		prefs:         prefs.Load(),
+		sessionRepos:  map[string]*remote[[]wire.SessionGitRepository]{},
+		envs:          map[string]*remote[*wire.EnvironmentView]{},
+		wsFiles:       map[string][]string{},
+		wsFetchedDirs: map[string]map[string]bool{},
+		resume:        resumeTracker{singleSession: opts.SingleSession},
+		chrome:        newRexChrome(opts.SingleSession),
+		herdr:         newHerdrReporter(opts.SingleSession),
+		sb:            newScrollbackState(),
+		drafts:        map[string]sessionDraft{},
+		sentHistory:   map[string][]string{},
+		histIdx:       -1,
 	}
 	for sid, text := range a.prefs.Drafts {
 		if strings.TrimSpace(text) != "" {
@@ -160,9 +147,47 @@ func newApp(client *api.Client, opts Options) *app {
 	}
 	applyTheme(resolveTheme(a.prefs.Theme, nil))
 	if opts.SessionQuery == "" && !opts.Resume && !opts.SingleSession {
-		a.ov = &pickerOverlay{}
+		a.openModal(&pickerOverlay{})
 	}
 	return a
+}
+
+func (a *app) topModal() overlay {
+	if len(a.modals) == 0 {
+		return nil
+	}
+	return a.modals[len(a.modals)-1]
+}
+
+func (a *app) openModal(m overlay) {
+	a.modals = []overlay{m}
+}
+
+func (a *app) pushModal(m overlay) {
+	a.modals = append(a.modals, m)
+}
+
+func (a *app) popModal() {
+	if len(a.modals) > 0 {
+		a.modals = a.modals[:len(a.modals)-1]
+	}
+}
+
+func (a *app) closeModals() {
+	a.modals = nil
+}
+
+func (a *app) closeModal(target overlay) {
+	for i := len(a.modals) - 1; i >= 0; i-- {
+		if a.modals[i] == target {
+			a.modals = slices.Delete(a.modals, i, i+1)
+			return
+		}
+	}
+}
+
+func (a *app) inAltScreen() bool {
+	return len(a.modals) > 0
 }
 
 func (a *app) follow(ctx context.Context, p *tea.Program) {
@@ -207,18 +232,8 @@ type (
 		at  time.Time
 		gen uint64
 	}
-	scrollbackClearedMsg struct {
-		id  string
-		gen uint64
-	}
-	flushPendingMsg struct{ gen uint64 }
 	resizeReflowMsg struct{ gen uint64 }
-	altExitedMsg    struct {
-		gen             uint64
-		sessionID       string
-		clearScrollback bool
-	}
-	onlineMsg struct {
+	onlineMsg       struct {
 		online bool
 		err    error
 	}
@@ -242,13 +257,55 @@ type (
 		attach              []attachment
 		err                 error
 	}
-	createdMsg struct {
+	sessionCreatedMsg struct {
 		session *wire.Session
 		err     error
-		ovID    uint64
-		busy    busyToken
 	}
-	effectMsg func(*app) tea.Cmd
+	sessionMutatedMsg struct {
+		say     string
+		session *wire.Session
+		err     error
+		resync  bool
+		relist  bool
+	}
+	sessionDeletedMsg struct {
+		sessionID string
+		err       error
+	}
+	projectMutatedMsg struct {
+		say       string
+		deletedID string
+		err       error
+	}
+	repoMutatedMsg struct {
+		sessionID string
+		say       string
+		err       error
+	}
+	openURLMsg struct {
+		url string
+		say string
+		err error
+	}
+	sharePublishedMsg struct {
+		url string
+		err error
+	}
+	cancelTurnDoneMsg struct {
+		turnID    string
+		sessionID string
+		err       error
+	}
+	popPendingDoneMsg struct {
+		sessionID string
+		reqID     string
+		text      string
+		err       error
+	}
+	clipboardImageMsg struct {
+		data []byte
+		err  error
+	}
 	agentsMsg struct {
 		res *wire.AgentsResponse
 		err error
@@ -271,16 +328,13 @@ type (
 		view  *wire.EnvironmentView
 		err   error
 		saved bool
-		busy  busyToken
 	}
 	filesLoadedMsg struct {
-		sessionID   string
-		dir         string
-		entries     []wire.FileEntry
-		err         error
-		openOverlay bool
-		ovID        uint64
-		reqGen      uint64
+		sessionID string
+		dir       string
+		entries   []wire.FileEntry
+		err       error
+		reqGen    uint64
 	}
 	execDoneMsg struct {
 		kind string
@@ -294,18 +348,6 @@ type (
 		latest string
 		at     time.Time
 		cached bool
-	}
-	doneMsg struct {
-		say             string
-		err             error
-		relist          bool
-		resync          bool
-		session         *wire.Session
-		detachSessionID string
-		reloadProjects  bool
-		reloadReposFor  string
-		openURL         string
-		busy            busyToken
 	}
 )
 
@@ -329,7 +371,7 @@ func (a *app) needsFastTick() bool {
 			return true
 		}
 	}
-	if lo, ok := a.ov.(*listOverlay); ok && lo.isAnimating(a) {
+	if m := a.topModal(); m != nil && m.Animating(a) {
 		return true
 	}
 	return false
@@ -342,7 +384,7 @@ func (a *app) needsSlowTick() bool {
 	if a.conv != nil && (a.conv.session.PendingTurn || len(a.conv.pending) > 0) {
 		return true
 	}
-	if _, isPicker := a.ov.(*pickerOverlay); isPicker {
+	if _, isPicker := a.topModal().(*pickerOverlay); isPicker {
 		return true
 	}
 	for _, s := range a.sessions {
@@ -433,23 +475,45 @@ func (a *app) checkUpdate() tea.Cmd {
 	}
 }
 
-func (a *app) emitStatus() tea.Cmd {
+// syncHostChrome keeps all host-terminal reporters (OSC 7501 status, OSC 7577
+// resume, Rex window chrome, and Herdr pane metadata) in sync from one choke
+// point. Every reporter deduplicates unchanged emissions.
+func (a *app) syncHostChrome() tea.Cmd {
+	if a.quitting || a.conv == nil {
+		return nil
+	}
 	ps := a.status.compute(a.conv)
 	projName := ""
-	if a.conv != nil {
-		pid := sessionutil.ProjectOf(a.conv.session)
-		for _, p := range a.projects {
-			if p.ProjectID == pid {
-				projName = p.Name
-				break
-			}
+	pid := sessionutil.ProjectOf(a.conv.session)
+	for _, p := range a.projects.data {
+		if p.ProjectID == pid {
+			projName = p.Name
+			break
 		}
 	}
 	a.herdr.sync(a.conv, projName, ps)
-	return a.status.emitStatus(ps)
+	var cmds []tea.Cmd
+	if c := a.status.emitStatus(ps); c != nil {
+		cmds = append(cmds, c)
+	}
+	if c := a.resume.emit(a.conv); c != nil {
+		cmds = append(cmds, c)
+	}
+	if c := a.chrome.sync(a.conv); c != nil {
+		cmds = append(cmds, c)
+	}
+	switch len(cmds) {
+	case 0:
+		return nil
+	case 1:
+		return cmds[0]
+	default:
+		return tea.Batch(cmds...)
+	}
 }
 
 func (a *app) quit() tea.Cmd {
+	a.quitting = true
 	if a.conv != nil {
 		sid := a.conv.id
 		a.saveCurrentDraft()
@@ -464,11 +528,33 @@ func (a *app) quit() tea.Cmd {
 	return tea.Sequence(a.status.clear(), a.resume.clear(), tea.Quit)
 }
 
-// ---------------------------------------------------------------- Update
-
-func (a *app) inAltScreen() bool {
-	return a.ov != nil || a.transcript != nil
+func (a *app) detachSession(sid string) tea.Cmd {
+	delete(a.drafts, sid)
+	if a.prefs.Drafts[sid] != "" {
+		a.updatePrefs(func(p *prefs.Prefs) {
+			p.SetDraft(sid, "")
+		})
+	}
+	if at := a.tunnels[sid]; at != nil {
+		delete(a.tunnels, sid)
+		at.sess.Close()
+	}
+	closeFiles := a.closeFilesCmd(sid)
+	a.conv = nil
+	a.comp.Reset()
+	a.attach = nil
+	a.compSel = 0
+	a.closeModals()
+	a.sb = newScrollbackState()
+	if a.opts.SingleSession {
+		return tea.Batch(closeFiles, a.quit())
+	}
+	a.openModal(&pickerOverlay{})
+	a.herdr.clear()
+	return tea.Batch(closeFiles, clearTerminalScrollback(), a.status.clear(), a.resume.clear())
 }
+
+// ---------------------------------------------------------------- Update
 
 func (a *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	wasAlt := a.inAltScreen()
@@ -479,24 +565,31 @@ func (a *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		extra = append(extra, cmd)
 	}
 	if wasAlt && !a.inAltScreen() {
-		sid := ""
-		if a.conv != nil {
-			sid = a.conv.id
-		}
-		if exitCmd := a.sb.onAltExit(sid); exitCmd != nil {
+		if exitCmd := a.sb.onAltExit(); exitCmd != nil {
 			extra = append(extra, exitCmd)
 		}
+	}
+	if chromeCmd := a.syncHostChrome(); chromeCmd != nil {
+		extra = append(extra, chromeCmd)
 	}
 	if tickCmd := a.ensureTick(); tickCmd != nil {
 		extra = append(extra, tickCmd)
 	}
-	if len(extra) == 0 {
+	switch len(extra) {
+	case 0:
 		return m, nil
-	}
-	if len(extra) == 1 {
+	case 1:
 		return m, extra[0]
+	default:
+		return m, tea.Batch(extra...)
 	}
-	return m, tea.Batch(extra...)
+}
+
+func (a *app) forwardModal(msg tea.Msg) tea.Cmd {
+	if m := a.topModal(); m != nil {
+		return m.Update(a, msg)
+	}
+	return nil
 }
 
 func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -524,7 +617,7 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if a.sb.flushedWidth == 0 || a.transcriptWidth() == a.sb.flushedWidth {
 			return a, nil
 		}
-		return a, a.sb.scheduleReset(a.conv.id, a.inAltScreen())
+		return a, a.sb.scheduleReset(a.inAltScreen())
 
 	case tea.BackgroundColorMsg:
 		prevTheme := activeTheme
@@ -532,7 +625,7 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.terminalLight = &light
 		applyTheme(resolveTheme(a.prefs.Theme, a.terminalLight))
 		if activeTheme != prevTheme && a.conv != nil && a.conv.initialized {
-			return a, a.sb.scheduleReset(a.conv.id, a.inAltScreen())
+			return a, a.sb.scheduleReset(a.inAltScreen())
 		}
 		return a, nil
 
@@ -548,7 +641,6 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			a.frame++
 		}
 		cmds := []tea.Cmd{a.scheduleTick(a.desiredTickInterval())}
-		// Wall-clock fallback sync/list poll while turn active, background tasks running, or waking.
 		if a.conv != nil && !a.conv.syncing && (a.lastSyncPoll.IsZero() || a.now.Sub(a.lastSyncPoll) >= syncPollInterval) {
 			s := a.conv.session
 			if s.CurrentTurnID != "" || s.HasBackgroundTasks() || s.MachineStatus == wire.MachineStatusHydrating || s.PendingTurn || len(a.conv.pending) > 0 || len(a.conv.sending) > 0 {
@@ -565,26 +657,11 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 			}
 		}
-		if c := a.emitStatus(); c != nil {
-			cmds = append(cmds, c)
-		}
 		return a, tea.Batch(cmds...)
 
-	case altExitedMsg:
-		sid := ""
-		if a.conv != nil {
-			sid = a.conv.id
-		}
-		shouldFlush, cmd := a.sb.onAltExited(msg, sid)
-		return a, a.finishScrollbackFlush(shouldFlush, cmd)
-
-	case scrollbackClearedMsg:
-		sid := ""
-		if a.conv != nil {
-			sid = a.conv.id
-		}
-		if a.sb.onCleared(msg, sid) {
-			return a, a.flushScrollbackNow()
+	case sbSettleMsg:
+		if a.sb.onSettle(msg.gen) {
+			return a, a.reconcileScrollback()
 		}
 		return a, nil
 
@@ -600,10 +677,6 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			a.flash(fmt.Sprintf("barad %s available — run `barad update`", msg.latest), false)
 		}
 		return a, nil
-
-	case flushPendingMsg:
-		shouldFlush, cmd := a.sb.onFlushPending(msg, a.inAltScreen())
-		return a, a.finishScrollbackFlush(shouldFlush, cmd)
 
 	case onlineMsg:
 		wasOffline := !a.online
@@ -671,11 +744,9 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 			})
 		}
-		// Notify when another (non-attached) session completes, fails, or hits Auth Gate.
 		if wasListed && a.conv != nil && !a.opts.SingleSession {
 			a.notifyBackgroundTransitions(prevByID)
 		}
-		// Keep attached session metadata fresh.
 		if a.conv != nil {
 			for _, s := range msg.sessions {
 				if s.SessionID == a.conv.id {
@@ -699,12 +770,10 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 							cmds = append(cmds, a.syncConv(a.conv))
 						}
 					}
-					a.notifyOverlay(topicSession)
 					break
 				}
 			}
 		}
-		// Handle initial auto-attach (`barad <session>` or `barad --resume`).
 		if a.conv == nil && (a.opts.SessionQuery != "" || a.opts.Resume) {
 			if target, ok := a.resolveStartupSession(); ok {
 				a.opts.SessionQuery, a.opts.Resume = "", false
@@ -721,14 +790,8 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					a.flash(fmt.Sprintf("No session matching %q — pick one below", a.opts.SessionQuery), true)
 				}
 				a.opts.SessionQuery, a.opts.Resume = "", false
-				a.ov = &pickerOverlay{}
+				a.openModal(&pickerOverlay{})
 			}
-		}
-		if c := a.emitStatus(); c != nil {
-			cmds = append(cmds, c)
-		}
-		if c := a.chrome.sync(a.conv); c != nil {
-			cmds = append(cmds, c)
 		}
 		return a, tea.Batch(cmds...)
 
@@ -743,7 +806,6 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		prevTurn := a.lastActiveTurnID
 		more := a.conv.applySync(msg.data)
-		a.notifyOverlay(topicSession)
 		if a.conv.session.CurrentTurnID != "" {
 			a.lastActiveTurnID = a.conv.session.CurrentTurnID
 		} else if prevTurn != "" && a.conv.session.LatestTerminalTurnID == prevTurn {
@@ -752,7 +814,6 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				a.status.markTurnCompleted(prevTurn)
 			}
 		}
-		// Mark session read while attached.
 		if a.conv.session.LatestTerminalTurnID != "" && a.prefs.Reviewed[a.conv.id] != a.conv.session.LatestTerminalTurnID {
 			s := a.conv.session
 			a.updatePrefs(func(p *prefs.Prefs) { p.Read([]wire.Session{s}) })
@@ -760,7 +821,7 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		var cmds []tea.Cmd
 		for _, key := range a.conv.takePrunedKeys() {
 			if a.sb.committed[key] {
-				if resetCmd := a.sb.scheduleReset(a.conv.id, a.inAltScreen()); resetCmd != nil {
+				if resetCmd := a.sb.scheduleReset(a.inAltScreen()); resetCmd != nil {
 					cmds = append(cmds, resetCmd)
 				}
 				break
@@ -771,28 +832,21 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				cmds = append(cmds, bf)
 			}
 		}
-		if flushCmd := a.flushCommitted(); flushCmd != nil {
+		if flushCmd := a.reconcileScrollback(); flushCmd != nil {
 			cmds = append(cmds, flushCmd)
 		}
 		if more || a.conv.resync {
 			a.conv.resync = false
 			cmds = append(cmds, a.syncConv(a.conv))
 		}
-		// Prefetch workspace root file list once when hydrated for `@` completion.
 		if a.conv.session.MachineStatus == wire.MachineStatusHydrated {
 			if !a.wsFetchedDirs[a.conv.id]["."] {
 				if a.wsFetchedDirs[a.conv.id] == nil {
 					a.wsFetchedDirs[a.conv.id] = map[string]bool{}
 				}
 				a.wsFetchedDirs[a.conv.id]["."] = true
-				cmds = append(cmds, a.fetchFiles(a.conv.id, ".", false))
+				cmds = append(cmds, a.fetchFiles(a.conv.id, "."))
 			}
-		}
-		if c := a.emitStatus(); c != nil {
-			cmds = append(cmds, c)
-		}
-		if c := a.chrome.sync(a.conv); c != nil {
-			cmds = append(cmds, c)
 		}
 		return a, tea.Batch(cmds...)
 
@@ -805,14 +859,15 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.err != nil {
 			a.conv.backfilling = false
 			if wasBackfilling {
-				return a, a.flushCommitted()
+				return a, a.reconcileScrollback()
 			}
 			a.flash(msg.err.Error(), true)
 			return a, nil
 		}
+		pager, inPager := a.topModal().(*transcriptPager)
 		var oldLines int
-		if a.transcript != nil {
-			oldLines = len(a.transcript.lines(a))
+		if inPager {
+			oldLines = len(pager.lines(a))
 		}
 		beforeKeys := make(map[string]bool, len(a.conv.blocks()))
 		for _, b := range a.conv.blocks() {
@@ -832,21 +887,19 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 			}
 			a.conv.backfilling = false
-			return a, a.flushCommitted()
+			return a, a.reconcileScrollback()
 		}
 		if len(newlyLoaded) > 0 {
 			a.flash("Loaded earlier history", false)
-			if a.transcript != nil {
-				newLines := len(a.transcript.lines(a))
+			if inPager {
+				newLines := len(pager.lines(a))
 				delta := max(0, newLines-oldLines)
-				bodyH := a.transcript.bodyHeight(a.h)
-				a.transcript.scroll = max(0, a.transcript.scroll+delta-max(1, bodyH/2))
-				// Schedule a clean primary-scrollback redraw on pager exit so
-				// newly loaded earlier turns appear in native terminal scrollback.
-				a.sb.scheduleReset(a.conv.id, true)
+				bodyH := pager.bodyHeight(a.h)
+				pager.scroll = max(0, pager.scroll+delta-max(1, bodyH/2))
+				a.sb.scheduleReset(true)
 				return a, nil
 			}
-			return a, a.resetScrollback(a.conv.id)
+			return a, a.resetScrollback()
 		}
 		a.flash("No older messages", false)
 		return a, nil
@@ -861,8 +914,6 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 				a.attach = append(msg.attach, a.attach...)
 			} else if msg.id != "" {
-				// User switched sessions before the send failed: keep the failed
-				// prompt in that session's draft so it is not lost.
 				d := a.drafts[msg.id]
 				if strings.TrimSpace(d.text) == "" && strings.TrimSpace(msg.text) != "" {
 					d.text = msg.text
@@ -882,134 +933,228 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return a, nil
 		}
 		if a.conv != nil && a.conv.id == msg.id {
-			return a, tea.Batch(a.syncConv(a.conv), a.emitStatus())
+			return a, a.syncConv(a.conv)
 		}
 		return a, nil
 
-	case effectMsg:
-		if msg != nil {
-			return a, msg(a)
-		}
-		return a, nil
-
-	case createdMsg:
-		a.endBusy(msg.busy)
+	case sessionCreatedMsg:
 		if msg.err != nil {
-			if lo, ok := a.ov.(*listOverlay); ok && lo.kind == ovNewSession && (msg.ovID == 0 || lo.id == msg.ovID) && lo.onCreateErr != nil {
-				lo.onCreateErr(a, msg.err)
-			} else {
-				a.flash(msg.err.Error(), true)
+			if _, ok := a.topModal().(*newSessionModal); ok {
+				return a, a.forwardModal(msg)
 			}
+			a.flash(msg.err.Error(), true)
 			return a, nil
 		}
-		if msg.ovID != 0 {
-			a.closeOverlayID(msg.ovID)
-		} else {
-			a.ov = nil
-		}
+		a.closeModals()
 		a.sessions = append([]wire.Session{*msg.session}, a.sessions...)
 		a.flash("Created "+sessionTitle(*msg.session), false)
 		return a, tea.Batch(a.list(), a.attachSession(*msg.session))
 
-	case agentsMsg:
-		a.agentsLoading = false
+	case sessionMutatedMsg:
+		modalCmd := a.forwardModal(msg)
 		if msg.err != nil {
-			a.flash("Could not load harnesses: "+msg.err.Error(), true)
-		} else if msg.res != nil {
-			a.agents = msg.res.Agents
+			a.flash(msg.err.Error(), true)
+			return a, modalCmd
 		}
-		a.notifyOverlay(topicAgents)
-		return a, nil
-
-	case projectsMsg:
-		a.projectsLoading = false
-		if msg.err == nil {
-			a.projects = msg.projects
-			a.projectsLoaded = true
-			a.notifyOverlay(topicProjects)
-			return a, a.emitStatus()
+		if msg.say != "" {
+			a.flash(msg.say, false)
 		}
-		return a, nil
-
-	case reposMsg:
-		a.reposLoading = false
-		if msg.err != nil {
-			a.reposErr = msg.err.Error()
-		} else {
-			a.repos = msg.repos
-			a.reposLoaded = true
-			a.reposErr = ""
+		var cmds []tea.Cmd
+		if modalCmd != nil {
+			cmds = append(cmds, modalCmd)
 		}
-		a.notifyOverlay(topicRepos)
-		return a, nil
-
-	case sessionReposMsg:
-		a.sessionReposLoading[msg.id] = false
-		if msg.err != nil {
-			a.flash("Could not load session repositories: "+msg.err.Error(), true)
-		} else {
-			a.sessionRepos[msg.id] = msg.repos
-			a.sessionReposLoaded[msg.id] = true
-			a.notifyOverlay(topicSessionRepos)
+		if msg.session != nil && a.conv != nil && a.conv.id == msg.session.SessionID {
+			a.conv.session = *msg.session
 		}
-		return a, nil
+		if msg.relist {
+			cmds = append(cmds, a.list())
+		}
+		if msg.resync && a.conv != nil {
+			cmds = append(cmds, a.syncConv(a.conv))
+		}
+		return a, tea.Batch(cmds...)
 
-	case envLoadedMsg:
-		a.envLoading[msg.key] = false
-		a.endBusy(msg.busy)
+	case sessionDeletedMsg:
 		if msg.err != nil {
 			a.flash(msg.err.Error(), true)
 			return a, nil
 		}
-		a.envs[msg.key] = msg.view
-		if msg.saved {
-			a.flash("Environment updated", false)
+		a.flash("Deleting session…", false)
+		var cmds []tea.Cmd
+		if a.conv != nil && a.conv.id == msg.sessionID {
+			cmds = append(cmds, a.detachSession(msg.sessionID))
 		}
-		a.notifyOverlay(topicEnv)
+		cmds = append(cmds, a.list())
+		return a, tea.Batch(cmds...)
+
+	case projectMutatedMsg:
+		modalCmd := a.forwardModal(msg)
+		if msg.err != nil {
+			a.flash(msg.err.Error(), true)
+			return a, modalCmd
+		}
+		if msg.say != "" {
+			a.flash(msg.say, false)
+		}
+		return a, tea.Batch(modalCmd, a.loadProjects())
+
+	case repoMutatedMsg:
+		modalCmd := a.forwardModal(msg)
+		if msg.err != nil {
+			a.flash(msg.err.Error(), true)
+			return a, modalCmd
+		}
+		if msg.say != "" {
+			a.flash(msg.say, false)
+		}
+		return a, tea.Batch(modalCmd, a.loadSessionRepos(msg.sessionID))
+
+	case openURLMsg:
+		modalCmd := a.forwardModal(msg)
+		if msg.err != nil {
+			a.flash(msg.err.Error(), true)
+			return a, modalCmd
+		}
+		if msg.url != "" {
+			a.openURLFlash(msg.url, msg.say)
+		}
+		return a, modalCmd
+
+	case sharePublishedMsg:
+		modalCmd := a.forwardModal(msg)
+		if msg.err != nil {
+			a.flash(msg.err.Error(), true)
+			return a, modalCmd
+		}
+		if _, ok := a.topModal().(*publicationsModal); ok {
+			a.closeModals()
+		}
+		a.flash("Share link printed above", false)
+		line := Line{S("Published share link: ", SMuted), S(msg.url, linked(SAgent.Underline(true), msg.url))}.Paint(nil, 0)
+		return a, tea.Batch(modalCmd, a.printScrollbackLines([]string{"", line}))
+
+	case cancelTurnDoneMsg:
+		if msg.err != nil {
+			if a.cancelRequestedOn == msg.turnID {
+				a.cancelRequestedOn = ""
+			}
+			a.flash(msg.err.Error(), true)
+		}
+		if a.conv != nil && a.conv.id == msg.sessionID {
+			return a, a.syncConv(a.conv)
+		}
 		return a, nil
 
-	case filesLoadedMsg:
-		var matchedOv *listOverlay
-		if msg.openOverlay && a.conv != nil && a.conv.id == msg.sessionID {
-			if lo, ok := a.ov.(*listOverlay); ok && lo.kind == ovFiles && lo.id == msg.ovID && lo.reqGen == msg.reqGen {
-				matchedOv = lo
-			}
-		}
+	case popPendingDoneMsg:
 		if msg.err != nil {
-			if matchedOv != nil {
-				matchedOv.loading = ""
-				matchedOv.busy = ""
-				if len(matchedOv.items) == 0 {
-					a.closeOverlayID(matchedOv.id)
-				}
-				a.flash(msg.err.Error(), true)
+			a.flash("Could not cancel queued prompt: "+msg.err.Error(), true)
+			if a.conv != nil && a.conv.id == msg.sessionID {
+				return a, a.syncConv(a.conv)
 			}
 			return a, nil
 		}
-		var subdirs []string
-		if !strings.HasPrefix(msg.dir, "/") {
-			subdirs = a.mergeWorkspaceEntries(msg.sessionID, msg.dir, msg.entries)
-		} else if msg.dir == "/workspace" {
-			subdirs = a.mergeWorkspaceEntries(msg.sessionID, ".", msg.entries)
-		} else if strings.HasPrefix(msg.dir, "/workspace/") {
-			subdirs = a.mergeWorkspaceEntries(msg.sessionID, strings.TrimPrefix(msg.dir, "/workspace/"), msg.entries)
+		if a.conv != nil && a.conv.id == msg.sessionID {
+			a.conv.pending = slices.DeleteFunc(a.conv.pending, func(p api.PendingMessage) bool {
+				return p.RequestID == msg.reqID
+			})
+			a.conv.changed()
+			if trimmed := strings.TrimSpace(msg.text); trimmed != "" {
+				cur := a.comp.Value()
+				if strings.TrimSpace(cur) == "" {
+					a.comp.Set(trimmed)
+				} else {
+					a.comp.Set(trimmed + "\n" + cur)
+				}
+				a.resetHistory()
+				a.saveCurrentDraft()
+				a.flash("Pulled queued prompt back into composer", false)
+			} else {
+				a.flash("Cancelled queued prompt", false)
+			}
+			return a, a.syncConv(a.conv)
 		}
+		return a, nil
+
+	case clipboardImageMsg:
+		if msg.err != nil {
+			a.flash(msg.err.Error(), true)
+			return a, nil
+		}
+		at := attachment{
+			Name:      fmt.Sprintf("clipboard-%s.png", time.Now().Format("150405")),
+			Data:      msg.data,
+			MediaType: "image/png",
+		}
+		if err := sessionutil.ValidateAttachments(append(slices.Clone(a.attach), at)); err != nil {
+			a.flash(err.Error(), true)
+			return a, nil
+		}
+		a.attach = append(a.attach, at)
+		a.flash("Attached clipboard image", false)
+		return a, nil
+
+	case agentsMsg:
+		var list []wire.AgentSpec
+		if msg.res != nil {
+			list = msg.res.Agents
+		}
+		a.agents.finish(list, msg.err)
+		if msg.err != nil {
+			a.flash("Could not load harnesses: "+msg.err.Error(), true)
+		}
+		return a, nil
+
+	case projectsMsg:
+		a.projects.finish(msg.projects, msg.err)
+		return a, nil
+
+	case reposMsg:
+		a.repos.finish(msg.repos, msg.err)
+		return a, nil
+
+	case sessionReposMsg:
+		remoteGet(a.sessionRepos, msg.id).finish(msg.repos, msg.err)
+		if msg.err != nil {
+			a.flash("Could not load session repositories: "+msg.err.Error(), true)
+		}
+		return a, nil
+
+	case envLoadedMsg:
+		remoteGet(a.envs, msg.key).finish(msg.view, msg.err)
+		modalCmd := a.forwardModal(msg)
+		if msg.err != nil {
+			a.flash(msg.err.Error(), true)
+			return a, modalCmd
+		}
+		if msg.saved {
+			a.flash("Environment updated", false)
+		}
+		return a, modalCmd
+
+	case filesLoadedMsg:
 		var cmds []tea.Cmd
-		if msg.dir == "." && !msg.openOverlay && len(subdirs) > 0 {
-			for _, sd := range subdirs {
-				if !a.wsFetchedDirs[msg.sessionID][sd] {
-					a.wsFetchedDirs[msg.sessionID][sd] = true
-					cmds = append(cmds, a.fetchFiles(msg.sessionID, sd, false))
+		if msg.err == nil {
+			var subdirs []string
+			if !strings.HasPrefix(msg.dir, "/") {
+				subdirs = a.mergeWorkspaceEntries(msg.sessionID, msg.dir, msg.entries)
+			} else if msg.dir == "/workspace" {
+				subdirs = a.mergeWorkspaceEntries(msg.sessionID, ".", msg.entries)
+			} else if strings.HasPrefix(msg.dir, "/workspace/") {
+				subdirs = a.mergeWorkspaceEntries(msg.sessionID, strings.TrimPrefix(msg.dir, "/workspace/"), msg.entries)
+			}
+			if msg.dir == "." && msg.reqGen == 0 && len(subdirs) > 0 {
+				for _, sd := range subdirs {
+					if !a.wsFetchedDirs[msg.sessionID][sd] {
+						a.wsFetchedDirs[msg.sessionID][sd] = true
+						cmds = append(cmds, a.fetchFiles(msg.sessionID, sd))
+					}
 				}
 			}
 		}
-		if matchedOv != nil {
-			a.populateFilesOverlay(matchedOv, msg.sessionID, msg.dir, msg.entries)
+		if modalCmd := a.forwardModal(msg); modalCmd != nil {
+			cmds = append(cmds, modalCmd)
 		}
-		if len(cmds) > 0 {
-			return a, tea.Batch(cmds...)
-		}
-		return a, nil
+		return a, tea.Batch(cmds...)
 
 	case tunnelOpenedMsg:
 		return a, a.onTunnelOpened(msg)
@@ -1029,9 +1174,7 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		var cmds []tea.Cmd
 		cmds = append(cmds, a.list())
 		if a.conv != nil {
-			// tea.Exec stops/closes the inline renderer (leaving the prior composer
-			// in primary scrollback and resetting virtual y=0), so redraw cleanly.
-			if resetCmd := a.sb.scheduleReset(a.conv.id, a.inAltScreen()); resetCmd != nil {
+			if resetCmd := a.sb.scheduleReset(a.inAltScreen()); resetCmd != nil {
 				cmds = append(cmds, resetCmd)
 			}
 			cmds = append(cmds, a.syncConv(a.conv))
@@ -1042,7 +1185,7 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.applyEditorResult(msg)
 		var cmds []tea.Cmd
 		if a.conv != nil {
-			if resetCmd := a.sb.scheduleReset(a.conv.id, a.inAltScreen()); resetCmd != nil {
+			if resetCmd := a.sb.scheduleReset(a.inAltScreen()); resetCmd != nil {
 				cmds = append(cmds, resetCmd)
 			}
 		}
@@ -1051,78 +1194,12 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return a, tea.Batch(cmds...)
 
-	case doneMsg:
-		a.endBusy(msg.busy)
-		if msg.err != nil {
-			a.flash(msg.err.Error(), true)
-			return a, nil
-		}
-		if msg.openURL != "" {
-			a.openURLFlash(msg.openURL, msg.say)
-		} else if msg.say != "" {
-			a.flash(msg.say, false)
-		}
-		var cmds []tea.Cmd
-		if msg.session != nil && a.conv != nil && a.conv.id == msg.session.SessionID {
-			a.conv.session = *msg.session
-			if c := a.chrome.sync(a.conv); c != nil {
-				cmds = append(cmds, c)
-			}
-			a.notifyOverlay(topicSession)
-		}
-		if msg.detachSessionID != "" && a.conv != nil && a.conv.id == msg.detachSessionID {
-			sid := a.conv.id
-			delete(a.drafts, sid)
-			if a.prefs.Drafts[sid] != "" {
-				a.updatePrefs(func(p *prefs.Prefs) {
-					p.SetDraft(sid, "")
-				})
-			}
-			if at := a.tunnels[sid]; at != nil {
-				delete(a.tunnels, sid)
-				at.sess.Close()
-			}
-			cmds = append(cmds, a.closeFilesCmd(sid))
-			a.conv = nil
-			a.comp.Reset()
-			a.attach = nil
-			a.compSel = 0
-			a.transcript = nil
-			a.sb = newScrollbackState()
-			if a.opts.SingleSession {
-				return a, a.quit()
-			}
-			a.ov = &pickerOverlay{}
-			a.herdr.clear()
-			cmds = append(cmds, clearTerminalScrollback(), a.status.clear(), a.resume.clear())
-		}
-		if msg.relist {
-			cmds = append(cmds, a.list())
-		}
-		if msg.resync && a.conv != nil {
-			cmds = append(cmds, a.syncConv(a.conv))
-		}
-		if msg.reloadProjects {
-			cmds = append(cmds, a.loadProjects())
-		}
-		if msg.reloadReposFor != "" {
-			cmds = append(cmds, a.loadSessionRepos(msg.reloadReposFor))
-		}
-		return a, tea.Batch(cmds...)
-
 	case tea.PasteMsg:
-		if a.transcript != nil {
-			return a, nil
-		}
-		if a.ov != nil {
-			a.pasteIntoOverlay(msg.Content)
-			return a, nil
+		if a.inAltScreen() {
+			return a, a.forwardModal(msg)
 		}
 		pasted := strings.TrimSpace(msg.Content)
 		if pasted != "" && !strings.Contains(pasted, "\n") {
-			// Auto-attach pasted paths only for explicit drag-and-drop file:// URIs
-			// or absolute paths to image files pasted into an empty composer. Never
-			// auto-read bare CWD-relative names or local text/secret files pasted as text.
 			isFileURI := strings.HasPrefix(strings.Trim(pasted, `"'`), "file://")
 			cleaned := sessionutil.CleanPastedPath(pasted)
 			if isFileURI || (a.comp.Value() == "" && filepath.IsAbs(cleaned)) {
@@ -1143,13 +1220,11 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case tea.KeyPressMsg:
 		a.status.ackUserInput()
-		cmd := a.handleKey(msg)
-		if stCmd := a.emitStatus(); stCmd != nil {
-			return a, tea.Batch(cmd, stCmd)
-		}
-		return a, cmd
+		return a, a.handleKey(msg)
+
+	default:
+		return a, a.forwardModal(msg)
 	}
-	return a, nil
 }
 
 func (a *app) handleKey(k tea.KeyPressMsg) tea.Cmd {
@@ -1159,13 +1234,9 @@ func (a *app) handleKey(k tea.KeyPressMsg) tea.Cmd {
 		if a.opts.SingleSession {
 			return nil
 		}
-		if a.transcript != nil {
-			flush := a.exitTranscriptPager()
-			return tea.Batch(flush, a.openPicker(""))
-		}
-		if _, isPicker := a.ov.(*pickerOverlay); isPicker {
+		if _, isPicker := a.topModal().(*pickerOverlay); isPicker {
 			if a.conv != nil {
-				a.ov = nil
+				a.closeModals()
 			}
 			return nil
 		}
@@ -1177,15 +1248,12 @@ func (a *app) handleKey(k tea.KeyPressMsg) tea.Cmd {
 	}
 	// Global Ctrl+C cancels/clears without quitting (use Ctrl+D or /quit to exit).
 	if ks == "ctrl+c" {
-		if a.transcript != nil {
-			return a.exitTranscriptPager()
-		}
-		if a.ov != nil {
+		if a.inAltScreen() {
 			if a.conv == nil {
 				a.flash("Press Ctrl+D or Esc to quit", false)
 				return nil
 			}
-			a.ov = nil
+			a.closeModals()
 			return nil
 		}
 		if a.conv != nil && a.conv.session.CurrentTurnID != "" && a.comp.Value() == "" {
@@ -1201,12 +1269,8 @@ func (a *app) handleKey(k tea.KeyPressMsg) tea.Cmd {
 		return nil
 	}
 
-	if a.transcript != nil {
-		return a.transcript.Key(a, k)
-	}
-
-	if a.ov != nil {
-		return a.ov.Key(a, k)
+	if m := a.topModal(); m != nil {
+		return m.Update(a, k)
 	}
 
 	// Completion popup navigation (/commands or @files).
@@ -1272,24 +1336,7 @@ func (a *app) handleKey(k tea.KeyPressMsg) tea.Cmd {
 	case "ctrl+v":
 		return func() tea.Msg {
 			data, err := clipboardImage()
-			return effectMsg(func(a *app) tea.Cmd {
-				if err != nil {
-					a.flash(err.Error(), true)
-					return nil
-				}
-				at := attachment{
-					Name:      fmt.Sprintf("clipboard-%s.png", time.Now().Format("150405")),
-					Data:      data,
-					MediaType: "image/png",
-				}
-				if err := sessionutil.ValidateAttachments(append(slices.Clone(a.attach), at)); err != nil {
-					a.flash(err.Error(), true)
-					return nil
-				}
-				a.attach = append(a.attach, at)
-				a.flash("Attached clipboard image", false)
-				return nil
-			})
+			return clipboardImageMsg{data: data, err: err}
 		}
 	case "backspace":
 		if a.comp.Value() == "" && len(a.attach) > 0 {
@@ -1341,37 +1388,15 @@ func (a *app) handleKey(k tea.KeyPressMsg) tea.Cmd {
 
 func (a *app) View() tea.View {
 	w := max(a.w, 32)
-	if a.transcript != nil && a.conv != nil {
-		v := tea.NewView(a.transcript.View(a, w, max(a.h, 8)))
-		v.AltScreen = true
-		v.MouseMode = tea.MouseModeNone
-		v.WindowTitle = a.windowTitle()
-		return v
-	}
-	if a.ov != nil {
-		h := max(a.h, 10)
-		frame := renderOverlayFrame(a.ov, a, w, max(6, h-2))
-		out := make([]string, 0, h)
-		for _, ol := range frame {
-			out = append(out, ol.Paint(nil, 0))
-		}
-		if len(out) > h-1 {
-			out = out[:h-1]
-		}
-		for len(out) < h-1 {
-			out = append(out, "")
-		}
-		out = append(out, a.renderFooter(w).Paint(nil, 0))
-		v := tea.NewView(strings.Join(out, "\n"))
+	if m := a.topModal(); m != nil {
+		v := tea.NewView(strings.Join(m.View(a, w, max(a.h, 10)), "\n"))
 		v.AltScreen = true
 		v.MouseMode = tea.MouseModeNone
 		v.WindowTitle = a.windowTitle()
 		return v
 	}
 	if a.sb.phase == sbShrinking {
-		// Collapse the inline frame to the single-line status footer so Bubble Tea
-		// keeps its relative cursor at y == 0 without flashing an empty void.
-		a.sb.recordView(1, 1)
+		a.sb.recordView(1)
 		v := tea.NewView(a.renderFooter(w).Paint(nil, 0))
 		v.AltScreen = false
 		v.MouseMode = tea.MouseModeNone
@@ -1379,9 +1404,7 @@ func (a *app) View() tea.View {
 		return v
 	}
 	if a.conv != nil && (!a.conv.initialized || a.conv.backfilling || a.sb.isClearing()) {
-		// Single-line loading/clearing state keeps relative cursor at y == 0 so the
-		// scrollback flush streams atomically in one DECSET 2026 frame with zero blink.
-		a.sb.recordView(1, 1)
+		a.sb.recordView(1)
 		line := a.renderFooter(w).Paint(nil, 0)
 		if !a.conv.initialized || a.conv.backfilling {
 			line = Line{S("  "+Spinner[a.frame%len(Spinner)]+" Loading conversation…", SMuted)}.Paint(nil, 0)
@@ -1399,7 +1422,6 @@ func (a *app) View() tea.View {
 		if a.conv.loadingOlder {
 			sections = append(sections, "", Line{S("  "+Spinner[a.frame%len(Spinner)]+" Loading earlier history…", SMuted)}.Paint(nil, 0))
 		}
-		// Render every block not yet committed to primary scrollback.
 		blocks := a.conv.blocks()
 		hasPrinted := a.sb.headerPrinted || len(a.sb.committed) > 0
 		tw := a.transcriptWidth()
@@ -1413,7 +1435,6 @@ func (a *app) View() tea.View {
 			rendered := renderExchange(a.conv, b.ex, tw, a.prefs.Work, a.frame, a.now, a.cancelRequestedOn)
 			sections = append(sections, rendered...)
 		}
-		// Auth Gate / legacy notices.
 		if a.conv.session.AuthRequired() {
 			sections = append(sections, "", Line{
 				S("⚠ ", SWarn.Bold(true)),
@@ -1430,7 +1451,6 @@ func (a *app) View() tea.View {
 			}.Paint(nil, 0))
 		}
 	}
-	liveLines := len(sections)
 
 	// 2. Background task activity + pending steering/queued prompts.
 	for _, bl := range a.renderBackgroundBanner(w) {
@@ -1442,25 +1462,18 @@ func (a *app) View() tea.View {
 
 	// Build bottom chrome (spacer/completion + composer + empty line + status bar).
 	var bottom []string
-	// 3. Single-line completion strip (/commands or @files) occupies the exact
-	// spacer row above the composer divider so opening/closing completions
-	// never shifts the composer height or leaves blank rows below it.
 	if compLine, ok := a.renderCompletionStrip(w); ok {
 		bottom = append(bottom, compLine.Paint(nil, 0))
 	} else if a.conv != nil && (len(sections) == 0 || sections[len(sections)-1] != "") {
 		bottom = append(bottom, "")
 	}
-
-	// 4. Inline composer.
 	for _, cl := range a.renderComposer(w) {
 		bottom = append(bottom, cl.Paint(nil, 0))
 	}
-
-	// 5. Single empty line, then thin status footer.
 	bottom = append(bottom, "", a.renderFooter(w).Paint(nil, 0))
 
 	sections = append(sections, bottom...)
-	a.sb.recordView(len(sections), len(sections)-liveLines)
+	a.sb.recordView(len(sections))
 
 	v := tea.NewView(strings.Join(sections, "\n"))
 	v.AltScreen = false
@@ -1483,67 +1496,23 @@ func singleLinePaste(s string) string {
 	return s
 }
 
-func (a *app) pasteIntoOverlay(content string) {
-	switch ov := a.ov.(type) {
-	case *pickerOverlay:
-		ov.filter.SingleLine = true
-		ov.filter.Insert(content)
-		ov.sel = 0
-		ov.selID = ""
-	case *listOverlay:
-		if ov.input != nil {
-			ov.input.editor.SingleLine = !ov.input.multiline
-			ov.input.editor.Insert(content)
-		}
-	}
+func (a *app) resetScrollback() tea.Cmd {
+	return a.sb.scheduleReset(a.inAltScreen())
 }
 
-func (a *app) resetScrollback(sid string) tea.Cmd {
-	return a.sb.scheduleReset(sid, a.inAltScreen())
-}
-
-func (a *app) finishScrollbackFlush(shouldFlush bool, drained tea.Cmd) tea.Cmd {
-	if !shouldFlush {
-		return drained
-	}
-	committed := a.flushCommitted()
-	switch {
-	case drained != nil && committed != nil:
-		return tea.Sequence(drained, committed)
-	case drained != nil:
-		return drained
-	default:
-		return committed
-	}
-}
-
-func (a *app) flushScrollbackNow() tea.Cmd {
-	if cmd := a.flushCommitted(); cmd != nil {
-		return cmd
-	}
-	if len(a.sb.pending) > 0 && !a.inAltScreen() {
-		if a.sb.lastViewLines <= 1 {
-			return a.sb.drain()
-		}
-		return a.sb.startShrink()
-	}
-	return nil
+func (a *app) printScrollbackLines(lines []string) tea.Cmd {
+	a.sb.queueAdHoc(lines)
+	return a.reconcileScrollback()
 }
 
 // ---------------------------------------------------------------- primary-buffer flushing
 
-// transcriptWidth leaves a 2-column right margin so Bubble Tea's primary-buffer
-// insertAbove (which emits ESC[K after each line) never hits VT100 pending-wrap
-// at the final column and erases the rightmost character.
 func (a *app) transcriptWidth() int {
 	return max(a.w-2, 28)
 }
 
 const maxAutoBackfillPages = 6
 
-// maybeAutoBackfill fetches older transcript pages before the initial primary
-// scrollback flush when a tool-heavy 128 KiB /sync page renders shorter than
-// three viewports with tools folded (matching app.barad.io's underflow fill).
 func (a *app) maybeAutoBackfill() tea.Cmd {
 	if a.conv == nil || !a.conv.initialized || !a.conv.hasOlder || a.conv.loadingOlder || a.conv.backfillPages >= maxAutoBackfillPages {
 		return nil
@@ -1565,52 +1534,79 @@ func (a *app) maybeAutoBackfill() tea.Cmd {
 	return a.loadOlder()
 }
 
-// flushCommitted prints newly settled immutable blocks ONCE into the terminal's
-// native primary scrollback via tea.Println so native scroll, selection, and
-// copy work seamlessly. Walking in chronological order and stopping at the first
-// moving block preserves exact transcript ordering.
-func (a *app) flushCommitted() tea.Cmd {
-	if a.conv == nil || !a.conv.initialized || a.conv.backfilling || !a.sb.canFlush(a.inAltScreen()) {
+func (a *app) renderSessionHeader(w int) []string {
+	s := a.conv.session
+	mark, mc := harnessMark(s.HarnessID())
+	suffix := " · " + harnessLabel(s.HarnessID()) + "/" + a.displayModel(s)
+	chromeW := ansi.StringWidth("── " + mark + " " + suffix + " ──")
+	title := ansi.Truncate(sessionTitle(s), max(8, w-chromeW), "…")
+	head := Line{
+		S("── ", Fg(BorderDefault)),
+		S(mark+" ", Fg(mc)),
+		S(title, SText.Bold(true)),
+		S(suffix, SMuted),
+		S(" ──", Fg(BorderDefault)),
+	}
+	lines := []string{"", head.Paint(nil, 0)}
+	if a.conv.hasOlder {
+		lines = append(lines, Line{S(ansi.Truncate("  (earlier history available — press PgUp to scroll back or /tools → o)", w, "…"), SFaint)}.Paint(nil, 0))
+	}
+	return lines
+}
+
+// reconcileScrollback is the single primary-buffer flush path. It emits any
+// pending alt-screen clear, then collects uncommitted immutable blocks and any
+// ad-hoc lines. When the inline View() is taller than 1 line, it shrinks first
+// WITHOUT marking blocks committed; committed/headerPrinted flip only on the
+// actual write so terminal scrollback and state can never diverge.
+func (a *app) reconcileScrollback() tea.Cmd {
+	if a.inAltScreen() || a.sb.phase != sbReady {
 		return nil
 	}
-	w := a.transcriptWidth()
+	if a.sb.clearAfterAlt {
+		return a.sb.startClear()
+	}
 	var lines []string
-	if !a.sb.headerPrinted {
-		a.sb.headerPrinted = true
-		s := a.conv.session
-		mark, mc := harnessMark(s.HarnessID())
-		suffix := " · " + harnessLabel(s.HarnessID()) + "/" + a.displayModel(s)
-		chromeW := ansi.StringWidth("── " + mark + " " + suffix + " ──")
-		title := ansi.Truncate(sessionTitle(s), max(8, w-chromeW), "…")
-		head := Line{
-			S("── ", Fg(BorderDefault)),
-			S(mark+" ", Fg(mc)),
-			S(title, SText.Bold(true)),
-			S(suffix, SMuted),
-			S(" ──", Fg(BorderDefault)),
+	var toCommit []string
+	printHeader := false
+	w := a.transcriptWidth()
+	if a.conv != nil && a.conv.initialized && !a.conv.backfilling {
+		if !a.sb.headerPrinted {
+			printHeader = true
+			lines = append(lines, a.renderSessionHeader(w)...)
 		}
-		lines = append(lines, "", head.Paint(nil, 0))
-		if a.conv.hasOlder {
-			lines = append(lines, Line{S(ansi.Truncate("  (earlier history available — press PgUp to scroll back or /tools → o)", w, "…"), SFaint)}.Paint(nil, 0))
+		for _, b := range a.conv.blocks() {
+			if a.sb.committed[b.key] {
+				continue
+			}
+			if b.moving {
+				break
+			}
+			lines = append(lines, "")
+			lines = append(lines, renderExchange(a.conv, b.ex, w, a.prefs.Work, a.frame, a.now, a.cancelRequestedOn)...)
+			toCommit = append(toCommit, b.key)
 		}
 	}
-
-	for _, b := range a.conv.blocks() {
-		if a.sb.committed[b.key] {
-			continue
-		}
-		if b.moving {
-			break
-		}
-		lines = append(lines, "")
-		lines = append(lines, renderExchange(a.conv, b.ex, w, a.prefs.Work, a.frame, a.now, a.cancelRequestedOn)...)
-		a.sb.committed[b.key] = true
+	if len(a.sb.adHoc) > 0 {
+		lines = append(lines, a.sb.adHoc...)
 	}
 	if len(lines) == 0 {
 		return nil
 	}
-	a.sb.flushedWidth = w
-	return a.sb.queuePrint(lines)
+	if a.sb.lastViewLines > 1 {
+		return a.sb.startShrink()
+	}
+	if printHeader {
+		a.sb.headerPrinted = true
+	}
+	for _, k := range toCommit {
+		a.sb.committed[k] = true
+	}
+	if printHeader || len(toCommit) > 0 {
+		a.sb.flushedWidth = w
+	}
+	a.sb.adHoc = nil
+	return a.sb.emit(lines)
 }
 
 // ---------------------------------------------------------------- actions & API calls
@@ -1660,9 +1656,6 @@ func (a *app) hasDraft(sid string) bool {
 }
 
 func (a *app) attachSession(s wire.Session) tea.Cmd {
-	// Re-selecting the already-attached session (e.g. pressing Enter on it in /sessions):
-	// keep the existing scrollback, flushed offset, and composer intact, and only
-	// run an incremental sync so the header and history are never duplicated.
 	if a.conv != nil && a.conv.id == s.SessionID {
 		a.conv.session = s
 		a.status.ackUserInput()
@@ -1670,7 +1663,7 @@ func (a *app) attachSession(s wire.Session) tea.Cmd {
 			p.LastSession = s.SessionID
 			p.Read([]wire.Session{s})
 		})
-		return tea.Batch(a.syncConv(a.conv), a.emitStatus(), a.resume.emit(a.conv), a.chrome.sync(a.conv))
+		return a.syncConv(a.conv)
 	}
 	prevID := ""
 	prevText := ""
@@ -1682,7 +1675,6 @@ func (a *app) attachSession(s wire.Session) tea.Cmd {
 	a.conv = newConversation(s)
 	a.loadDraft(s.SessionID)
 	a.resetHistory()
-	a.transcript = nil
 	a.lastActiveTurnID = s.CurrentTurnID
 	a.cancelRequestedOn = ""
 	a.status.ackUserInput()
@@ -1693,15 +1685,13 @@ func (a *app) attachSession(s wire.Session) tea.Cmd {
 			p.SetDraft(prevID, prevText)
 		}
 	})
-	cmds := []tea.Cmd{a.syncConv(a.conv), a.emitStatus(), a.resume.emit(a.conv), a.chrome.sync(a.conv)}
+	cmds := []tea.Cmd{a.syncConv(a.conv)}
 	if prevID != "" {
 		cmds = append(cmds, a.closeFilesCmd(prevID))
 	}
 	if prevID == "" && !a.sb.headerPrinted && !a.inAltScreen() && !a.sb.wasAlt {
-		// Fresh direct launch (`barad <id>`): skip the premature clear + 35ms tick
-		// and let the initial writeScrollbackRaw perform one single atomic clear+write.
 		a.sb.needsClear = true
-	} else if resetCmd := a.sb.scheduleReset(s.SessionID, a.inAltScreen()); resetCmd != nil {
+	} else if resetCmd := a.sb.scheduleReset(a.inAltScreen()); resetCmd != nil {
 		cmds = append(cmds, resetCmd)
 	}
 	return tea.Batch(cmds...)
@@ -1722,32 +1712,8 @@ func (a *app) resolveStartupSession() (wire.Session, bool) {
 		}
 		return wire.Session{}, false
 	}
-	q := strings.TrimSpace(a.opts.SessionQuery)
-	if q == "" {
-		return wire.Session{}, false
-	}
-	for _, s := range all {
-		if s.SessionID == q {
-			return s, true
-		}
-	}
-	ql := strings.ToLower(q)
-	var exact, partial []wire.Session
-	for _, s := range all {
-		nl := strings.ToLower(sessionTitle(s))
-		if nl == ql {
-			exact = append(exact, s)
-		} else if strings.Contains(nl, ql) {
-			partial = append(partial, s)
-		}
-	}
-	if len(exact) == 1 {
-		return exact[0], true
-	}
-	if len(exact) == 0 && len(partial) == 1 {
-		return partial[0], true
-	}
-	return wire.Session{}, false
+	s, _, ok := sessionutil.MatchSession(all, a.opts.SessionQuery)
+	return s, ok
 }
 
 func (a *app) sendMessage() tea.Cmd {
@@ -1801,19 +1767,7 @@ func (a *app) cancelTurn() tea.Cmd {
 	return call(func(ctx context.Context) (struct{}, error) {
 		return struct{}{}, a.api.Cancel(ctx, id)
 	}, func(_ struct{}, err error) tea.Msg {
-		if err != nil {
-			return effectMsg(func(a *app) tea.Cmd {
-				if a.cancelRequestedOn == turnID {
-					a.cancelRequestedOn = ""
-				}
-				a.flash(err.Error(), true)
-				if a.conv != nil && a.conv.id == id {
-					return a.syncConv(a.conv)
-				}
-				return nil
-			})
-		}
-		return doneMsg{resync: true}
+		return cancelTurnDoneMsg{turnID: turnID, sessionID: id, err: err}
 	})
 }
 
@@ -1846,7 +1800,7 @@ func (a *app) execLogin() tea.Cmd {
 		Client:       a.api,
 		Session:      s,
 		AgentID:      agentID,
-		LoginCommand: shell.ResolveLoginCommand(agentID, a.agents),
+		LoginCommand: shell.ResolveLoginCommand(agentID, a.agents.data),
 	}
 	return tea.Exec(cmd, func(err error) tea.Msg { return execDoneMsg{kind: "login", err: err} })
 }
@@ -1864,7 +1818,7 @@ func (a *app) continueCurrentSession() tea.Cmd {
 		}
 		return &res.Session, nil
 	}, func(ns *wire.Session, err error) tea.Msg {
-		return createdMsg{session: ns, err: err}
+		return sessionCreatedMsg{session: ns, err: err}
 	})
 }
 
@@ -1886,15 +1840,12 @@ func (a *app) openLatestMedia() tea.Cmd {
 		}
 		return a.api.ScreenshotURL(ctx, id, last.shot)
 	}, func(u string, err error) tea.Msg {
-		if err != nil {
-			return doneMsg{err: err}
-		}
-		return doneMsg{say: "Opened " + last.name, openURL: u}
+		return openURLMsg{url: u, say: "Opened " + last.name, err: err}
 	})
 }
 
 func (a *app) openURLFlash(u, okSay string) {
-	if err := OpenURL(u); err != nil {
+	if err := sessionutil.OpenURL(u); err != nil {
 		a.flash(u, false)
 		return
 	}
@@ -1910,7 +1861,7 @@ func (a *app) cycleWork() tea.Cmd {
 	a.updatePrefs(func(p *prefs.Prefs) { p.Work = next })
 	a.flash("Tool output: "+next.String(), false)
 	if a.conv != nil && a.conv.initialized {
-		return a.sb.scheduleReset(a.conv.id, a.inAltScreen())
+		return a.sb.scheduleReset(a.inAltScreen())
 	}
 	return nil
 }
@@ -1952,35 +1903,30 @@ func (a *app) loadOlder() tea.Cmd {
 }
 
 func (a *app) loadAgents() tea.Cmd {
-	if a.agentsLoading {
+	if !a.agents.start() {
 		return nil
 	}
-	a.agentsLoading = true
 	return call(a.api.Agents, func(res *wire.AgentsResponse, err error) tea.Msg { return agentsMsg{res, err} })
 }
 
 func (a *app) loadProjects() tea.Cmd {
-	if a.projectsLoading {
+	if !a.projects.start() {
 		return nil
 	}
-	a.projectsLoading = true
 	return call(a.api.Projects, func(ps []wire.Project, err error) tea.Msg { return projectsMsg{ps, err} })
 }
 
 func (a *app) loadRepos() tea.Cmd {
-	if a.reposLoading {
+	if !a.repos.start() {
 		return nil
 	}
-	a.reposLoading = true
-	a.reposErr = ""
 	return call(a.api.Repositories, func(rs []api.Repository, err error) tea.Msg { return reposMsg{rs, err} })
 }
 
 func (a *app) loadSessionRepos(id string) tea.Cmd {
-	if a.sessionReposLoading[id] {
+	if !remoteGet(a.sessionRepos, id).start() {
 		return nil
 	}
-	a.sessionReposLoading[id] = true
 	return call(func(ctx context.Context) ([]wire.SessionGitRepository, error) {
 		return a.api.SessionRepositories(ctx, id)
 	}, func(rs []wire.SessionGitRepository, err error) tea.Msg { return sessionReposMsg{id, rs, err} })
@@ -1988,10 +1934,9 @@ func (a *app) loadSessionRepos(id string) tea.Cmd {
 
 func (a *app) loadEnv(owner api.EnvironmentOwner) tea.Cmd {
 	key := owner.Kind + "/" + owner.ID
-	if a.envLoading[key] {
+	if !remoteGet(a.envs, key).start() {
 		return nil
 	}
-	a.envLoading[key] = true
 	return call(func(ctx context.Context) (*wire.EnvironmentView, error) {
 		return a.api.Environment(ctx, owner)
 	}, func(v *wire.EnvironmentView, err error) tea.Msg {

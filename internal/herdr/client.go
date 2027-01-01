@@ -151,7 +151,7 @@ func (c *Client) Snapshot(ctx context.Context) (Snapshot, error) {
 }
 
 func (c *Client) CreateWorkspace(ctx context.Context, label, sessionID, projectID string) (WorkspaceCreated, error) {
-	raw, err := c.run(ctx, "workspace", "create", "--label", label, "--no-focus")
+	raw, err := c.run(ctx, "workspace", "create", "--label", safeFlagArg(label, "Barad", 128), "--no-focus")
 	if err != nil {
 		return WorkspaceCreated{}, err
 	}
@@ -169,10 +169,10 @@ func (c *Client) CreateWorkspace(ctx context.Context, label, sessionID, projectI
 
 func (c *Client) TagWorkspace(ctx context.Context, wsID, sessionID, projectID string) error {
 	args := []string{"workspace", "report-metadata", wsID, "--source", "barad"}
-	if sessionID != "" {
-		args = append(args, "--token", "barad_session_id="+sessionID)
+	if sid := sessionutil.SanitizeLine(sessionID, 128); sid != "" {
+		args = append(args, "--token", "barad_session_id="+sid)
 	}
-	if pid := sessionutil.CleanLabel(projectID, 128); pid != "" {
+	if pid := sessionutil.SanitizeLine(projectID, 128); pid != "" {
 		args = append(args, "--token", "barad_project_id="+pid)
 	}
 	args = append(args, "--seq", c.nextSeq())
@@ -181,7 +181,7 @@ func (c *Client) TagWorkspace(ctx context.Context, wsID, sessionID, projectID st
 }
 
 func (c *Client) RenameWorkspace(ctx context.Context, wsID, label string) error {
-	_, err := c.run(ctx, "workspace", "rename", wsID, label)
+	_, err := c.run(ctx, "workspace", "rename", wsID, safeFlagArg(label, "Barad", 128))
 	return err
 }
 
@@ -191,7 +191,7 @@ func (c *Client) CloseWorkspace(ctx context.Context, wsID string) error {
 }
 
 func (c *Client) RenameTab(ctx context.Context, tabID, label string) error {
-	_, err := c.run(ctx, "tab", "rename", tabID, label)
+	_, err := c.run(ctx, "tab", "rename", tabID, safeFlagArg(label, "barad", 64))
 	return err
 }
 
@@ -235,10 +235,10 @@ func (c *Client) TagPane(ctx context.Context, paneID, sessionID, projectID strin
 func (c *Client) ReportPaneMetadata(ctx context.Context, paneID, sessionID, projectID, displayAgent string) error {
 	args := []string{"pane", "report-metadata", paneID, "--source", "barad"}
 	if displayAgent != "" {
-		args = append(args, "--display-agent", displayAgent)
+		args = append(args, "--display-agent", safeFlagArg(displayAgent, "barad", 64))
 	}
-	args = append(args, "--token", "barad_session_id="+sessionID)
-	if pid := sessionutil.CleanLabel(projectID, 128); pid != "" {
+	args = append(args, "--token", "barad_session_id="+sessionutil.SanitizeLine(sessionID, 128))
+	if pid := sessionutil.SanitizeLine(projectID, 128); pid != "" {
 		args = append(args, "--token", "barad_project_id="+pid)
 	}
 	args = append(args, "--seq", c.nextSeq())
@@ -280,7 +280,7 @@ func (c *Client) ReleaseAgent(ctx context.Context, paneID, agent string) error {
 
 func (c *Client) Notify(ctx context.Context, title, body string) error {
 	args := []string{"notification", "show", safeFlagArg(title, "Barad", 128)}
-	if clean := strings.TrimLeft(sessionutil.CleanLabel(body, 256), "-"); clean != "" {
+	if clean := strings.TrimLeft(sessionutil.SanitizeLine(body, 256), "-"); clean != "" {
 		args = append(args, "--body", clean)
 	}
 	_, err := c.run(ctx, args...)

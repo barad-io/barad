@@ -128,44 +128,37 @@ func ExtractSessionID(raw string) string {
 	return s
 }
 
-func projectNameOf(projectID string, projects []wire.Project) string {
+func ProjectName(projectID string, projects []wire.Project) string {
 	if projectID == "" {
 		projectID = defaultProjectID
 	}
 	for _, p := range projects {
 		if p.ProjectID == projectID && strings.TrimSpace(p.Name) != "" {
-			return sanitizeLabel(p.Name, "Default")
+			return sessionutil.SanitizeLabel(p.Name, "Default", maxLabelBytes)
 		}
 	}
 	if projectID == defaultProjectID {
 		return "Default"
 	}
-	return sanitizeLabel(projectID, "Default")
+	return sessionutil.SanitizeLabel(projectID, "Default", maxLabelBytes)
 }
 
-func sessionLabel(s wire.Session) string {
+func SessionLabel(s wire.Session) string {
 	if n := strings.TrimSpace(s.Name); n != "" {
-		return sanitizeLabel(n, s.SessionID)
+		return sessionutil.SanitizeLabel(n, s.SessionID, maxLabelBytes)
 	}
-	return sanitizeLabel(s.SessionID, "Barad")
-}
-
-func sanitizeLabel(raw, fallback string) string {
-	if strings.TrimSpace(fallback) == "" {
-		fallback = "Barad"
-	}
-	return sessionutil.SanitizeLabel(raw, fallback, maxLabelBytes)
+	return sessionutil.SanitizeLabel(s.SessionID, "Barad", maxLabelBytes)
 }
 
 // SpaceLabel returns the Herdr workspace label for a Barad session.
 func SpaceLabel(s wire.Session) string {
-	return "☁  " + sessionLabel(s)
+	return "☁ " + SessionLabel(s)
 }
 
 // TabLabel returns the Herdr tab label for a Barad session.
 func TabLabel(s wire.Session) string {
 	if h := strings.TrimSpace(s.HarnessID()); h != "" {
-		clean := strings.TrimLeft(sanitizeLabel(h, "barad"), "-")
+		clean := strings.TrimLeft(sessionutil.SanitizeLabel(h, "barad", maxLabelBytes), "-")
 		clean = strings.TrimSpace(clean)
 		if clean != "" {
 			return clean

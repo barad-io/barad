@@ -1,4 +1,4 @@
-package herdr
+package tui
 
 import (
 	"context"
@@ -13,13 +13,17 @@ import (
 	"github.com/charmbracelet/x/ansi"
 
 	"github.com/barad-io/barad/internal/api"
+	"github.com/barad-io/barad/internal/herdr"
+	"github.com/barad-io/barad/internal/prefs"
 	"github.com/barad-io/barad/internal/sessionutil"
 	"github.com/barad-io/barad/internal/shell"
 	"github.com/barad-io/barad/wire"
 )
 
-// Run dispatches `barad herdr [palette|new|open|shell|login]`.
-func Run(ctx context.Context, client *api.Client, args []string, loginFn func(*api.Client) error) error {
+// RunHerdr dispatches `barad herdr [palette|new|open|shell|run-shell|login|open-popup]`.
+// Keeping the Bubble Tea popup palette inside internal/tui leaves internal/herdr
+// strictly IPC-only with zero UI framework dependencies.
+func RunHerdr(ctx context.Context, client *api.Client, args []string, loginFn func(*api.Client) error) error {
 	sub := "palette"
 	var rest []string
 	if len(args) > 0 {
@@ -37,7 +41,7 @@ func Run(ctx context.Context, client *api.Client, args []string, loginFn func(*a
 			"  barad herdr open-popup ID     open a barad-herdr plugin popup pane by entrypoint\n")
 		return nil
 	case "open-popup":
-		hc, err := NewClient()
+		hc, err := herdr.NewClient()
 		if err != nil {
 			return err
 		}
@@ -45,20 +49,20 @@ func Run(ctx context.Context, client *api.Client, args []string, loginFn func(*a
 		if pluginID == "" {
 			pluginID = "barad.cloud"
 		}
-		if !ValidSessionIDArg(pluginID) {
+		if !herdr.ValidSessionIDArg(pluginID) {
 			return fmt.Errorf("invalid plugin id %q", pluginID)
 		}
 		entrypoint := "palette"
 		if len(rest) > 0 && strings.TrimSpace(rest[0]) != "" {
 			entrypoint = strings.TrimSpace(rest[0])
 		}
-		if !ValidSessionIDArg(entrypoint) {
+		if !herdr.ValidSessionIDArg(entrypoint) {
 			return fmt.Errorf("invalid entrypoint %q", entrypoint)
 		}
 		return hc.OpenPluginPane(ctx, pluginID, entrypoint)
 	}
 
-	hc, err := NewClient()
+	hc, err := herdr.NewClient()
 	if err != nil {
 		return err
 	}
@@ -77,18 +81,22 @@ func Run(ctx context.Context, client *api.Client, args []string, loginFn func(*a
 
 	switch sub {
 	case "palette":
-		return runPalette(ctx, client, hc, false)
+		return runHerdrPalette(ctx, client, hc, false)
 	case "new":
-		return runPalette(ctx, client, hc, true)
+		return runHerdrPalette(ctx, client, hc, true)
 	case "open":
 		target := ""
 		if len(rest) > 0 {
 			target = strings.Join(rest, " ")
 		} else {
-			pc := ParsePluginContext(os.Getenv("HERDR_PLUGIN_CONTEXT_JSON"))
-			target = firstNonEmpty(os.Getenv("HERDR_PLUGIN_CLICKED_URL"), pc.ClickedURL)
+			pc := herdr.ParsePluginContext(os.Getenv("HERDR_PLUGIN_CONTEXT_JSON"))
+			if v := strings.TrimSpace(os.Getenv("HERDR_PLUGIN_CLICKED_URL")); v != "" {
+				target = v
+			} else {
+				target = strings.TrimSpace(pc.ClickedURL)
+			}
 		}
-		return runOpen(ctx, client, hc, target)
+		return runHerdrOpen(ctx, client, hc, target)
 	case "shell":
 		dir := "right"
 		for i := 0; i < len(rest); i++ {
@@ -97,22 +105,22 @@ func Run(ctx context.Context, client *api.Client, args []string, loginFn func(*a
 				i++
 			}
 		}
-		return runShell(ctx, hc, dir)
+		return runHerdrShell(ctx, hc, dir)
 	case "run-shell":
 		sid := strings.TrimSpace(os.Getenv("BARAD_HERDR_SESSION"))
 		if sid == "" && len(rest) > 0 {
 			sid = strings.TrimSpace(rest[0])
 		}
-		return runDirectShell(ctx, client, sid)
+		return runHerdrDirectShell(ctx, client, sid)
 	case "login":
-		return runAgentLogin(ctx, client, hc)
+		return runHerdrAgentLogin(ctx, client, hc)
 	default:
 		return fmt.Errorf("unknown herdr command %q; try palette, new, open, shell, or login", sub)
 	}
 }
 
-func runOpen(ctx context.Context, client *api.Client, hc *Client, rawTarget string) error {
-	query := ExtractSessionID(rawTarget)
+func runHerdrOpen(ctx context.Context, client *api.Client, hc *herdr.Client, rawTarget string) error {
+	query := herdr.ExtractSessionID(rawTarget)
 	if query == "" {
 		return errors.New("usage: barad herdr open SESSION_OR_URL")
 	}
@@ -120,29 +128,29 @@ func runOpen(ctx context.Context, client *api.Client, hc *Client, rawTarget stri
 	if err != nil {
 		return err
 	}
-	sess, ok := matchSession(sessions, query)
+	sess, _, ok := sessionutil.MatchSession(sessions, query)
 	if !ok {
 		safeQuery := sessionutil.SanitizeLabel(query, "session", 128)
 		_ = hc.Notify(ctx, "Barad session not found", safeQuery)
 		return fmt.Errorf("no Barad session matching %q", safeQuery)
 	}
-	return OpenSession(ctx, hc, sess, true)
+	return herdr.OpenSession(ctx, hc, sess, true)
 }
 
-func runShell(ctx context.Context, hc *Client, dir string) error {
+func runHerdrShell(ctx context.Context, hc *herdr.Client, dir string) error {
 	snap, err := hc.Snapshot(ctx)
 	if err != nil {
 		return err
 	}
-	active := DetectActiveSession(snap, os.Getenv("HERDR_PLUGIN_CONTEXT_JSON"), os.Getenv("HERDR_PANE_ID"), os.Getenv("HERDR_TAB_ID"))
+	active := herdr.DetectActiveSession(snap, os.Getenv("HERDR_PLUGIN_CONTEXT_JSON"), os.Getenv("HERDR_PANE_ID"), os.Getenv("HERDR_TAB_ID"))
 	if active.SessionID == "" || active.PaneID == "" {
 		_ = hc.Notify(ctx, "Barad VM Shell", "Focus a Barad session pane first.")
 		return nil
 	}
-	return OpenShell(ctx, hc, active.PaneID, active.SessionID, dir)
+	return herdr.OpenShell(ctx, hc, active.PaneID, active.SessionID, dir)
 }
 
-func runDirectShell(ctx context.Context, client *api.Client, sessionID string) error {
+func runHerdrDirectShell(ctx context.Context, client *api.Client, sessionID string) error {
 	if sessionID == "" {
 		return errors.New("missing Barad session ID for VM shell")
 	}
@@ -150,7 +158,7 @@ func runDirectShell(ctx context.Context, client *api.Client, sessionID string) e
 	if err != nil {
 		return err
 	}
-	sess, ok := matchSession(sessions, sessionID)
+	sess, _, ok := sessionutil.MatchSession(sessions, sessionID)
 	if !ok {
 		return fmt.Errorf("no Barad session matching %q", sessionID)
 	}
@@ -161,12 +169,12 @@ func runDirectShell(ctx context.Context, client *api.Client, sessionID string) e
 	return err
 }
 
-func runAgentLogin(ctx context.Context, client *api.Client, hc *Client) error {
+func runHerdrAgentLogin(ctx context.Context, client *api.Client, hc *herdr.Client) error {
 	snap, err := hc.Snapshot(ctx)
 	if err != nil {
 		return err
 	}
-	active := DetectActiveSession(snap, os.Getenv("HERDR_PLUGIN_CONTEXT_JSON"), os.Getenv("HERDR_PANE_ID"), os.Getenv("HERDR_TAB_ID"))
+	active := herdr.DetectActiveSession(snap, os.Getenv("HERDR_PLUGIN_CONTEXT_JSON"), os.Getenv("HERDR_PANE_ID"), os.Getenv("HERDR_TAB_ID"))
 	if active.SessionID == "" || active.PaneID == "" {
 		_ = hc.Notify(ctx, "Barad Harness Sign-in", "Focus a Barad session pane first.")
 		return nil
@@ -175,30 +183,12 @@ func runAgentLogin(ctx context.Context, client *api.Client, hc *Client) error {
 	if err != nil {
 		return err
 	}
-	sess, ok := matchSession(sessions, active.SessionID)
+	sess, _, ok := sessionutil.MatchSession(sessions, active.SessionID)
 	if !ok {
 		_ = hc.Notify(ctx, "Barad session not found", active.SessionID)
 		return fmt.Errorf("no Barad session matching %q", active.SessionID)
 	}
-	return OpenAgentLogin(ctx, hc, active.PaneID, sess.SessionID)
-}
-
-func matchSession(sessions []wire.Session, query string) (wire.Session, bool) {
-	q := strings.ToLower(strings.TrimSpace(query))
-	if q == "" {
-		return wire.Session{}, false
-	}
-	for _, s := range sessions {
-		if strings.EqualFold(s.SessionID, q) || strings.EqualFold(strings.TrimSpace(s.Name), q) {
-			return s, true
-		}
-	}
-	for _, s := range sessions {
-		if strings.Contains(strings.ToLower(s.SessionID), q) || strings.Contains(strings.ToLower(s.Name), q) {
-			return s, true
-		}
-	}
-	return wire.Session{}, false
+	return herdr.OpenAgentLogin(ctx, hc, active.PaneID, sess.SessionID)
 }
 
 // ---------------------------------------------------------------- Popup Palette TUI
@@ -214,21 +204,21 @@ const (
 	modeArchiveConfirm
 )
 
-type entryKind int
+type paletteAction int
 
 const (
-	entrySession entryKind = iota
-	entryNew
-	entryShell
-	entryLogin
-	entryRename
-	entryMove
-	entryShare
-	entryArchive
+	palActionSession paletteAction = iota
+	palActionNew
+	palActionShell
+	palActionLogin
+	palActionRename
+	palActionMove
+	palActionShare
+	palActionArchive
 )
 
 type paletteEntry struct {
-	kind    entryKind
+	action  paletteAction
 	title   string
 	meta    string
 	search  string
@@ -236,7 +226,7 @@ type paletteEntry struct {
 }
 
 type paletteOutcome struct {
-	action    entryKind
+	action    paletteAction
 	session   wire.Session
 	projectID string
 	agentID   string
@@ -246,27 +236,34 @@ type paletteOutcome struct {
 type paletteModel struct {
 	mode      paletteMode
 	w, h      int
-	query     string
+	queryEd   Editor
+	renameEd  Editor
 	sel       int
-	input     string
 	sessions  []wire.Session
 	projects  []wire.Project
 	agents    []wire.AgentSpec
 	openSIDs  map[string]bool
-	active    ActivePane
+	active    herdr.ActivePane
 	activeS   *wire.Session
 	newProjID string
 	outcome   *paletteOutcome
 	cancelled bool
 }
 
-func newPaletteModel(sessions []wire.Session, projects []wire.Project, agents []wire.AgentSpec, openSIDs map[string]bool, active ActivePane, startNew bool) paletteModel {
+func newPaletteModel(sessions []wire.Session, projects []wire.Project, agents []wire.AgentSpec, openSIDs map[string]bool, active herdr.ActivePane, startNew bool) paletteModel {
 	if len(agents) == 0 {
-		agents = defaultHerdrAgents()
+		agents = []wire.AgentSpec{
+			{ID: "claude", Label: "Claude Code"},
+			{ID: "codex", Label: "Codex"},
+			{ID: "grok", Label: "Grok Build"},
+			{ID: "agy", Label: "Antigravity"},
+			{ID: "copilot", Label: "GitHub Copilot"},
+			{ID: "opencode", Label: "OpenCode"},
+			{ID: "muse", Label: "Muse Code"},
+		}
 	}
 	projects = sessionutil.OpenProjects(projects)
 
-	// Keep non-archived sessions sorted by most recent activity.
 	activeSessions := make([]wire.Session, 0, len(sessions))
 	var activeS *wire.Session
 	for _, s := range sessions {
@@ -284,7 +281,7 @@ func newPaletteModel(sessions []wire.Session, projects []wire.Project, agents []
 	})
 
 	mode := modeBrowse
-	newProjID := defaultProjectID
+	newProjID := wire.DefaultProjectID
 	if startNew {
 		if len(projects) <= 1 {
 			mode = modeNewAgent
@@ -298,6 +295,8 @@ func newPaletteModel(sessions []wire.Session, projects []wire.Project, agents []
 		mode:      mode,
 		w:         84,
 		h:         22,
+		queryEd:   Editor{SingleLine: true},
+		renameEd:  Editor{SingleLine: true},
 		sessions:  activeSessions,
 		projects:  projects,
 		agents:    agents,
@@ -308,45 +307,33 @@ func newPaletteModel(sessions []wire.Session, projects []wire.Project, agents []
 	}
 }
 
-func defaultHerdrAgents() []wire.AgentSpec {
-	return []wire.AgentSpec{
-		{ID: "claude", Label: "Claude Code"},
-		{ID: "codex", Label: "Codex"},
-		{ID: "grok", Label: "Grok Build"},
-		{ID: "agy", Label: "Antigravity"},
-		{ID: "copilot", Label: "GitHub Copilot"},
-		{ID: "opencode", Label: "OpenCode"},
-		{ID: "muse", Label: "Muse Code"},
-	}
-}
-
-func sessionStandingBadge(s wire.Session) (string, lipgloss.Style) {
+func paletteStandingBadge(s wire.Session) (string, lipgloss.Style) {
 	switch api.StandingOf(s, s.LatestTerminalTurnID, false).Word {
 	case "running":
-		return "● Running", palRunning
+		return "● Running", SAgent
 	case "sign-in":
-		return "◆ Sign-in", palWarn
+		return "◆ Sign-in", SWarn
 	case "error":
-		return "✕ Error", palDanger
+		return "✕ Error", SDanger
 	case "waking":
-		return "◐ Waking", palWarn
+		return "◐ Waking", SWarn
 	case "saving":
-		return "◐ Saving", palWarn
+		return "◐ Saving", SWarn
 	case "idle":
-		return "○ Idle", palIdle
+		return "○ Idle", SOk
 	case "archived":
-		return "◌ Archived", palFaint
+		return "◌ Archived", SFaint
 	default:
-		return "◌ Asleep", palFaint
+		return "◌ Asleep", SFaint
 	}
 }
 
 func (m paletteModel) entries() []paletteEntry {
 	var all []paletteEntry
 	if m.activeS != nil && m.activeS.AuthRequired() {
-		hid := sanitizeLabel(m.activeS.HarnessID(), "agent")
+		hid := sessionutil.SanitizeLabel(m.activeS.HarnessID(), "agent", 64)
 		all = append(all, paletteEntry{
-			kind:    entryLogin,
+			action:  palActionLogin,
 			title:   "Sign in to " + hid,
 			meta:    "action · active session",
 			search:  "sign in login auth harness " + hid,
@@ -354,40 +341,41 @@ func (m paletteModel) entries() []paletteEntry {
 		})
 	}
 	for _, s := range m.sessions {
-		pname := projectNameOf(sessionutil.ProjectOf(s), m.projects)
-		hid := sanitizeLabel(s.HarnessID(), "agent")
+		pname := herdr.ProjectName(sessionutil.ProjectOf(s), m.projects)
+		hid := sessionutil.SanitizeLabel(s.HarnessID(), "agent", 64)
 		openTag := ""
 		if m.openSIDs[s.SessionID] {
 			openTag = " · open"
 		}
-		badge, _ := sessionStandingBadge(s)
-		meta := fmt.Sprintf("%s · %s · %s%s", badge, pname, hid, openTag)
+		badge, _ := paletteStandingBadge(s)
+		lbl := herdr.SessionLabel(s)
 		all = append(all, paletteEntry{
-			kind:    entrySession,
-			title:   sessionLabel(s),
-			meta:    meta,
-			search:  strings.ToLower(sessionLabel(s) + " " + pname + " " + hid + " " + s.SessionID),
+			action:  palActionSession,
+			title:   lbl,
+			meta:    fmt.Sprintf("%s · %s · %s%s", badge, pname, hid, openTag),
+			search:  strings.ToLower(lbl + " " + pname + " " + hid + " " + s.SessionID),
 			session: s,
 		})
 	}
 	all = append(all, paletteEntry{
-		kind:   entryNew,
+		action: palActionNew,
 		title:  "+ New Session…",
 		meta:   "create isolated cloud VM",
 		search: "new session create workspace vm",
 	})
 	if m.activeS != nil {
 		s := *m.activeS
+		lbl := herdr.SessionLabel(s)
 		all = append(all,
-			paletteEntry{kind: entryShell, title: "Open VM Shell (split)", meta: "action · " + sessionLabel(s), search: "shell terminal ssh split vm", session: s},
-			paletteEntry{kind: entryRename, title: "Rename session", meta: "action · " + sessionLabel(s), search: "rename title session", session: s},
-			paletteEntry{kind: entryMove, title: "Move to project", meta: "action · " + projectNameOf(sessionutil.ProjectOf(s), m.projects), search: "move project workspace", session: s},
-			paletteEntry{kind: entryShare, title: "Share transcript link", meta: "action · publish URL", search: "share link publish transcript url", session: s},
-			paletteEntry{kind: entryArchive, title: "Archive session", meta: "action · close & archive", search: "archive close remove session", session: s},
+			paletteEntry{action: palActionShell, title: "Open VM Shell (split)", meta: "action · " + lbl, search: "shell terminal ssh split vm", session: s},
+			paletteEntry{action: palActionRename, title: "Rename session", meta: "action · " + lbl, search: "rename title session", session: s},
+			paletteEntry{action: palActionMove, title: "Move to project", meta: "action · " + herdr.ProjectName(sessionutil.ProjectOf(s), m.projects), search: "move project workspace", session: s},
+			paletteEntry{action: palActionShare, title: "Share transcript link", meta: "action · publish URL", search: "share link publish transcript url", session: s},
+			paletteEntry{action: palActionArchive, title: "Archive session", meta: "action · close & archive", search: "archive close remove session", session: s},
 		)
 	}
 
-	q := strings.ToLower(strings.TrimSpace(m.query))
+	q := strings.ToLower(strings.TrimSpace(m.queryEd.Value()))
 	if q == "" {
 		return all
 	}
@@ -420,20 +408,17 @@ func (m paletteModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.Height > 0 {
 			m.h = msg.Height
 		}
-		return m, nil
 	case tea.PasteMsg:
-		clean := sessionutil.SanitizeInput(msg.Content, maxLabelBytes)
-		if strings.TrimSpace(clean) == "" {
+		if strings.TrimSpace(sessionutil.SanitizeText(msg.Content)) == "" {
 			return m, nil
 		}
 		switch m.mode {
 		case modeBrowse:
-			m.query += clean
+			m.queryEd.Insert(msg.Content)
 			m.sel = 0
 		case modeRename:
-			m.input += clean
+			m.renameEd.Insert(msg.Content)
 		}
-		return m, nil
 	case tea.KeyPressMsg:
 		return m.handleKey(msg)
 	}
@@ -451,8 +436,8 @@ func (m paletteModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		entries := m.entries()
 		switch key {
 		case "esc":
-			if m.query != "" {
-				m.query = ""
+			if m.queryEd.Value() != "" {
+				m.queryEd.Reset()
 				m.sel = 0
 				return m, nil
 			}
@@ -466,19 +451,13 @@ func (m paletteModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			if m.sel < len(entries)-1 {
 				m.sel++
 			}
-		case "backspace":
-			if len(m.query) > 0 {
-				r := []rune(m.query)
-				m.query = string(r[:len(r)-1])
-				m.sel = 0
-			}
 		case "enter":
 			if len(entries) == 0 || m.sel >= len(entries) {
 				return m, nil
 			}
 			chosen := entries[m.sel]
-			switch chosen.kind {
-			case entryNew:
+			switch chosen.action {
+			case palActionNew:
 				m.sel = 0
 				if len(m.projects) <= 1 {
 					m.newProjID = m.projects[0].ProjectID
@@ -486,25 +465,22 @@ func (m paletteModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				} else {
 					m.mode = modeNewProject
 				}
-				return m, nil
-			case entryRename:
-				m.input = sessionutil.CleanLabel(chosen.session.Name, maxLabelBytes)
+			case palActionRename:
+				m.renameEd.Set(sessionutil.SanitizeLine(chosen.session.Name, 128))
 				m.mode = modeRename
-				return m, nil
-			case entryMove:
+			case palActionMove:
 				m.sel = 0
 				m.mode = modeMoveProject
-				return m, nil
-			case entryArchive:
+			case palActionArchive:
 				m.mode = modeArchiveConfirm
-				return m, nil
 			default:
-				m.outcome = &paletteOutcome{action: chosen.kind, session: chosen.session}
+				m.outcome = &paletteOutcome{action: chosen.action, session: chosen.session}
 				return m, tea.Quit
 			}
 		default:
-			if msg.Text != "" {
-				m.query += msg.Text
+			prev := m.queryEd.Value()
+			m.queryEd.Key(msg, max(20, m.w-8))
+			if m.queryEd.Value() != prev {
 				m.sel = 0
 			}
 		}
@@ -524,10 +500,8 @@ func (m paletteModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				m.sel++
 			}
 		case "enter":
-			if m.sel < len(list.items) {
-				if quit := list.onSelect(&m, m.sel); quit {
-					return m, tea.Quit
-				}
+			if m.sel < len(list.items) && list.onSelect(&m, m.sel) {
+				return m, tea.Quit
 			}
 		}
 
@@ -536,19 +510,12 @@ func (m paletteModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		case "esc":
 			m.mode = modeBrowse
 			m.sel = 0
-		case "backspace":
-			if len(m.input) > 0 {
-				r := []rune(m.input)
-				m.input = string(r[:len(r)-1])
-			}
-		case "enter":
-			if name := sessionutil.CleanLabel(m.input, maxLabelBytes); name != "" && m.activeS != nil {
-				m.outcome = &paletteOutcome{action: entryRename, session: *m.activeS, newName: name}
-				return m, tea.Quit
-			}
 		default:
-			if msg.Text != "" {
-				m.input += msg.Text
+			if m.renameEd.Key(msg, max(20, m.w-12)) {
+				if name := sessionutil.SanitizeLine(m.renameEd.Value(), 128); name != "" && m.activeS != nil {
+					m.outcome = &paletteOutcome{action: palActionRename, session: *m.activeS, newName: name}
+					return m, tea.Quit
+				}
 			}
 		}
 
@@ -556,7 +523,7 @@ func (m paletteModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		switch strings.ToLower(key) {
 		case "y", "enter":
 			if m.activeS != nil {
-				m.outcome = &paletteOutcome{action: entryArchive, session: *m.activeS}
+				m.outcome = &paletteOutcome{action: palActionArchive, session: *m.activeS}
 				return m, tea.Quit
 			}
 		case "n", "esc":
@@ -567,97 +534,26 @@ func (m paletteModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-var (
-	palSelBg   = lipgloss.Color("#242b3d")
-	palAccent  = lipgloss.NewStyle().Foreground(lipgloss.Color("#ff5d38")).Bold(true)
-	palText    = lipgloss.NewStyle().Foreground(lipgloss.Color("#ece8e0"))
-	palMuted   = lipgloss.NewStyle().Foreground(lipgloss.Color("#9aa1ab"))
-	palFaint   = lipgloss.NewStyle().Foreground(lipgloss.Color("#6c7685"))
-	palRule    = lipgloss.NewStyle().Foreground(lipgloss.Color("#3b4452"))
-	palRunning = lipgloss.NewStyle().Foreground(lipgloss.Color("#7aa2f7"))
-	palIdle    = lipgloss.NewStyle().Foreground(lipgloss.Color("#9ece6a"))
-	palWarn    = lipgloss.NewStyle().Foreground(lipgloss.Color("#e0af68"))
-	palDanger  = lipgloss.NewStyle().Foreground(lipgloss.Color("#f7768e"))
-	palCursor  = lipgloss.NewStyle().Foreground(lipgloss.Color("#15161e")).Background(lipgloss.Color("#ff5d38"))
-)
-
-func renderRuleHeader(title string, width int) string {
-	prefix := "── "
-	head := title + " "
-	rem := max(4, width-ansi.StringWidth(prefix)-ansi.StringWidth(head))
-	return palRule.Render(prefix) + palAccent.Render(head) + palRule.Render(strings.Repeat("─", rem))
-}
-
-func renderPaletteRow(e paletteEntry, width int, selected bool) string {
-	applyBg := func(s lipgloss.Style) lipgloss.Style {
-		if selected {
-			return s.Background(palSelBg)
-		}
-		return s
-	}
-
-	pointer := "  "
-	if selected {
-		pointer = applyBg(palAccent).Render("▸ ")
-	}
-
-	var metaColor lipgloss.Style
-	switch e.kind {
-	case entryNew:
-		metaColor = palFaint
-	case entrySession:
-		_, metaColor = sessionStandingBadge(e.session)
-	default:
-		metaColor = palMuted
-	}
-
-	maxMeta := max(12, width/2)
-	metaStr := ansi.Truncate(e.meta, maxMeta, "…")
-	metaW := ansi.StringWidth(metaStr)
-	maxTitle := max(10, width-2-metaW-3)
-	titleStr := ansi.Truncate(e.title, maxTitle, "…")
-	titleW := ansi.StringWidth(titleStr)
-	gap := max(2, width-2-titleW-metaW)
-
-	titleStyle := palText
-	if e.kind == entryNew {
-		titleStyle = palAccent
-	} else if selected {
-		titleStyle = palText.Bold(true)
-	}
-	return pointer +
-		applyBg(titleStyle).Render(titleStr) +
-		applyBg(palText).Render(strings.Repeat(" ", gap)) +
-		applyBg(metaColor).Render(metaStr)
-}
-
-func renderSimpleRow(label, meta string, width int, selected bool) string {
-	return renderPaletteRow(paletteEntry{kind: entryMove, title: label, meta: meta}, width, selected)
-}
-
-type listModeItem struct {
-	label, meta string
-}
-
-type listModeSpec struct {
+type palListItem struct{ label, meta string }
+type palListSpec struct {
 	title    string
 	hint     string
-	items    []listModeItem
+	items    []palListItem
 	onBack   func(*paletteModel)
 	onSelect func(*paletteModel, int) bool
 }
 
-func (m paletteModel) listMode() listModeSpec {
-	projectItems := func(meta string) []listModeItem {
-		out := make([]listModeItem, len(m.projects))
+func (m paletteModel) listMode() palListSpec {
+	projectItems := func(meta string) []palListItem {
+		out := make([]palListItem, len(m.projects))
 		for i, p := range m.projects {
-			out[i] = listModeItem{label: sanitizeLabel(p.Name, "Default"), meta: meta}
+			out[i] = palListItem{label: sessionutil.SanitizeLabel(p.Name, "Default", 128), meta: meta}
 		}
 		return out
 	}
 	switch m.mode {
 	case modeNewProject:
-		return listModeSpec{
+		return palListSpec{
 			title:  "New Barad Session · Step 1/2: Project",
 			hint:   "↑/↓ move · Enter next · Esc back",
 			items:  projectItems("workspace"),
@@ -670,12 +566,12 @@ func (m paletteModel) listMode() listModeSpec {
 			},
 		}
 	case modeNewAgent:
-		items := make([]listModeItem, len(m.agents))
+		items := make([]palListItem, len(m.agents))
 		for i, a := range m.agents {
-			items[i] = listModeItem{label: sanitizeLabel(a.Label, a.ID), meta: sanitizeLabel(a.ID, "agent")}
+			items[i] = palListItem{label: sessionutil.SanitizeLabel(a.Label, a.ID, 128), meta: sessionutil.SanitizeLabel(a.ID, "agent", 64)}
 		}
-		return listModeSpec{
-			title: "New Barad Session · Harness (" + projectNameOf(m.newProjID, m.projects) + ")",
+		return palListSpec{
+			title: "New Barad Session · Harness (" + herdr.ProjectName(m.newProjID, m.projects) + ")",
 			hint:  "↑/↓ move · Enter create · Esc back",
 			items: items,
 			onBack: func(pm *paletteModel) {
@@ -686,12 +582,12 @@ func (m paletteModel) listMode() listModeSpec {
 				}
 			},
 			onSelect: func(pm *paletteModel, i int) bool {
-				pm.outcome = &paletteOutcome{action: entryNew, projectID: pm.newProjID, agentID: pm.agents[i].ID}
+				pm.outcome = &paletteOutcome{action: palActionNew, projectID: pm.newProjID, agentID: pm.agents[i].ID}
 				return true
 			},
 		}
-	default: // modeMoveProject
-		return listModeSpec{
+	default:
+		return palListSpec{
 			title:  "Move Session to Project",
 			hint:   "↑/↓ move · Enter move · Esc back",
 			items:  projectItems("project"),
@@ -700,11 +596,35 @@ func (m paletteModel) listMode() listModeSpec {
 				if pm.activeS == nil {
 					return false
 				}
-				pm.outcome = &paletteOutcome{action: entryMove, session: *pm.activeS, projectID: pm.projects[i].ProjectID}
+				pm.outcome = &paletteOutcome{action: palActionMove, session: *pm.activeS, projectID: pm.projects[i].ProjectID}
 				return true
 			},
 		}
 	}
+}
+
+func paletteRow(title, meta string, titleStyle, metaStyle lipgloss.Style, width int, selected bool) string {
+	pointer := S("  ", SText)
+	if selected {
+		pointer = S("▸ ", SAccent)
+		titleStyle = titleStyle.Bold(true)
+	}
+	maxMeta := max(12, width/2)
+	metaStr := ansi.Truncate(meta, maxMeta, "…")
+	maxTitle := max(10, width-2-ansi.StringWidth(metaStr)-3)
+	titleStr := ansi.Truncate(title, maxTitle, "…")
+	row := spread(Line{pointer, S(titleStr, titleStyle)}, Line{S(metaStr, metaStyle)}, width)
+	if selected {
+		row = highlightLine(row, SelBg, width)
+	}
+	return row.Paint(nil, width)
+}
+
+func paletteRule(title string, width int) string {
+	prefix := "── "
+	head := title + " "
+	rem := max(4, width-ansi.StringWidth(prefix)-ansi.StringWidth(head))
+	return Line{S(prefix, Fg(BorderDefault)), S(head, SAccent), S(strings.Repeat("─", rem), Fg(BorderDefault))}.Paint(nil, 0)
 }
 
 func (m paletteModel) View() tea.View {
@@ -716,48 +636,54 @@ func (m paletteModel) View() tea.View {
 	b.WriteString("\n")
 	switch m.mode {
 	case modeBrowse:
-		b.WriteString(pad + renderRuleHeader("Barad · Sessions & Actions", width) + "\n\n")
-		prompt := palAccent.Render("/") + " "
-		if m.query == "" {
-			prompt += palCursor.Render(" ") + palFaint.Render(" Filter sessions or actions…")
+		b.WriteString(pad + paletteRule("Barad · Sessions & Actions", width) + "\n\n")
+		q := m.queryEd.Value()
+		if q == "" {
+			b.WriteString(pad + Line{S("/ ", SAccent), S(" ", SCursor), S(" Filter sessions or actions…", SFaint)}.Paint(nil, 0) + "\n\n")
 		} else {
-			prompt += palText.Render(sessionutil.SanitizeInput(m.query, 256)) + palCursor.Render(" ")
+			b.WriteString(pad + Line{S("/ ", SAccent), S(q, SText), S(" ", SCursor)}.Paint(nil, 0) + "\n\n")
 		}
-		b.WriteString(pad + prompt + "\n\n")
 		entries := m.entries()
 		if len(entries) == 0 {
-			b.WriteString(pad + palFaint.Render("  No matching sessions or actions.") + "\n")
+			b.WriteString(pad + Line{S("  No matching sessions or actions.", SFaint)}.Paint(nil, 0) + "\n")
 		} else {
 			start, end := visibleWindow(len(entries), m.sel, maxRows)
 			for i := start; i < end; i++ {
-				b.WriteString(pad + renderPaletteRow(entries[i], width, i == m.sel) + "\n")
+				e := entries[i]
+				tStyle, mStyle := SText, SMuted
+				switch e.action {
+				case palActionNew:
+					tStyle, mStyle = SAccent, SFaint
+				case palActionSession:
+					_, mStyle = paletteStandingBadge(e.session)
+				}
+				b.WriteString(pad + paletteRow(e.title, e.meta, tStyle, mStyle, width, i == m.sel) + "\n")
 			}
 		}
-		b.WriteString("\n" + pad + palFaint.Render("↑/↓ move · Enter select · Esc close"))
+		b.WriteString("\n" + pad + Line{S("↑/↓ move · Enter select · Esc close", SFaint)}.Paint(nil, 0))
 
 	case modeNewProject, modeNewAgent, modeMoveProject:
 		list := m.listMode()
-		b.WriteString(pad + renderRuleHeader(list.title, width) + "\n\n")
+		b.WriteString(pad + paletteRule(list.title, width) + "\n\n")
 		start, end := visibleWindow(len(list.items), m.sel, maxRows)
 		for i := start; i < end; i++ {
-			b.WriteString(pad + renderSimpleRow(list.items[i].label, list.items[i].meta, width, i == m.sel) + "\n")
+			b.WriteString(pad + paletteRow(list.items[i].label, list.items[i].meta, SText, SMuted, width, i == m.sel) + "\n")
 		}
-		b.WriteString("\n" + pad + palFaint.Render(list.hint))
+		b.WriteString("\n" + pad + Line{S(list.hint, SFaint)}.Paint(nil, 0))
 
 	case modeRename:
-		b.WriteString(pad + renderRuleHeader("Rename Session", width) + "\n\n")
-		safeInput := sessionutil.SanitizeInput(m.input, 256)
-		b.WriteString(pad + palFaint.Render("Name: ") + palText.Render(safeInput) + palCursor.Render(" ") + "\n\n")
-		b.WriteString(pad + palFaint.Render("Enter save · Esc cancel"))
+		b.WriteString(pad + paletteRule("Rename Session", width) + "\n\n")
+		b.WriteString(pad + Line{S("Name: ", SFaint), S(m.renameEd.Value(), SText), S(" ", SCursor)}.Paint(nil, 0) + "\n\n")
+		b.WriteString(pad + Line{S("Enter save · Esc cancel", SFaint)}.Paint(nil, 0))
 
 	case modeArchiveConfirm:
 		name := ""
 		if m.activeS != nil {
-			name = sessionLabel(*m.activeS)
+			name = herdr.SessionLabel(*m.activeS)
 		}
-		b.WriteString(pad + renderRuleHeader("Archive Session", width) + "\n\n")
-		b.WriteString(pad + palText.Render(fmt.Sprintf("Archive %q and close its Herdr tab?", name)) + "\n\n")
-		b.WriteString(pad + palFaint.Render("y / Enter confirm · n / Esc cancel"))
+		b.WriteString(pad + paletteRule("Archive Session", width) + "\n\n")
+		b.WriteString(pad + Line{S(fmt.Sprintf("Archive %q and close its Herdr tab?", name), SText)}.Paint(nil, 0) + "\n\n")
+		b.WriteString(pad + Line{S("y / Enter confirm · n / Esc cancel", SFaint)}.Paint(nil, 0))
 	}
 
 	v := tea.NewView(b.String())
@@ -776,7 +702,10 @@ func visibleWindow(total, sel, maxRows int) (int, int) {
 	return start, min(total, start+maxRows)
 }
 
-func runPalette(ctx context.Context, client *api.Client, hc *Client, startNew bool) error {
+func runHerdrPalette(ctx context.Context, client *api.Client, hc *herdr.Client, startNew bool) error {
+	p := prefs.Load()
+	applyTheme(resolveTheme(p.Theme, nil))
+
 	sessions, err := client.Sessions(ctx)
 	if err != nil {
 		return err
@@ -791,16 +720,15 @@ func runPalette(ctx context.Context, client *api.Client, hc *Client, startNew bo
 		return err
 	}
 	openSIDs := map[string]bool{}
-	for _, p := range snap.Panes {
-		if sid := strings.TrimSpace(p.Tokens["barad_session_id"]); sid != "" {
+	for _, pane := range snap.Panes {
+		if sid := strings.TrimSpace(pane.Tokens["barad_session_id"]); sid != "" {
 			openSIDs[sid] = true
 		}
 	}
-	active := DetectActiveSession(snap, os.Getenv("HERDR_PLUGIN_CONTEXT_JSON"), os.Getenv("HERDR_PANE_ID"), os.Getenv("HERDR_TAB_ID"))
+	active := herdr.DetectActiveSession(snap, os.Getenv("HERDR_PLUGIN_CONTEXT_JSON"), os.Getenv("HERDR_PANE_ID"), os.Getenv("HERDR_TAB_ID"))
 
 	model := newPaletteModel(sessions, projects, agents, openSIDs, active, startNew)
-	p := tea.NewProgram(model)
-	finalModel, err := p.Run()
+	finalModel, err := tea.NewProgram(model).Run()
 	if err != nil {
 		return err
 	}
@@ -808,34 +736,31 @@ func runPalette(ctx context.Context, client *api.Client, hc *Client, startNew bo
 	if !ok || res.cancelled || res.outcome == nil {
 		return nil
 	}
-	return executeOutcome(ctx, client, hc, res.outcome, active)
+	return executeHerdrOutcome(ctx, client, hc, res.outcome, active)
 }
 
-func executeOutcome(ctx context.Context, client *api.Client, hc *Client, out *paletteOutcome, active ActivePane) error {
+func executeHerdrOutcome(ctx context.Context, client *api.Client, hc *herdr.Client, out *paletteOutcome, active herdr.ActivePane) error {
 	switch out.action {
-	case entrySession:
-		return OpenSession(ctx, hc, out.session, true)
-	case entryNew:
-		created, err := client.CreateSession(ctx, api.NewSession{
-			Agent:     out.agentID,
-			ProjectID: out.projectID,
-		})
+	case palActionSession:
+		return herdr.OpenSession(ctx, hc, out.session, true)
+	case palActionNew:
+		created, err := client.CreateSession(ctx, api.NewSession{Agent: out.agentID, ProjectID: out.projectID})
 		if err != nil {
 			_ = hc.Notify(ctx, "Barad", "Could not create session: "+err.Error())
 			return err
 		}
-		return OpenSession(ctx, hc, *created, true)
-	case entryShell:
+		return herdr.OpenSession(ctx, hc, *created, true)
+	case palActionShell:
 		if active.PaneID == "" {
 			return nil
 		}
-		return OpenShell(ctx, hc, active.PaneID, out.session.SessionID, "right")
-	case entryLogin:
+		return herdr.OpenShell(ctx, hc, active.PaneID, out.session.SessionID, "right")
+	case palActionLogin:
 		if active.PaneID == "" {
 			return nil
 		}
-		return OpenAgentLogin(ctx, hc, active.PaneID, out.session.SessionID)
-	case entryRename:
+		return herdr.OpenAgentLogin(ctx, hc, active.PaneID, out.session.SessionID)
+	case palActionRename:
 		settings := api.SettingsOf(out.session)
 		settings.Name = out.newName
 		updated, err := client.UpdateSettings(ctx, out.session.SessionID, settings)
@@ -844,18 +769,18 @@ func executeOutcome(ctx context.Context, client *api.Client, hc *Client, out *pa
 			return err
 		}
 		if active.WorkspaceID != "" {
-			_ = hc.RenameWorkspace(ctx, active.WorkspaceID, SpaceLabel(*updated))
+			_ = hc.RenameWorkspace(ctx, active.WorkspaceID, herdr.SpaceLabel(*updated))
 		}
-		_ = hc.Notify(ctx, "Barad", "Renamed session to "+sessionLabel(*updated))
+		_ = hc.Notify(ctx, "Barad", "Renamed session to "+herdr.SessionLabel(*updated))
 		return nil
-	case entryMove:
+	case palActionMove:
 		moved, err := client.MoveSession(ctx, out.session.SessionID, out.projectID)
 		if err != nil {
 			_ = hc.Notify(ctx, "Barad", "Move failed: "+err.Error())
 			return err
 		}
-		return OpenSession(ctx, hc, *moved, true)
-	case entryShare:
+		return herdr.OpenSession(ctx, hc, *moved, true)
+	case palActionShare:
 		shared, err := client.Share(ctx, out.session.SessionID)
 		if err != nil {
 			_ = hc.Notify(ctx, "Barad", "Share failed: "+err.Error())
@@ -863,7 +788,7 @@ func executeOutcome(ctx context.Context, client *api.Client, hc *Client, out *pa
 		}
 		_ = hc.Notify(ctx, "Barad transcript shared", shared.URL)
 		return nil
-	case entryArchive:
+	case palActionArchive:
 		if _, err := client.Archive(ctx, out.session.SessionID); err != nil {
 			_ = hc.Notify(ctx, "Barad", "Archive failed: "+err.Error())
 			return err
@@ -871,7 +796,7 @@ func executeOutcome(ctx context.Context, client *api.Client, hc *Client, out *pa
 		if active.WorkspaceID != "" {
 			_ = hc.CloseWorkspace(ctx, active.WorkspaceID)
 		}
-		_ = hc.Notify(ctx, "Barad", "Archived "+sessionLabel(out.session))
+		_ = hc.Notify(ctx, "Barad", "Archived "+herdr.SessionLabel(out.session))
 		return nil
 	}
 	return nil

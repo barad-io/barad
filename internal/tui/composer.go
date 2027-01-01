@@ -345,7 +345,7 @@ func (a *app) renderQueuedBanner(w int) []Line {
 // the viewport or leaves blank rows below the composer.
 func (a *app) renderCompletionStrip(w int) (Line, bool) {
 	comps := a.completions()
-	if len(comps) == 0 || a.ov != nil {
+	if len(comps) == 0 || a.inAltScreen() {
 		return nil, false
 	}
 	sel := min(max(0, a.compSel), len(comps)-1)
@@ -436,7 +436,7 @@ func (a *app) renderComposer(w int) []Line {
 		}
 	}
 
-	focused := a.ov == nil
+	focused := !a.inAltScreen()
 	edLines := a.comp.Lines(max(12, w-2), 6, SText, placeholder, focused)
 	for i, el := range edLines {
 		prefix := S("  ", SText)

@@ -29,7 +29,7 @@ import (
 
 	"github.com/barad-io/barad/internal/api"
 	"github.com/barad-io/barad/internal/cli"
-	"github.com/barad-io/barad/internal/herdr"
+	"github.com/barad-io/barad/internal/sessionutil"
 	"github.com/barad-io/barad/internal/tui"
 	"github.com/barad-io/barad/internal/update"
 )
@@ -43,7 +43,7 @@ func main() {
 		if say {
 			msg := err.Error()
 			if term.IsTerminal(int(os.Stderr.Fd())) {
-				msg = tui.SanitizeTerminalText(msg)
+				msg = sessionutil.SanitizeText(msg)
 			}
 			fmt.Fprintln(os.Stderr, "barad:", msg)
 		}
@@ -100,7 +100,7 @@ func run(args []string) error {
 	case "herdr":
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 		defer stop()
-		return herdr.Run(ctx, client, args[1:], login)
+		return tui.RunHerdr(ctx, client, args[1:], login)
 	case "help", "-h", "--help":
 		fmt.Print("usage: barad [--single SESSION | SESSION | -r | COMMAND]\n\n" +
 			"  barad                    open the fuzzy session picker\n" +
@@ -183,9 +183,9 @@ func login(client *api.Client) error {
 	if err != nil {
 		return fmt.Errorf("could not start signing in: %w", err)
 	}
-	fmt.Printf("Sign in to Barad in your browser and approve this code:\n\n    %s\n\n", tui.SanitizeTerminalText(started.UserCode))
-	safeURL := tui.SanitizeTerminalText(started.VerificationURL)
-	if tui.OpenURL(started.VerificationURL) == nil {
+	fmt.Printf("Sign in to Barad in your browser and approve this code:\n\n    %s\n\n", sessionutil.SanitizeText(started.UserCode))
+	safeURL := sessionutil.SanitizeText(started.VerificationURL)
+	if sessionutil.OpenURL(started.VerificationURL) == nil {
 		fmt.Printf("If no browser opened, go to %s\n", safeURL)
 	} else {
 		fmt.Printf("Open %s\n", safeURL)
@@ -198,7 +198,7 @@ func login(client *api.Client) error {
 		return err
 	}
 	if email := client.Email(); email != "" {
-		fmt.Printf("Signed in as %s.\n", tui.SanitizeTerminalText(email))
+		fmt.Printf("Signed in as %s.\n", sessionutil.SanitizeText(email))
 	} else {
 		fmt.Println("Signed in.")
 	}

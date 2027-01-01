@@ -22,403 +22,6 @@ import (
 	"github.com/barad-io/barad/wire"
 )
 
-type overlayKind uint8
-
-const (
-	ovNone overlayKind = iota
-	ovNewSession
-	ovNewSessionRepos
-	ovModel
-	ovSettings
-	ovMoveProject
-	ovRepos
-	ovEnv
-	ovPublications
-	ovFiles
-	ovTools
-	ovProjects
-	ovProjectDetail
-	ovUsage
-	ovBilling
-	ovAccount
-	ovTunnels
-	ovQueuedPrompts
-)
-
-type overlayTopic uint32
-
-const (
-	topicSession overlayTopic = 1 << iota
-	topicAgents
-	topicProjects
-	topicRepos
-	topicSessionRepos
-	topicEnv
-	topicTunnels
-)
-
-// busyToken scopes an in-flight overlay mutation to a specific overlay instance
-// and generation so late completions can never unlock an unrelated overlay.
-type busyToken struct {
-	ovID uint64
-	gen  uint64
-}
-
-// listOverlay is the stable modal controller for /new, /model, /settings,
-// /files, /tools, /projects, /usage, /billing, /account, /tunnels, and /queue.
-// Durable controller state (id, parent, sel, input, confirm, viewer, busy,
-// errMsg) lives on the single instance allocated on open/push, while refresh(a, o)
-// repopulates view rows in place from live app state.
-type listOverlay struct {
-	id                    uint64
-	kind                  overlayKind
-	title                 string
-	hint                  string
-	busy                  string // blocking in-flight mutation; persists across data refreshes
-	busyGen               uint64
-	loading               string // passive initial/background data load; non-blocking when items exist
-	reqGen                uint64
-	allowKeysWhileLoading bool
-	errMsg                string
-	topics                overlayTopic
-	animating             func(a *app) bool
-	refresh               func(a *app, o *listOverlay)
-	onCreateErr           func(a *app, err error)
-	items                 []listItem
-	sel                   int
-	parent                *listOverlay
-	input                 *inputPrompt
-	confirm               *confirmPrompt
-	viewer                *textViewer
-	onKey                 func(a *app, k tea.KeyPressMsg) (tea.Cmd, bool)
-	headerFn              func(a *app, w int) []Line
-}
-
-type listItem struct {
-	label   string
-	value   string
-	valueFn func(a *app) string
-	danger  bool
-	accent  bool
-	run     func(a *app) tea.Cmd
-	cycle   func(a *app, dir int) tea.Cmd
-}
-
-type inputPrompt struct {
-	label     string
-	editor    Editor
-	secret    bool
-	multiline bool
-	submit    func(a *app, value string) tea.Cmd
-}
-
-type confirmPrompt struct {
-	question string
-	run      func(a *app) tea.Cmd
-}
-
-type textViewer struct {
-	title  string
-	lines  []Line
-	scroll int
-}
-
-func (o *listOverlay) Title() string {
-	if o.viewer != nil {
-		return o.viewer.title
-	}
-	return o.title
-}
-
-func (o *listOverlay) sync(a *app) {
-	if o == nil {
-		return
-	}
-	if o.refresh != nil {
-		o.refresh(a, o)
-	}
-	if len(o.items) > 0 {
-		o.sel = min(o.sel, len(o.items)-1)
-		if o.sel < 0 {
-			o.sel = 0
-		}
-	} else {
-		o.sel = 0
-	}
-}
-
-func (o *listOverlay) beginBusy(label string) busyToken {
-	o.busyGen++
-	o.busy = label
-	return busyToken{ovID: o.id, gen: o.busyGen}
-}
-
-func (o *listOverlay) isAnimating(a *app) bool {
-	return o.busy != "" || o.loading != "" || (o.animating != nil && o.animating(a))
-}
-
-func (a *app) openOverlay(o *listOverlay) *listOverlay {
-	a.nextOvID++
-	o.id = a.nextOvID
-	o.sync(a)
-	a.ov = o
-	return o
-}
-
-func (a *app) pushOverlay(child *listOverlay) *listOverlay {
-	if cur, ok := a.ov.(*listOverlay); ok {
-		child.parent = cur
-	}
-	return a.openOverlay(child)
-}
-
-func (a *app) notifyOverlay(topic overlayTopic) {
-	if lo, ok := a.ov.(*listOverlay); ok && lo.topics&topic != 0 {
-		lo.sync(a)
-	}
-}
-
-func (a *app) endBusy(tok busyToken) {
-	if tok.ovID == 0 {
-		return
-	}
-	if lo, ok := a.ov.(*listOverlay); ok && lo.id == tok.ovID && lo.busyGen == tok.gen {
-		lo.busy = ""
-	}
-}
-
-func (a *app) closeOverlayID(ovID uint64) {
-	if ovID == 0 {
-		return
-	}
-	if lo, ok := a.ov.(*listOverlay); ok && lo.id == ovID {
-		a.ov = nil
-	}
-}
-
-func (o *listOverlay) dismiss(a *app) {
-	if o.parent != nil {
-		parent := o.parent
-		parent.sync(a)
-		a.ov = parent
-	} else {
-		a.ov = nil
-	}
-}
-
-func (o *listOverlay) Key(a *app, k tea.KeyPressMsg) tea.Cmd {
-	ks := k.String()
-	if o.viewer != nil {
-		switch ks {
-		case "esc", "q", "enter":
-			o.viewer = nil
-		case "up", "k":
-			if o.viewer.scroll > 0 {
-				o.viewer.scroll--
-			}
-		case "down", "j":
-			if o.viewer.scroll < max(0, len(o.viewer.lines)-6) {
-				o.viewer.scroll++
-			}
-		case "pgup":
-			o.viewer.scroll = max(0, o.viewer.scroll-10)
-		case "pgdown":
-			o.viewer.scroll = min(max(0, len(o.viewer.lines)-6), o.viewer.scroll+10)
-		}
-		return nil
-	}
-	if o.confirm != nil {
-		switch ks {
-		case "y", "Y", "enter":
-			if o.busy != "" {
-				return nil
-			}
-			fn := o.confirm.run
-			o.confirm = nil
-			return fn(a)
-		case "n", "N", "esc":
-			o.confirm = nil
-		}
-		return nil
-	}
-	if o.input != nil {
-		o.input.editor.SingleLine = !o.input.multiline
-		switch ks {
-		case "esc":
-			o.input = nil
-		case "enter":
-			if o.busy != "" {
-				return nil
-			}
-			val := strings.TrimSpace(o.input.editor.Value())
-			fn := o.input.submit
-			o.input = nil
-			return fn(a, val)
-		default:
-			if o.busy == "" {
-				o.input.editor.Key(k, max(16, a.w-6))
-			}
-		}
-		return nil
-	}
-	if o.busy != "" {
-		if ks == "esc" {
-			o.dismiss(a)
-		}
-		return nil
-	}
-	if o.loading != "" && len(o.items) == 0 {
-		if ks == "esc" {
-			o.dismiss(a)
-			return nil
-		}
-		if o.allowKeysWhileLoading && o.onKey != nil {
-			if cmd, handled := o.onKey(a, k); handled {
-				return cmd
-			}
-		}
-		return nil
-	}
-	if o.onKey != nil {
-		if cmd, handled := o.onKey(a, k); handled {
-			return cmd
-		}
-	}
-	switch ks {
-	case "esc":
-		o.dismiss(a)
-		return nil
-	case "up", "k":
-		if o.sel > 0 {
-			o.sel--
-		}
-	case "down", "j":
-		if o.sel < len(o.items)-1 {
-			o.sel++
-		}
-	case "left", "h", "right", "l", "space":
-		if o.sel >= 0 && o.sel < len(o.items) && o.items[o.sel].cycle != nil {
-			dir := 1
-			if ks == "left" || ks == "h" {
-				dir = -1
-			}
-			return o.items[o.sel].cycle(a, dir)
-		}
-	case "enter":
-		if o.sel >= 0 && o.sel < len(o.items) && o.items[o.sel].run != nil {
-			return o.items[o.sel].run(a)
-		}
-	}
-	return nil
-}
-
-func (o *listOverlay) View(a *app, w, maxH int) []Line {
-	if o.viewer != nil {
-		vis := max(4, maxH-1)
-		start := min(o.viewer.scroll, max(0, len(o.viewer.lines)-1))
-		end := min(len(o.viewer.lines), start+vis)
-		out := append([]Line{}, o.viewer.lines[start:end]...)
-		foot := fmt.Sprintf("Lines %d–%d of %d · ↑/↓ scroll · Esc back", start+1, end, len(o.viewer.lines))
-		out = append(out, Line{S(foot, SFaint)})
-		return out
-	}
-	if o.confirm != nil {
-		q := ansi.Truncate(singleLinePaste(o.confirm.question), max(12, w-3), "…")
-		return []Line{
-			{S("⚠ ", SWarn.Bold(true)), S(q, SText.Bold(true))},
-			{S("  Press y/Enter to confirm, or n/Esc to cancel", SMuted)},
-		}
-	}
-	if o.input != nil {
-		var ed []Line
-		if o.input.secret {
-			stars := strings.Repeat("•", len(o.input.editor.Text))
-			ed = []Line{{S(stars, SText), S(" ", SCursor)}}
-		} else {
-			maxLines := 1
-			if o.input.multiline {
-				maxLines = min(6, max(1, maxH-3))
-			}
-			ed = o.input.editor.Lines(max(12, w-4), maxLines, SText, "", true)
-		}
-		lines := make([]Line, 0, len(ed)+2)
-		lines = append(lines, Line{S(singleLinePaste(o.input.label), SMuted)})
-		for i, l := range ed {
-			pref := "  "
-			if i == 0 {
-				pref = "❯ "
-			}
-			lines = append(lines, append(Line{S(pref, SAccent)}, l...))
-		}
-		hint := "  Enter save · Esc cancel"
-		if o.input.multiline {
-			hint = "  Enter save · Shift+Enter newline · Esc cancel"
-		}
-		lines = append(lines, Line{S(hint, SFaint)})
-		return lines
-	}
-
-	var out []Line
-	if o.headerFn != nil {
-		out = append(out, o.headerFn(a, w)...)
-	}
-	statusMsg := o.busy
-	if statusMsg == "" {
-		statusMsg = o.loading
-	}
-	if statusMsg != "" {
-		out = append(out, Line{S("  "+Spinner[a.frame%len(Spinner)]+" "+singleLinePaste(statusMsg), SMuted)})
-	}
-	if len(o.items) == 0 {
-		if o.headerFn == nil && statusMsg == "" {
-			out = append(out, Line{S("  (empty)", SFaint)})
-		}
-	} else {
-		listH := max(3, maxH-len(out)-1)
-		start := 0
-		if o.sel >= listH {
-			start = o.sel - listH + 1
-		}
-		for i := start; i < min(len(o.items), start+listH); i++ {
-			it := o.items[i]
-			pref := "  "
-			st := SSec
-			if it.danger {
-				st = SDanger
-			} else if it.accent {
-				st = SAccent
-			}
-			if i == o.sel {
-				pref = "▸ "
-				st = st.Bold(true)
-				if !it.danger && !it.accent {
-					st = SText.Bold(true)
-				}
-			}
-			label := singleLinePaste(it.label)
-			val := it.value
-			if it.valueFn != nil {
-				val = it.valueFn(a)
-			}
-			if val != "" {
-				val = singleLinePaste(val)
-				maxLabelW := max(12, w-12)
-				left := Line{S(pref, SAccent), S(ansi.Truncate(label, maxLabelW, "…"), st)}
-				valW := max(8, w-left.Width()-3)
-				right := Line{S(ansi.Truncate(val, valW, "…"), SFaint)}
-				out = append(out, spread(left, right, w))
-			} else {
-				left := Line{S(pref, SAccent), S(ansi.Truncate(label, max(10, w-2), "…"), st)}
-				out = append(out, left)
-			}
-		}
-	}
-	if o.hint != "" {
-		out = append(out, Line{S("  "+ansi.Truncate(singleLinePaste(o.hint), max(10, w-2), "…"), SFaint)})
-	}
-	return out
-}
-
 // ---------------------------------------------------------------- /settings
 
 func (a *app) openSettingsOverlay() tea.Cmd {
@@ -427,330 +30,466 @@ func (a *app) openSettingsOverlay() tea.Cmd {
 		return nil
 	}
 	sid := a.conv.id
-	a.openOverlay(a.newSettingsOverlay())
+	a.openModal(&settingsModal{})
 	return tea.Batch(a.loadSessionRepos(sid), a.loadEnv(api.EnvironmentOwner{Kind: "sessions", ID: sid}))
 }
 
-func (a *app) newSettingsOverlay() *listOverlay {
-	return &listOverlay{
-		kind:   ovSettings,
-		hint:   "↑/↓ move · Enter select · Esc close",
-		topics: topicSession | topicProjects | topicSessionRepos | topicEnv,
-		animating: func(a *app) bool {
-			if a.conv == nil {
-				return false
-			}
-			sid := a.conv.id
-			return (!a.sessionReposLoaded[sid] && a.sessionReposLoading[sid]) || a.envLoading["sessions/"+sid]
-		},
-		refresh: func(a *app, o *listOverlay) {
-			if a.conv == nil {
-				o.title = "Session settings"
-				o.items = nil
-				return
-			}
-			s := a.conv.session
-			sid := s.SessionID
-			projName := wire.DefaultProjectName
-			for _, p := range a.projects {
-				if p.ProjectID == sessionutil.ProjectOf(s) {
-					projName = p.Name
-					break
-				}
-			}
-			envKey := "sessions/" + sid
-			o.title = "Session settings · " + sessionTitle(s)
-			o.items = nil
+type settingsAction uint8
 
-			if !s.IsV2() {
-				o.items = append(o.items, listItem{label: "Continue in new v2 session", value: "migrates disk + transcript", run: func(a *app) tea.Cmd {
-					a.closeOverlayID(o.id)
-					return a.continueCurrentSession()
-				}})
-			}
+const (
+	setContinueV2 settingsAction = iota
+	setRename
+	setMoveProject
+	setRepos
+	setEnv
+	setWake
+	setPublications
+	setArchive
+	setDelete
+)
 
-			o.items = append(o.items,
-				listItem{label: "Rename session", value: sessionTitle(s), run: func(a *app) tea.Cmd {
-					cur := s
-					if a.conv != nil {
-						cur = a.conv.session
-					}
-					ed := Editor{SingleLine: true}
-					ed.Insert(cur.Name)
-					o.input = &inputPrompt{
-						label: "New session name:", editor: ed,
-						submit: func(a *app, val string) tea.Cmd {
-							if val == "" || a.conv == nil {
-								return nil
-							}
-							live := a.conv.session
-							st := api.SettingsOf(live)
-							st.Name = val
-							tok := o.beginBusy("Renaming session…")
-							return call(func(ctx context.Context) (*wire.Session, error) {
-								return a.api.UpdateSettings(ctx, live.SessionID, st)
-							}, func(u *wire.Session, err error) tea.Msg {
-								return doneMsg{say: "Renamed session", err: err, session: u, relist: true, busy: tok}
-							})
-						},
-					}
-					return nil
-				}},
-				listItem{label: "Move to project", value: projName, run: func(a *app) tea.Cmd {
-					a.pushOverlay(a.newMoveProjectOverlay())
-					if !a.projectsLoaded {
-						return a.loadProjects()
-					}
-					return nil
-				}},
-				listItem{label: "Git repositories", valueFn: func(a *app) string {
-					if !a.sessionReposLoaded[sid] && a.sessionReposLoading[sid] {
-						return Spinner[a.frame%len(Spinner)] + " loading…"
-					}
-					return fmt.Sprintf("%d connected", len(a.sessionRepos[sid]))
-				}, run: func(a *app) tea.Cmd {
-					a.pushOverlay(a.newReposOverlay(sid))
-					var cmds []tea.Cmd
-					if !a.reposLoaded {
-						cmds = append(cmds, a.loadRepos())
-					}
-					if !a.sessionReposLoaded[sid] {
-						cmds = append(cmds, a.loadSessionRepos(sid))
-					}
-					return tea.Batch(cmds...)
-				}},
-				listItem{label: "Environment & secrets", valueFn: func(a *app) string {
-					if ev := a.envs[envKey]; ev != nil {
-						return fmt.Sprintf("%d vars", len(ev.Variables))
-					}
-					if a.envLoading[envKey] {
-						return Spinner[a.frame%len(Spinner)] + " loading…"
-					}
-					return "—"
-				}, run: func(a *app) tea.Cmd {
-					owner := api.EnvironmentOwner{Kind: "sessions", ID: sid}
-					a.pushOverlay(a.newEnvOverlay(owner, "Session env · "+sessionTitle(s)))
-					return a.loadEnv(owner)
-				}},
-				listItem{label: "Wake workspace VM", value: string(s.MachineStatus), run: func(a *app) tea.Cmd {
-					a.closeOverlayID(o.id)
-					return call(func(ctx context.Context) (struct{}, error) {
-						return struct{}{}, a.api.Wake(ctx, sid)
-					}, func(_ struct{}, err error) tea.Msg {
-						return doneMsg{say: "Waking workspace…", err: err, resync: true, relist: true}
-					})
-				}},
-				listItem{label: "Published links", value: "share & manage", run: func(a *app) tea.Cmd {
-					return a.openPublicationsOverlay(sid, sessionTitle(s))
-				}},
-				listItem{label: "Archive session", value: "erases workspace, keeps transcript", danger: true, run: func(a *app) tea.Cmd {
-					o.confirm = &confirmPrompt{
-						question: "Archive " + sessionTitle(s) + "? Workspace disk is erased; transcript stays.",
-						run: func(a *app) tea.Cmd {
-							a.closeOverlayID(o.id)
-							return call(func(ctx context.Context) (*wire.Session, error) {
-								return a.api.Archive(ctx, sid)
-							}, func(u *wire.Session, err error) tea.Msg {
-								return doneMsg{say: "Session archived", err: err, session: u, relist: true}
-							})
-						},
-					}
-					return nil
-				}},
-				listItem{label: "Delete session", value: "permanent", danger: true, run: func(a *app) tea.Cmd {
-					o.confirm = &confirmPrompt{
-						question: "Permanently delete " + sessionTitle(s) + " and its transcript?",
-						run: func(a *app) tea.Cmd {
-							a.closeOverlayID(o.id)
-							return call(func(ctx context.Context) (struct{}, error) {
-								return struct{}{}, a.api.DeleteSession(ctx, sid)
-							}, func(_ struct{}, err error) tea.Msg {
-								return doneMsg{say: "Deleting session…", err: err, relist: true, detachSessionID: sid}
-							})
-						},
-					}
-					return nil
-				}},
-			)
-		},
-	}
+type settingsModal struct {
+	nav  listNav
+	pr   promptState
+	busy string
 }
 
-func (a *app) newMoveProjectOverlay() *listOverlay {
-	return &listOverlay{
-		kind:   ovMoveProject,
-		title:  "Move to project",
-		hint:   "Enter move · Esc back",
-		topics: topicProjects | topicSession,
-		animating: func(a *app) bool {
-			return !a.projectsLoaded && a.projectsLoading
-		},
-		headerFn: func(a *app, w int) []Line {
-			if !a.projectsLoaded && a.projectsLoading {
-				return []Line{{S("  "+Spinner[a.frame%len(Spinner)]+" Loading projects…", SMuted)}}
-			}
-			return nil
-		},
-		refresh: func(a *app, o *listOverlay) {
-			o.items = nil
-			if a.conv == nil {
-				return
-			}
-			s := a.conv.session
-			for _, pr := range sessionutil.OpenProjects(a.projects) {
-				pr := pr
-				mark := ""
-				if pr.ProjectID == sessionutil.ProjectOf(s) {
-					mark = "current"
-				}
-				o.items = append(o.items, listItem{label: pr.Name, value: mark, run: func(a *app) tea.Cmd {
-					a.closeOverlayID(o.id)
-					return call(func(ctx context.Context) (*wire.Session, error) {
-						return a.api.MoveSession(ctx, s.SessionID, pr.ProjectID)
-					}, func(u *wire.Session, err error) tea.Msg {
-						return doneMsg{say: "Moved to " + pr.Name, err: err, session: u, relist: true}
-					})
-				}})
-			}
-		},
+func (m *settingsModal) Animating(a *app) bool {
+	if m.busy != "" {
+		return true
 	}
+	if a.conv == nil {
+		return false
+	}
+	sid := a.conv.id
+	sr := a.sessionRepos[sid]
+	ev := a.envs["sessions/"+sid]
+	return (sr != nil && !sr.loaded && sr.loading) || (ev != nil && ev.loading)
 }
 
-func (a *app) newReposOverlay(sessionID string) *listOverlay {
-	return &listOverlay{
-		kind:   ovRepos,
-		hint:   "Enter add/remove · Esc back",
-		topics: topicRepos | topicSessionRepos | topicSession,
-		animating: func(a *app) bool {
-			return a.reposLoading || a.sessionReposLoading[sessionID]
-		},
-		headerFn: func(a *app, w int) []Line {
-			if a.reposLoading || a.sessionReposLoading[sessionID] {
-				return []Line{{S("  "+Spinner[a.frame%len(Spinner)]+" Loading GitHub repositories…", SMuted)}}
-			}
-			if a.reposErr != "" {
-				return []Line{{S("  ✕ Could not load repositories: "+a.reposErr, SDanger)}}
-			}
-			if a.reposLoaded && len(a.sessionRepos[sessionID]) == 0 && len(a.repos) == 0 {
-				return []Line{{S("  No GitHub repositories connected. Connect via barad git login.", SFaint)}}
-			}
-			return nil
-		},
-		refresh: func(a *app, o *listOverlay) {
-			title := "Git repositories"
-			if a.conv != nil && a.conv.id == sessionID {
-				title += " · " + sessionTitle(a.conv.session)
-			}
-			o.title = title
-			o.items = nil
-			have := map[string]wire.SessionGitRepository{}
-			for _, r := range a.sessionRepos[sessionID] {
-				have[strings.ToLower(r.CanonicalPath)] = r
-				repo := r
-				o.items = append(o.items, listItem{label: "✓ " + r.CanonicalPath, value: "Enter to remove", run: func(a *app) tea.Cmd {
-					tok := o.beginBusy("Removing " + repo.CanonicalPath + "…")
-					return call(func(ctx context.Context) (struct{}, error) {
-						return struct{}{}, a.api.RemoveRepository(ctx, sessionID, repo)
-					}, func(_ struct{}, err error) tea.Msg {
-						return doneMsg{say: "Removed " + repo.CanonicalPath, err: err, reloadReposFor: sessionID, busy: tok}
-					})
-				}})
-			}
-			for _, r := range a.repos {
-				if _, ok := have[strings.ToLower(r.FullName)]; ok {
-					continue
-				}
-				repo := r
-				o.items = append(o.items, listItem{label: "+ " + r.FullName, value: "Enter to grant", run: func(a *app) tea.Cmd {
-					tok := o.beginBusy("Granting " + repo.FullName + "…")
-					return call(func(ctx context.Context) (struct{}, error) {
-						return struct{}{}, a.api.AddRepository(ctx, sessionID, repo.SourceID, repo.FullName)
-					}, func(_ struct{}, err error) tea.Msg {
-						return doneMsg{say: "Granted " + repo.FullName, err: err, reloadReposFor: sessionID, busy: tok}
-					})
-				}})
-			}
-		},
+func (m *settingsModal) entries(a *app) ([]settingsAction, []modalRow) {
+	if a.conv == nil {
+		return nil, nil
 	}
+	s := a.conv.session
+	sid := s.SessionID
+	projName := wire.DefaultProjectName
+	for _, p := range a.projects.data {
+		if p.ProjectID == sessionutil.ProjectOf(s) {
+			projName = p.Name
+			break
+		}
+	}
+	repoVal := "0 connected"
+	if sr := a.sessionRepos[sid]; sr != nil {
+		if !sr.loaded && sr.loading {
+			repoVal = Spinner[a.frame%len(Spinner)] + " loading…"
+		} else {
+			repoVal = fmt.Sprintf("%d connected", len(sr.data))
+		}
+	}
+	envVal := "—"
+	if ev := a.envs["sessions/"+sid]; ev != nil {
+		if ev.data != nil {
+			envVal = fmt.Sprintf("%d vars", len(ev.data.Variables))
+		} else if ev.loading {
+			envVal = Spinner[a.frame%len(Spinner)] + " loading…"
+		}
+	}
+
+	var acts []settingsAction
+	var rows []modalRow
+	if !s.IsV2() {
+		acts = append(acts, setContinueV2)
+		rows = append(rows, modalRow{label: "Continue in new v2 session", value: "migrates disk + transcript"})
+	}
+	acts = append(acts, setRename, setMoveProject, setRepos, setEnv, setWake, setPublications, setArchive, setDelete)
+	rows = append(rows,
+		modalRow{label: "Rename session", value: sessionTitle(s)},
+		modalRow{label: "Move to project", value: projName},
+		modalRow{label: "Git repositories", value: repoVal},
+		modalRow{label: "Environment & secrets", value: envVal},
+		modalRow{label: "Wake workspace VM", value: string(s.MachineStatus)},
+		modalRow{label: "Published links", value: "share & manage"},
+		modalRow{label: "Archive session", value: "erases workspace, keeps transcript", danger: true},
+		modalRow{label: "Delete session", value: "permanent", danger: true},
+	)
+	return acts, rows
 }
 
-func (a *app) newEnvOverlay(owner api.EnvironmentOwner, title string) *listOverlay {
-	key := owner.Kind + "/" + owner.ID
-	return &listOverlay{
-		kind:   ovEnv,
-		title:  title,
-		hint:   "Enter to edit/remove · Esc back",
-		topics: topicEnv,
-		animating: func(a *app) bool {
-			return a.envLoading[key]
-		},
-		headerFn: func(a *app, w int) []Line {
-			if a.envLoading[key] {
-				return []Line{{S("  "+Spinner[a.frame%len(Spinner)]+" Loading variables…", SMuted)}}
-			}
-			return nil
-		},
-		refresh: func(a *app, o *listOverlay) {
-			ev := a.envs[key]
-			o.items = []listItem{
-				{label: "+ Add variable (KEY=VALUE)", run: func(a *app) tea.Cmd {
-					o.input = &inputPrompt{
-						label:  "Enter NAME=VALUE:",
-						editor: Editor{SingleLine: true},
-						submit: func(a *app, val string) tea.Cmd {
-							name, v, ok := strings.Cut(val, "=")
-							if !ok || strings.TrimSpace(name) == "" {
-								a.flash("Use NAME=VALUE format", true)
-								return nil
-							}
-							tok := o.beginBusy("Saving variables…")
-							return a.mutateEnv(owner, []wire.EnvironmentVariable{{Name: strings.TrimSpace(name), Value: v}}, nil, tok)
-						},
-					}
-					return nil
-				}},
-				{label: "+ Add secret variable (KEY=VALUE)", run: func(a *app) tea.Cmd {
-					o.input = &inputPrompt{
-						label:  "Enter NAME=VALUE (stored as secret):",
-						editor: Editor{SingleLine: true},
-						secret: true,
-						submit: func(a *app, val string) tea.Cmd {
-							name, v, ok := strings.Cut(val, "=")
-							if !ok || strings.TrimSpace(name) == "" {
-								a.flash("Use NAME=VALUE format", true)
-								return nil
-							}
-							tok := o.beginBusy("Saving variables…")
-							return a.mutateEnv(owner, []wire.EnvironmentVariable{{Name: strings.TrimSpace(name), Value: v, Secret: true}}, nil, tok)
-						},
-					}
-					return nil
-				}},
-			}
-			if ev != nil {
-				for _, v := range ev.Variables {
-					vr := v
-					val := vr.Value
-					if vr.Secret {
-						val = "(secret)"
-					}
-					o.items = append(o.items, listItem{label: vr.Name, value: val + " · Enter removes", danger: true, run: func(a *app) tea.Cmd {
-						o.confirm = &confirmPrompt{
-							question: "Remove variable " + vr.Name + "?",
-							run: func(a *app) tea.Cmd {
-								tok := o.beginBusy("Removing " + vr.Name + "…")
-								return a.mutateEnv(owner, nil, []string{vr.Name}, tok)
-							},
-						}
-						return nil
-					}})
-				}
-			}
-		},
+func (m *settingsModal) Update(a *app, msg tea.Msg) tea.Cmd {
+	if _, ok := msg.(sessionMutatedMsg); ok {
+		m.busy = ""
+		return nil
 	}
+	if cmd, handled := m.pr.update(a, msg, m.busy != ""); handled {
+		return cmd
+	}
+	k, ok := msg.(tea.KeyPressMsg)
+	if !ok {
+		return nil
+	}
+	ks := k.String()
+	if ks == "esc" {
+		a.popModal()
+		return nil
+	}
+	if m.busy != "" || a.conv == nil {
+		return nil
+	}
+	acts, _ := m.entries(a)
+	if m.nav.key(ks, len(acts)) {
+		return nil
+	}
+	if ks != "enter" || len(acts) == 0 {
+		return nil
+	}
+	m.nav.clamp(len(acts))
+	s := a.conv.session
+	sid := s.SessionID
+	switch acts[m.nav.sel] {
+	case setContinueV2:
+		a.closeModal(m)
+		return a.continueCurrentSession()
+	case setRename:
+		m.pr.openInput("New session name:", s.Name, false, false, func(a *app, val string) tea.Cmd {
+			if val == "" || a.conv == nil {
+				return nil
+			}
+			live := a.conv.session
+			st := api.SettingsOf(live)
+			st.Name = val
+			m.busy = "Renaming session…"
+			return call(func(ctx context.Context) (*wire.Session, error) {
+				return a.api.UpdateSettings(ctx, live.SessionID, st)
+			}, func(u *wire.Session, err error) tea.Msg {
+				return sessionMutatedMsg{say: "Renamed session", err: err, session: u, relist: true}
+			})
+		})
+	case setMoveProject:
+		a.pushModal(&moveProjectModal{})
+		if !a.projects.loaded {
+			return a.loadProjects()
+		}
+	case setRepos:
+		a.pushModal(&reposModal{sessionID: sid})
+		var cmds []tea.Cmd
+		if !a.repos.loaded {
+			cmds = append(cmds, a.loadRepos())
+		}
+		if sr := a.sessionRepos[sid]; sr == nil || !sr.loaded {
+			cmds = append(cmds, a.loadSessionRepos(sid))
+		}
+		return tea.Batch(cmds...)
+	case setEnv:
+		owner := api.EnvironmentOwner{Kind: "sessions", ID: sid}
+		a.pushModal(&envModal{owner: owner, title: "Session env · " + sessionTitle(s)})
+		return a.loadEnv(owner)
+	case setWake:
+		a.closeModal(m)
+		return call(func(ctx context.Context) (struct{}, error) {
+			return struct{}{}, a.api.Wake(ctx, sid)
+		}, func(_ struct{}, err error) tea.Msg {
+			return sessionMutatedMsg{say: "Waking workspace…", err: err, resync: true, relist: true}
+		})
+	case setPublications:
+		return a.openPublicationsOverlay(sid, sessionTitle(s))
+	case setArchive:
+		m.pr.openConfirm("Archive "+sessionTitle(s)+"? Workspace disk is erased; transcript stays.", func(a *app) tea.Cmd {
+			a.closeModal(m)
+			return call(func(ctx context.Context) (*wire.Session, error) {
+				return a.api.Archive(ctx, sid)
+			}, func(u *wire.Session, err error) tea.Msg {
+				return sessionMutatedMsg{say: "Session archived", err: err, session: u, relist: true}
+			})
+		})
+	case setDelete:
+		m.pr.openConfirm("Permanently delete "+sessionTitle(s)+" and its transcript?", func(a *app) tea.Cmd {
+			a.closeModal(m)
+			return call(func(ctx context.Context) (struct{}, error) {
+				return struct{}{}, a.api.DeleteSession(ctx, sid)
+			}, func(_ struct{}, err error) tea.Msg {
+				return sessionDeletedMsg{sessionID: sid, err: err}
+			})
+		})
+	}
+	return nil
 }
 
-func (a *app) mutateEnv(owner api.EnvironmentOwner, set []wire.EnvironmentVariable, remove []string, tok busyToken) tea.Cmd {
+func (m *settingsModal) View(a *app, w, h int) []string {
+	title := "Session settings"
+	if a.conv != nil {
+		title += " · " + sessionTitle(a.conv.session)
+	}
+	_, rows := m.entries(a)
+	return renderModal(a, title, nil, m.busy, rows, &m.nav, &m.pr,
+		"↑/↓ move · Enter select · Esc close", w, h)
+}
+
+// ---------------------------------------------------------------- move project
+
+type moveProjectModal struct {
+	nav listNav
+}
+
+func (m *moveProjectModal) Animating(a *app) bool {
+	return !a.projects.loaded && a.projects.loading
+}
+
+func (m *moveProjectModal) Update(a *app, msg tea.Msg) tea.Cmd {
+	k, ok := msg.(tea.KeyPressMsg)
+	if !ok {
+		return nil
+	}
+	ks := k.String()
+	if ks == "esc" {
+		a.popModal()
+		return nil
+	}
+	if a.conv == nil {
+		return nil
+	}
+	ps := sessionutil.OpenProjects(a.projects.data)
+	if m.nav.key(ks, len(ps)) {
+		return nil
+	}
+	if ks == "enter" && len(ps) > 0 {
+		m.nav.clamp(len(ps))
+		pr := ps[m.nav.sel]
+		sid := a.conv.id
+		a.closeModals()
+		return call(func(ctx context.Context) (*wire.Session, error) {
+			return a.api.MoveSession(ctx, sid, pr.ProjectID)
+		}, func(u *wire.Session, err error) tea.Msg {
+			return sessionMutatedMsg{say: "Moved to " + pr.Name, err: err, session: u, relist: true}
+		})
+	}
+	return nil
+}
+
+func (m *moveProjectModal) View(a *app, w, h int) []string {
+	var status string
+	if !a.projects.loaded && a.projects.loading {
+		status = "Loading projects…"
+	}
+	var rows []modalRow
+	if a.conv != nil {
+		curPID := sessionutil.ProjectOf(a.conv.session)
+		for _, pr := range sessionutil.OpenProjects(a.projects.data) {
+			mark := ""
+			if pr.ProjectID == curPID {
+				mark = "current"
+			}
+			rows = append(rows, modalRow{label: pr.Name, value: mark})
+		}
+	}
+	return renderModal(a, "Move to project", nil, status, rows, &m.nav, nil,
+		"Enter move · Esc back", w, h)
+}
+
+// ---------------------------------------------------------------- session repos
+
+type reposModal struct {
+	sessionID string
+	nav       listNav
+	busy      string
+}
+
+func (m *reposModal) Animating(a *app) bool {
+	sr := a.sessionRepos[m.sessionID]
+	return m.busy != "" || a.repos.loading || (sr != nil && sr.loading)
+}
+
+func (m *reposModal) entries(a *app) ([]wire.SessionGitRepository, []api.Repository, []modalRow) {
+	var attached []wire.SessionGitRepository
+	if sr := a.sessionRepos[m.sessionID]; sr != nil {
+		attached = sr.data
+	}
+	have := make(map[string]bool, len(attached))
+	var rows []modalRow
+	for _, r := range attached {
+		have[strings.ToLower(r.CanonicalPath)] = true
+		rows = append(rows, modalRow{label: "✓ " + r.CanonicalPath, value: "Enter to remove"})
+	}
+	var avail []api.Repository
+	for _, r := range a.repos.data {
+		if have[strings.ToLower(r.FullName)] {
+			continue
+		}
+		avail = append(avail, r)
+		rows = append(rows, modalRow{label: "+ " + r.FullName, value: "Enter to grant"})
+	}
+	return attached, avail, rows
+}
+
+func (m *reposModal) Update(a *app, msg tea.Msg) tea.Cmd {
+	if _, ok := msg.(repoMutatedMsg); ok {
+		m.busy = ""
+		return nil
+	}
+	k, ok := msg.(tea.KeyPressMsg)
+	if !ok {
+		return nil
+	}
+	ks := k.String()
+	if ks == "esc" {
+		a.popModal()
+		return nil
+	}
+	if m.busy != "" {
+		return nil
+	}
+	attached, avail, rows := m.entries(a)
+	if m.nav.key(ks, len(rows)) {
+		return nil
+	}
+	if ks != "enter" || len(rows) == 0 {
+		return nil
+	}
+	m.nav.clamp(len(rows))
+	sid := m.sessionID
+	if m.nav.sel < len(attached) {
+		repo := attached[m.nav.sel]
+		m.busy = "Removing " + repo.CanonicalPath + "…"
+		return call(func(ctx context.Context) (struct{}, error) {
+			return struct{}{}, a.api.RemoveRepository(ctx, sid, repo)
+		}, func(_ struct{}, err error) tea.Msg {
+			return repoMutatedMsg{sessionID: sid, say: "Removed " + repo.CanonicalPath, err: err}
+		})
+	}
+	repo := avail[m.nav.sel-len(attached)]
+	m.busy = "Granting " + repo.FullName + "…"
+	return call(func(ctx context.Context) (struct{}, error) {
+		return struct{}{}, a.api.AddRepository(ctx, sid, repo.SourceID, repo.FullName)
+	}, func(_ struct{}, err error) tea.Msg {
+		return repoMutatedMsg{sessionID: sid, say: "Granted " + repo.FullName, err: err}
+	})
+}
+
+func (m *reposModal) View(a *app, w, h int) []string {
+	title := "Git repositories"
+	if a.conv != nil && a.conv.id == m.sessionID {
+		title += " · " + sessionTitle(a.conv.session)
+	}
+	attached, _, rows := m.entries(a)
+	sr := a.sessionRepos[m.sessionID]
+	status := m.busy
+	if status == "" && (a.repos.loading || (sr != nil && sr.loading)) {
+		status = "Loading GitHub repositories…"
+	}
+	var header []Line
+	if status == "" && a.repos.err != "" {
+		header = []Line{{S("  ✕ Could not load repositories: "+a.repos.err, SDanger)}}
+	} else if status == "" && a.repos.loaded && len(attached) == 0 && len(a.repos.data) == 0 {
+		header = []Line{{S("  No GitHub repositories connected. Connect via barad git login.", SFaint)}}
+	}
+	return renderModal(a, title, header, status, rows, &m.nav, nil,
+		"Enter add/remove · Esc back", w, h)
+}
+
+// ---------------------------------------------------------------- env vars
+
+type envModal struct {
+	owner api.EnvironmentOwner
+	title string
+	nav   listNav
+	pr    promptState
+	busy  string
+}
+
+func (m *envModal) key() string { return m.owner.Kind + "/" + m.owner.ID }
+
+func (m *envModal) Animating(a *app) bool {
+	ev := a.envs[m.key()]
+	return m.busy != "" || (ev != nil && ev.loading)
+}
+
+func (m *envModal) vars(a *app) ([]wire.EnvironmentVariable, []modalRow) {
+	rows := []modalRow{
+		{label: "+ Add variable (KEY=VALUE)"},
+		{label: "+ Add secret variable (KEY=VALUE)"},
+	}
+	var vars []wire.EnvironmentVariable
+	if ev := a.envs[m.key()]; ev != nil && ev.data != nil {
+		vars = ev.data.Variables
+		for _, v := range vars {
+			val := v.Value
+			if v.Secret {
+				val = "(secret)"
+			}
+			rows = append(rows, modalRow{label: v.Name, value: val + " · Enter removes", danger: true})
+		}
+	}
+	return vars, rows
+}
+
+func (m *envModal) Update(a *app, msg tea.Msg) tea.Cmd {
+	if em, ok := msg.(envLoadedMsg); ok && em.key == m.key() {
+		m.busy = ""
+		return nil
+	}
+	if cmd, handled := m.pr.update(a, msg, m.busy != ""); handled {
+		return cmd
+	}
+	k, ok := msg.(tea.KeyPressMsg)
+	if !ok {
+		return nil
+	}
+	ks := k.String()
+	if ks == "esc" {
+		a.popModal()
+		return nil
+	}
+	if m.busy != "" {
+		return nil
+	}
+	vars, rows := m.vars(a)
+	if m.nav.key(ks, len(rows)) {
+		return nil
+	}
+	if ks != "enter" {
+		return nil
+	}
+	m.nav.clamp(len(rows))
+	switch m.nav.sel {
+	case 0, 1:
+		secret := m.nav.sel == 1
+		lbl := "Enter NAME=VALUE:"
+		if secret {
+			lbl = "Enter NAME=VALUE (stored as secret):"
+		}
+		m.pr.openInput(lbl, "", secret, false, func(a *app, val string) tea.Cmd {
+			name, v, ok := strings.Cut(val, "=")
+			if !ok || strings.TrimSpace(name) == "" {
+				a.flash("Use NAME=VALUE format", true)
+				return nil
+			}
+			m.busy = "Saving variables…"
+			return a.mutateEnv(m.owner, []wire.EnvironmentVariable{{Name: strings.TrimSpace(name), Value: v, Secret: secret}}, nil)
+		})
+	default:
+		vr := vars[m.nav.sel-2]
+		m.pr.openConfirm("Remove variable "+vr.Name+"?", func(a *app) tea.Cmd {
+			m.busy = "Removing " + vr.Name + "…"
+			return a.mutateEnv(m.owner, nil, []string{vr.Name})
+		})
+	}
+	return nil
+}
+
+func (m *envModal) View(a *app, w, h int) []string {
+	_, rows := m.vars(a)
+	status := m.busy
+	if status == "" {
+		if ev := a.envs[m.key()]; ev != nil && ev.loading {
+			status = "Loading variables…"
+		}
+	}
+	return renderModal(a, m.title, nil, status, rows, &m.nav, &m.pr,
+		"Enter to edit/remove · Esc back", w, h)
+}
+
+func (a *app) mutateEnv(owner api.EnvironmentOwner, set []wire.EnvironmentVariable, remove []string) tea.Cmd {
 	return call(func(ctx context.Context) (*wire.EnvironmentView, error) {
 		cur, err := a.api.Environment(ctx, owner)
 		if err != nil {
@@ -760,114 +499,171 @@ func (a *app) mutateEnv(owner api.EnvironmentOwner, set []wire.EnvironmentVariab
 			ExpectedRevision: cur.Revision, SetVariables: set, RemoveVariables: remove,
 		})
 	}, func(view *wire.EnvironmentView, err error) tea.Msg {
-		return envLoadedMsg{key: owner.Kind + "/" + owner.ID, view: view, err: err, saved: true, busy: tok}
+		return envLoadedMsg{key: owner.Kind + "/" + owner.ID, view: view, err: err, saved: true}
 	})
+}
+
+// ---------------------------------------------------------------- publications
+
+type publicationsLoadedMsg struct {
+	gen  uint64
+	pubs []api.Publication
+	err  error
+}
+
+type publicationsModal struct {
+	sessionID string
+	title     string
+	pubs      []api.Publication
+	loaded    bool
+	loading   string
+	busy      string
+	reqGen    uint64
+	nav       listNav
+	pr        promptState
 }
 
 func (a *app) openPublicationsOverlay(sessionID, titleSuffix string) tea.Cmd {
-	var pubs []api.Publication
-	loaded := false
-	ov := &listOverlay{
-		kind:    ovPublications,
-		title:   "Published links · " + titleSuffix,
-		hint:    "Enter open/publish · d unpublish · Esc back",
-		loading: "Loading published links…",
+	m := &publicationsModal{
+		sessionID: sessionID,
+		title:     "Published links · " + titleSuffix,
+		loading:   "Loading published links…",
+		reqGen:    1,
 	}
-	ov.refresh = func(a *app, o *listOverlay) {
-		o.items = nil
-		if !loaded {
-			return
-		}
-		o.items = append(o.items, listItem{label: "+ Publish transcript link", value: "read-only snapshot", run: func(a *app) tea.Cmd {
-			tok := o.beginBusy("Publishing share link…")
-			return call(func(ctx context.Context) (*api.Share, error) {
-				return a.api.Share(ctx, sessionID)
-			}, func(sh *api.Share, err error) tea.Msg {
-				if err != nil {
-					return doneMsg{err: err, busy: tok}
-				}
-				return effectMsg(func(a *app) tea.Cmd {
-					a.endBusy(tok)
-					a.closeOverlayID(o.id)
-					a.flash("Share link printed above", false)
-					line := Line{S("Published share link: ", SMuted), S(sh.URL, linked(SAgent.Underline(true), sh.URL))}.Paint(nil, 0)
-					return a.sb.queuePrint([]string{"", line})
-				})
-			})
-		}})
-		for _, p := range pubs {
-			pub := p
-			lbl := pub.Source
-			if lbl == "" {
-				lbl = pub.ID
-			}
-			o.items = append(o.items, listItem{label: lbl + "  (" + pub.ID + ")", value: pub.URL, run: func(a *app) tea.Cmd {
-				a.openURLFlash(pub.URL, "Opened "+pub.URL)
-				return nil
-			}})
-		}
-	}
-	ov.onKey = func(a *app, k tea.KeyPressMsg) (tea.Cmd, bool) {
-		if k.String() == "d" && ov.sel >= 1 && ov.sel-1 < len(pubs) {
-			pub := pubs[ov.sel-1]
-			ov.confirm = &confirmPrompt{
-				question: "Unpublish " + pub.ID + " (" + pub.URL + ")? Its link will stop working.",
-				run: func(a *app) tea.Cmd {
-					tok := ov.beginBusy("Unpublishing " + pub.ID + "…")
-					ov.reqGen++
-					gen := ov.reqGen
-					return call(func(ctx context.Context) ([]api.Publication, error) {
-						if err := a.api.DeletePublication(ctx, sessionID, pub.ID); err != nil {
-							return nil, err
-						}
-						return a.api.Publications(ctx, sessionID)
-					}, func(next []api.Publication, err error) tea.Msg {
-						return effectMsg(func(a *app) tea.Cmd {
-							a.endBusy(tok)
-							if err != nil {
-								a.flash(err.Error(), true)
-								return nil
-							}
-							if lo, ok := a.ov.(*listOverlay); ok && lo.id == ov.id && lo.reqGen == gen {
-								pubs = next
-								loaded = true
-								lo.loading = ""
-								lo.sync(a)
-							}
-							return nil
-						})
-					})
-				},
-			}
-			return nil, true
-		}
-		return nil, false
-	}
-	a.pushOverlay(ov)
-	ov.reqGen++
-	gen := ov.reqGen
+	a.pushModal(m)
+	gen := m.reqGen
 	return call(func(ctx context.Context) ([]api.Publication, error) {
 		return a.api.Publications(ctx, sessionID)
 	}, func(list []api.Publication, err error) tea.Msg {
-		return effectMsg(func(a *app) tea.Cmd {
-			lo, ok := a.ov.(*listOverlay)
-			if !ok || lo.id != ov.id || lo.reqGen != gen {
-				return nil
-			}
-			lo.loading = ""
-			if err != nil {
-				a.flash(err.Error(), true)
-				return nil
-			}
-			pubs = list
-			loaded = true
-			lo.sync(a)
-			return nil
-		})
+		return publicationsLoadedMsg{gen: gen, pubs: list, err: err}
 	})
 }
 
+func (m *publicationsModal) Animating(*app) bool { return m.busy != "" || m.loading != "" }
+
+func (m *publicationsModal) rows() []modalRow {
+	if !m.loaded {
+		return nil
+	}
+	rows := []modalRow{{label: "+ Publish transcript link", value: "read-only snapshot"}}
+	for _, p := range m.pubs {
+		lbl := p.Source
+		if lbl == "" {
+			lbl = p.ID
+		}
+		rows = append(rows, modalRow{label: lbl + "  (" + p.ID + ")", value: p.URL})
+	}
+	return rows
+}
+
+func (m *publicationsModal) Update(a *app, msg tea.Msg) tea.Cmd {
+	switch msg := msg.(type) {
+	case publicationsLoadedMsg:
+		if msg.gen != m.reqGen {
+			return nil
+		}
+		m.loading = ""
+		m.busy = ""
+		if msg.err != nil {
+			a.flash(msg.err.Error(), true)
+			return nil
+		}
+		m.pubs = msg.pubs
+		m.loaded = true
+		return nil
+	case sharePublishedMsg:
+		m.busy = ""
+		return nil
+	}
+	if cmd, handled := m.pr.update(a, msg, m.busy != ""); handled {
+		return cmd
+	}
+	k, ok := msg.(tea.KeyPressMsg)
+	if !ok {
+		return nil
+	}
+	ks := k.String()
+	if ks == "esc" {
+		a.popModal()
+		return nil
+	}
+	if m.busy != "" || !m.loaded {
+		return nil
+	}
+	rows := m.rows()
+	if m.nav.key(ks, len(rows)) {
+		return nil
+	}
+	m.nav.clamp(len(rows))
+	switch ks {
+	case "d":
+		if m.nav.sel >= 1 && m.nav.sel-1 < len(m.pubs) {
+			pub := m.pubs[m.nav.sel-1]
+			m.pr.openConfirm("Unpublish "+pub.ID+" ("+pub.URL+")? Its link will stop working.", func(a *app) tea.Cmd {
+				m.busy = "Unpublishing " + pub.ID + "…"
+				m.reqGen++
+				gen := m.reqGen
+				sid := m.sessionID
+				return call(func(ctx context.Context) ([]api.Publication, error) {
+					if err := a.api.DeletePublication(ctx, sid, pub.ID); err != nil {
+						return nil, err
+					}
+					return a.api.Publications(ctx, sid)
+				}, func(next []api.Publication, err error) tea.Msg {
+					return publicationsLoadedMsg{gen: gen, pubs: next, err: err}
+				})
+			})
+		}
+	case "enter":
+		if m.nav.sel == 0 {
+			m.busy = "Publishing share link…"
+			sid := m.sessionID
+			return call(func(ctx context.Context) (*api.Share, error) {
+				return a.api.Share(ctx, sid)
+			}, func(sh *api.Share, err error) tea.Msg {
+				url := ""
+				if sh != nil {
+					url = sh.URL
+				}
+				return sharePublishedMsg{url: url, err: err}
+			})
+		}
+		pub := m.pubs[m.nav.sel-1]
+		a.openURLFlash(pub.URL, "Opened "+pub.URL)
+	}
+	return nil
+}
+
+func (m *publicationsModal) View(a *app, w, h int) []string {
+	status := m.busy
+	if status == "" {
+		status = m.loading
+	}
+	return renderModal(a, m.title, nil, status, m.rows(), &m.nav, &m.pr,
+		"Enter open/publish · d unpublish · Esc back", w, h)
+}
+
 // ---------------------------------------------------------------- /files
+
+type fileReadMsg struct {
+	sessionID string
+	path      string
+	reqGen    uint64
+	content   string
+	err       error
+}
+
+type filesModal struct {
+	sessionID string
+	dir       string
+	entries   []wire.FileEntry
+	loaded    bool
+	loading   string
+	busy      string
+	reqGen    uint64
+	nav       listNav
+	pr        promptState
+}
 
 func (a *app) openFilesOverlay(dir string) tea.Cmd {
 	if a.conv == nil {
@@ -879,22 +675,21 @@ func (a *app) openFilesOverlay(dir string) tea.Cmd {
 		return nil
 	}
 	absDir := sessionutil.WorkspaceAbsPath(dir)
-	ov := &listOverlay{
-		kind:    ovFiles,
-		title:   "Files · " + absDir,
-		loading: "Loading " + absDir + "…",
-		hint:    "Esc cancel",
+	m := &filesModal{
+		sessionID: a.conv.id,
+		dir:       absDir,
+		loading:   "Loading " + absDir + "…",
+		reqGen:    1,
 	}
-	a.openOverlay(ov)
-	ov.reqGen++
-	return a.fetchFilesForOverlay(a.conv.id, absDir, ov.id, ov.reqGen)
+	a.openModal(m)
+	return a.fetchFilesForModal(a.conv.id, absDir, m.reqGen)
 }
 
-func (a *app) fetchFiles(sessionID, dir string, forOverlay bool) tea.Cmd {
-	return a.fetchFilesForOverlay(sessionID, dir, 0, 0)
+func (a *app) fetchFiles(sessionID, dir string) tea.Cmd {
+	return a.fetchFilesForModal(sessionID, dir, 0)
 }
 
-func (a *app) fetchFilesForOverlay(sessionID, dir string, ovID, reqGen uint64) tea.Cmd {
+func (a *app) fetchFilesForModal(sessionID, dir string, reqGen uint64) tea.Cmd {
 	return call(func(ctx context.Context) ([]wire.FileEntry, error) {
 		absDir := sessionutil.WorkspaceAbsPath(dir)
 		var all []wire.FileEntry
@@ -911,99 +706,163 @@ func (a *app) fetchFilesForOverlay(sessionID, dir string, ovID, reqGen uint64) t
 		}
 		return all, nil
 	}, func(entries []wire.FileEntry, err error) tea.Msg {
-		return filesLoadedMsg{sessionID: sessionID, dir: dir, entries: entries, err: err, openOverlay: ovID != 0, ovID: ovID, reqGen: reqGen}
+		return filesLoadedMsg{sessionID: sessionID, dir: dir, entries: entries, err: err, reqGen: reqGen}
 	})
 }
 
-func (a *app) populateFilesOverlay(ov *listOverlay, sessionID, dir string, entries []wire.FileEntry) {
-	absDir := sessionutil.WorkspaceAbsPath(dir)
-	ov.title = "Files · " + absDir
-	ov.hint = "Enter open/preview · i insert @path · Esc close"
-	ov.loading = ""
-	ov.busy = ""
-	ov.viewer = nil
-	ov.items = nil
-	ov.sel = 0
-	if absDir != "/" {
-		parent := path.Dir(absDir)
-		ov.items = append(ov.items, listItem{label: "../", value: parent, run: func(a *app) tea.Cmd {
-			ov.reqGen++
-			ov.beginBusy("Loading " + parent + "…")
-			return a.fetchFilesForOverlay(sessionID, parent, ov.id, ov.reqGen)
-		}})
-	}
-	sort.Slice(entries, func(i, j int) bool {
-		if (entries[i].Type == "directory") != (entries[j].Type == "directory") {
-			return entries[i].Type == "directory"
+func (m *filesModal) Animating(*app) bool { return m.busy != "" || m.loading != "" }
+
+func (m *filesModal) populate(dir string, entries []wire.FileEntry) {
+	sorted := slices.Clone(entries)
+	sort.Slice(sorted, func(i, j int) bool {
+		if (sorted[i].Type == "directory") != (sorted[j].Type == "directory") {
+			return sorted[i].Type == "directory"
 		}
-		return entries[i].Name < entries[j].Name
+		return sorted[i].Name < sorted[j].Name
 	})
-	for _, e := range entries {
-		entry := e
-		full := path.Join(absDir, entry.Name)
-		if entry.Type == "directory" {
-			ov.items = append(ov.items, listItem{label: entry.Name + "/", value: "dir", run: func(a *app) tea.Cmd {
-				ov.reqGen++
-				ov.beginBusy("Loading " + full + "…")
-				return a.fetchFilesForOverlay(sessionID, full, ov.id, ov.reqGen)
-			}})
+	m.dir = sessionutil.WorkspaceAbsPath(dir)
+	m.entries = sorted
+	m.loaded = true
+	m.loading = ""
+	m.busy = ""
+	m.pr.viewer = nil
+	m.nav.sel = 0
+}
+
+func (m *filesModal) rows() []modalRow {
+	if !m.loaded {
+		return nil
+	}
+	var rows []modalRow
+	if m.dir != "/" {
+		rows = append(rows, modalRow{label: "../", value: path.Dir(m.dir)})
+	}
+	for _, e := range m.entries {
+		if e.Type == "directory" {
+			rows = append(rows, modalRow{label: e.Name + "/", value: "dir"})
 		} else {
-			ov.items = append(ov.items, listItem{label: entry.Name, value: fmt.Sprintf("%d B", entry.Size), run: func(a *app) tea.Cmd {
-				tok := ov.beginBusy("Reading " + full + "…")
-				ov.reqGen++
-				gen := ov.reqGen
-				return call(func(ctx context.Context) (string, error) {
-					rc, err := a.api.ReadFile(ctx, sessionID, full, 32768)
-					if err != nil {
-						return "", err
-					}
-					defer rc.Close()
-					data, err := io.ReadAll(rc)
-					if err != nil {
-						return "", err
-					}
-					if len(data) == 0 {
-						return "(empty)", nil
-					}
-					return string(data), nil
-				}, func(content string, err error) tea.Msg {
-					return effectMsg(func(a *app) tea.Cmd {
-						a.endBusy(tok)
-						lo, ok := a.ov.(*listOverlay)
-						if !ok || lo.id != ov.id || lo.reqGen != gen || a.conv == nil || a.conv.id != sessionID {
-							return nil
-						}
-						if err != nil {
-							a.flash(err.Error(), true)
-							return nil
-						}
-						lo.viewer = &textViewer{
-							title: "File · " + full,
-							lines: codeLines(content, filepath.Ext(full), max(30, a.w-4)),
-						}
-						return nil
-					})
-				})
-			}})
+			rows = append(rows, modalRow{label: e.Name, value: fmt.Sprintf("%d B", e.Size)})
 		}
 	}
-	ov.onKey = func(a *app, k tea.KeyPressMsg) (tea.Cmd, bool) {
-		if k.String() == "i" && ov.sel >= 0 && ov.sel < len(ov.items) {
-			name := strings.TrimSuffix(ov.items[ov.sel].label, "/")
-			if name != ".." {
-				full := path.Join(absDir, name)
-				insert := full
-				if strings.HasPrefix(full, "/workspace/") {
-					insert = strings.TrimPrefix(full, "/workspace/")
-				}
-				a.comp.Insert("@" + insert + " ")
-				a.closeOverlayID(ov.id)
-				a.flash("Inserted @"+insert, false)
-				return nil, true
+	return rows
+}
+
+func (m *filesModal) Update(a *app, msg tea.Msg) tea.Cmd {
+	switch msg := msg.(type) {
+	case filesLoadedMsg:
+		if msg.reqGen == 0 || msg.sessionID != m.sessionID || msg.reqGen != m.reqGen {
+			return nil
+		}
+		m.loading = ""
+		m.busy = ""
+		if msg.err != nil {
+			a.flash(msg.err.Error(), true)
+			if !m.loaded {
+				a.closeModal(m)
 			}
+			return nil
 		}
-		return nil, false
+		m.populate(msg.dir, msg.entries)
+		return nil
+	case fileReadMsg:
+		if msg.sessionID != m.sessionID || msg.reqGen != m.reqGen {
+			return nil
+		}
+		m.busy = ""
+		if msg.err != nil {
+			a.flash(msg.err.Error(), true)
+			return nil
+		}
+		m.pr.openViewer("File · "+msg.path, codeLines(msg.content, filepath.Ext(msg.path), max(30, a.w-4)))
+		return nil
 	}
+	if cmd, handled := m.pr.update(a, msg, m.busy != ""); handled {
+		return cmd
+	}
+	k, ok := msg.(tea.KeyPressMsg)
+	if !ok {
+		return nil
+	}
+	ks := k.String()
+	if ks == "esc" {
+		a.popModal()
+		return nil
+	}
+	if m.busy != "" || !m.loaded {
+		return nil
+	}
+	rows := m.rows()
+	if m.nav.key(ks, len(rows)) {
+		return nil
+	}
+	if len(rows) == 0 {
+		return nil
+	}
+	m.nav.clamp(len(rows))
+	hasParent := m.dir != "/"
+	switch ks {
+	case "i":
+		name := strings.TrimSuffix(rows[m.nav.sel].label, "/")
+		if name != ".." {
+			full := path.Join(m.dir, name)
+			insert := strings.TrimPrefix(full, "/workspace/")
+			a.comp.Insert("@" + insert + " ")
+			a.closeModal(m)
+			a.flash("Inserted @"+insert, false)
+		}
+	case "enter":
+		if hasParent && m.nav.sel == 0 {
+			parent := path.Dir(m.dir)
+			m.reqGen++
+			m.busy = "Loading " + parent + "…"
+			return a.fetchFilesForModal(m.sessionID, parent, m.reqGen)
+		}
+		idx := m.nav.sel
+		if hasParent {
+			idx--
+		}
+		entry := m.entries[idx]
+		full := path.Join(m.dir, entry.Name)
+		if entry.Type == "directory" {
+			m.reqGen++
+			m.busy = "Loading " + full + "…"
+			return a.fetchFilesForModal(m.sessionID, full, m.reqGen)
+		}
+		m.reqGen++
+		gen := m.reqGen
+		sid := m.sessionID
+		m.busy = "Reading " + full + "…"
+		return call(func(ctx context.Context) (string, error) {
+			rc, err := a.api.ReadFile(ctx, sid, full, 32768)
+			if err != nil {
+				return "", err
+			}
+			defer rc.Close()
+			data, err := io.ReadAll(rc)
+			if err != nil {
+				return "", err
+			}
+			if len(data) == 0 {
+				return "(empty)", nil
+			}
+			return string(data), nil
+		}, func(content string, err error) tea.Msg {
+			return fileReadMsg{sessionID: sid, path: full, reqGen: gen, content: content, err: err}
+		})
+	}
+	return nil
+}
+
+func (m *filesModal) View(a *app, w, h int) []string {
+	status := m.busy
+	if status == "" {
+		status = m.loading
+	}
+	hint := "Esc cancel"
+	if m.loaded {
+		hint = "Enter open/preview · i insert @path · Esc close"
+	}
+	return renderModal(a, "Files · "+m.dir, nil, status, m.rows(), &m.nav, &m.pr, hint, w, h)
 }
 
 // ---------------------------------------------------------------- /tools
@@ -1013,602 +872,652 @@ func (a *app) openToolsOverlay() tea.Cmd {
 		a.flash("Attach to a session first (/sessions)", true)
 		return nil
 	}
-	ov := &listOverlay{
-		kind:   ovTools,
-		hint:   "Enter inspect diff/output · o load older history · Esc close",
-		topics: topicSession,
-		refresh: func(a *app, o *listOverlay) {
-			if a.conv == nil {
-				o.title = "Tools & History"
-				o.items = nil
-				return
-			}
-			steps := a.conv.allSteps()
-			o.title = fmt.Sprintf("Tools & History (%d steps)", len(steps))
-			o.items = nil
-			if a.conv.hasOlder {
-				o.items = append(o.items, listItem{label: "↑ Load older transcript history", value: "earlier turns", run: func(a *app) tea.Cmd {
-					a.closeOverlayID(o.id)
-					return a.loadOlder()
-				}})
-			}
-			for i := len(steps) - 1; i >= 0; i-- {
-				s := steps[i]
-				lbl := s.kind
-				if t := strings.TrimSpace(toolSummary(s)); t != "" {
-					if nl := strings.IndexByte(t, '\n'); nl >= 0 {
-						t = t[:nl]
-					}
-					lbl += "  " + ansi.Truncate(t, 44, "…")
-				} else if s.kind == "reasoning" {
-					first, _, _ := strings.Cut(strings.TrimSpace(s.think), "\n")
-					lbl = "reasoning  " + ansi.Truncate(first, 42, "…")
-				}
-				val := "✓"
-				if s.result != nil {
-					if f := s.resultData().failure(s.kind); f != "" {
-						val = "✕ failed"
-					}
-				} else if s.kind != "reasoning" {
-					val = "running"
-				}
-				stRef := s
-				o.items = append(o.items, listItem{label: lbl, value: val, run: func(a *app) tea.Cmd {
-					o.viewer = &textViewer{
-						title: "Inspect · " + stRef.kind,
-						lines: renderStep(stRef, false, max(40, a.w-2), prefs.WorkFull, a.frame),
-					}
-					return nil
-				}})
-			}
-		},
-		onKey: func(a *app, k tea.KeyPressMsg) (tea.Cmd, bool) {
-			if k.String() == "o" && a.conv != nil && a.conv.hasOlder {
-				a.ov = nil
-				return a.loadOlder(), true
-			}
-			return nil, false
-		},
-	}
-	a.openOverlay(ov)
+	a.openModal(&toolsModal{})
 	return nil
+}
+
+type toolsModal struct {
+	nav listNav
+	pr  promptState
+}
+
+func (m *toolsModal) Animating(*app) bool { return false }
+
+func (m *toolsModal) entries(a *app) (hasOlder bool, steps []*step, rows []modalRow) {
+	if a.conv == nil {
+		return false, nil, nil
+	}
+	all := a.conv.allSteps()
+	hasOlder = a.conv.hasOlder
+	if hasOlder {
+		rows = append(rows, modalRow{label: "↑ Load older transcript history", value: "earlier turns"})
+	}
+	for i := len(all) - 1; i >= 0; i-- {
+		s := all[i]
+		steps = append(steps, s)
+		lbl := s.kind
+		if t := strings.TrimSpace(toolSummary(s)); t != "" {
+			if nl := strings.IndexByte(t, '\n'); nl >= 0 {
+				t = t[:nl]
+			}
+			lbl += "  " + ansi.Truncate(t, 44, "…")
+		} else if s.kind == "reasoning" {
+			first, _, _ := strings.Cut(strings.TrimSpace(s.think), "\n")
+			lbl = "reasoning  " + ansi.Truncate(first, 42, "…")
+		}
+		val := "✓"
+		if s.result != nil {
+			if f := s.resultData().failure(s.kind); f != "" {
+				val = "✕ failed"
+			}
+		} else if s.kind != "reasoning" {
+			val = "running"
+		}
+		rows = append(rows, modalRow{label: lbl, value: val})
+	}
+	return hasOlder, steps, rows
+}
+
+func (m *toolsModal) Update(a *app, msg tea.Msg) tea.Cmd {
+	if cmd, handled := m.pr.update(a, msg, false); handled {
+		return cmd
+	}
+	k, ok := msg.(tea.KeyPressMsg)
+	if !ok {
+		return nil
+	}
+	ks := k.String()
+	if ks == "esc" {
+		a.popModal()
+		return nil
+	}
+	if ks == "o" && a.conv != nil && a.conv.hasOlder {
+		a.closeModal(m)
+		return a.loadOlder()
+	}
+	hasOlder, steps, rows := m.entries(a)
+	if m.nav.key(ks, len(rows)) {
+		return nil
+	}
+	if ks == "enter" && len(rows) > 0 {
+		m.nav.clamp(len(rows))
+		if hasOlder && m.nav.sel == 0 {
+			a.closeModal(m)
+			return a.loadOlder()
+		}
+		idx := m.nav.sel
+		if hasOlder {
+			idx--
+		}
+		st := steps[idx]
+		m.pr.openViewer("Inspect · "+st.kind, renderStep(st, false, max(40, a.w-2), prefs.WorkFull, a.frame))
+	}
+	return nil
+}
+
+func (m *toolsModal) View(a *app, w, h int) []string {
+	_, steps, rows := m.entries(a)
+	title := "Tools & History"
+	if a.conv != nil {
+		title = fmt.Sprintf("Tools & History (%d steps)", len(steps))
+	}
+	return renderModal(a, title, nil, "", rows, &m.nav, &m.pr,
+		"Enter inspect diff/output · o load older history · Esc close", w, h)
 }
 
 // ---------------------------------------------------------------- /projects
 
 func (a *app) openProjectsOverlay() tea.Cmd {
-	a.openOverlay(a.newProjectsOverlay())
+	a.openModal(&projectsModal{})
 	return a.loadProjects()
 }
 
-func (a *app) newProjectsOverlay() *listOverlay {
-	return &listOverlay{
-		kind:   ovProjects,
-		title:  "Projects",
-		hint:   "Enter manage · Esc close",
-		topics: topicProjects,
-		animating: func(a *app) bool {
-			return !a.projectsLoaded && a.projectsLoading
-		},
-		headerFn: func(a *app, w int) []Line {
-			if !a.projectsLoaded && a.projectsLoading {
-				return []Line{{S("  "+Spinner[a.frame%len(Spinner)]+" Loading projects…", SMuted)}}
-			}
-			return nil
-		},
-		refresh: func(a *app, o *listOverlay) {
-			o.items = []listItem{{label: "+ New project", run: func(a *app) tea.Cmd {
-				o.input = &inputPrompt{
-					label:  "New project name:",
-					editor: Editor{SingleLine: true},
-					submit: func(a *app, name string) tea.Cmd {
-						if name == "" {
-							return nil
-						}
-						tok := o.beginBusy("Creating project " + name + "…")
-						return call(func(ctx context.Context) (*wire.Project, error) {
-							return a.api.CreateProject(ctx, api.ProjectSettings{Name: name, Repositories: []wire.ProjectRepository{}})
-						}, func(p *wire.Project, err error) tea.Msg {
-							return doneMsg{say: "Created project " + name, err: err, reloadProjects: true, busy: tok}
-						})
-					},
-				}
-				return nil
-			}}}
-			for _, pr := range sessionutil.OpenProjects(a.projects) {
-				pr := pr
-				desc := "no default harness"
-				if pr.Agent != nil {
-					desc = strings.TrimSpace(pr.Agent.Agent + " " + pr.Agent.Model)
-				}
-				o.items = append(o.items, listItem{label: pr.Name, value: desc, run: func(a *app) tea.Cmd {
-					a.pushOverlay(a.newProjectDetailOverlay(pr.ProjectID))
-					return nil
-				}})
-			}
-		},
-	}
+type projectsModal struct {
+	nav  listNav
+	pr   promptState
+	busy string
 }
 
-func (a *app) newProjectDetailOverlay(projectID string) *listOverlay {
-	return &listOverlay{
-		kind:   ovProjectDetail,
-		hint:   "Enter select · Esc back",
-		topics: topicProjects,
-		refresh: func(a *app, o *listOverlay) {
-			var found *wire.Project
-			for _, p := range sessionutil.OpenProjects(a.projects) {
-				if p.ProjectID == projectID {
-					cp := p
-					found = &cp
-					break
-				}
-			}
-			if found == nil {
-				if o.parent != nil {
-					o.dismiss(a)
-				}
-				return
-			}
-			pr := *found
-			o.title = "Project · " + pr.Name
-			o.items = []listItem{
-				{label: "Environment & secrets", run: func(a *app) tea.Cmd {
-					owner := api.EnvironmentOwner{Kind: "projects", ID: pr.ProjectID}
-					a.pushOverlay(a.newEnvOverlay(owner, "Project env · "+pr.Name))
-					return a.loadEnv(owner)
-				}},
-			}
-			if pr.ProjectID != wire.DefaultProjectID {
-				o.items = append(o.items,
-					listItem{label: "Rename project", value: pr.Name, run: func(a *app) tea.Cmd {
-						ed := Editor{SingleLine: true}
-						ed.Insert(pr.Name)
-						o.input = &inputPrompt{
-							label: "Rename project:", editor: ed,
-							submit: func(a *app, name string) tea.Cmd {
-								if name == "" {
-									return nil
-								}
-								in := api.SettingsOfProject(pr)
-								in.Name = name
-								tok := o.beginBusy("Renaming project…")
-								return call(func(ctx context.Context) (*wire.Project, error) {
-									return a.api.UpdateProject(ctx, pr.ProjectID, in)
-								}, func(_ *wire.Project, err error) tea.Msg {
-									return doneMsg{say: "Renamed project", err: err, reloadProjects: true, busy: tok}
-								})
-							},
-						}
-						return nil
-					}},
-					listItem{label: "Delete project", value: "sessions move to Default", danger: true, run: func(a *app) tea.Cmd {
-						o.confirm = &confirmPrompt{
-							question: "Delete project " + pr.Name + "? Sessions move to Default.",
-							run: func(a *app) tea.Cmd {
-								tok := o.beginBusy("Deleting project " + pr.Name + "…")
-								return call(func(ctx context.Context) (struct{}, error) {
-									return struct{}{}, a.api.DeleteProject(ctx, pr.ProjectID)
-								}, func(_ struct{}, err error) tea.Msg {
-									return effectMsg(func(a *app) tea.Cmd {
-										a.endBusy(tok)
-										if err != nil {
-											a.flash(err.Error(), true)
-											return nil
-										}
-										if lo, ok := a.ov.(*listOverlay); ok && lo.id == o.id {
-											lo.dismiss(a)
-										}
-										a.flash("Deleted project "+pr.Name, false)
-										return a.loadProjects()
-									})
-								})
-							},
-						}
-						return nil
-					}},
-				)
-			}
-		},
+func (m *projectsModal) Animating(a *app) bool {
+	return m.busy != "" || (!a.projects.loaded && a.projects.loading)
+}
+
+func (m *projectsModal) entries(a *app) ([]wire.Project, []modalRow) {
+	ps := sessionutil.OpenProjects(a.projects.data)
+	rows := make([]modalRow, 0, len(ps)+1)
+	rows = append(rows, modalRow{label: "+ New project"})
+	for _, pr := range ps {
+		desc := "no default harness"
+		if pr.Agent != nil {
+			desc = strings.TrimSpace(pr.Agent.Agent + " " + pr.Agent.Model)
+		}
+		rows = append(rows, modalRow{label: pr.Name, value: desc})
 	}
+	return ps, rows
+}
+
+func (m *projectsModal) Update(a *app, msg tea.Msg) tea.Cmd {
+	if _, ok := msg.(projectMutatedMsg); ok {
+		m.busy = ""
+		return nil
+	}
+	if cmd, handled := m.pr.update(a, msg, m.busy != ""); handled {
+		return cmd
+	}
+	k, ok := msg.(tea.KeyPressMsg)
+	if !ok {
+		return nil
+	}
+	ks := k.String()
+	if ks == "esc" {
+		a.popModal()
+		return nil
+	}
+	if m.busy != "" {
+		return nil
+	}
+	ps, rows := m.entries(a)
+	if m.nav.key(ks, len(rows)) {
+		return nil
+	}
+	if ks != "enter" {
+		return nil
+	}
+	m.nav.clamp(len(rows))
+	if m.nav.sel == 0 {
+		m.pr.openInput("New project name:", "", false, false, func(a *app, name string) tea.Cmd {
+			if name == "" {
+				return nil
+			}
+			m.busy = "Creating project " + name + "…"
+			return call(func(ctx context.Context) (*wire.Project, error) {
+				return a.api.CreateProject(ctx, api.ProjectSettings{Name: name, Repositories: []wire.ProjectRepository{}})
+			}, func(_ *wire.Project, err error) tea.Msg {
+				return projectMutatedMsg{say: "Created project " + name, err: err}
+			})
+		})
+		return nil
+	}
+	a.pushModal(&projectDetailModal{projectID: ps[m.nav.sel-1].ProjectID})
+	return nil
+}
+
+func (m *projectsModal) View(a *app, w, h int) []string {
+	_, rows := m.entries(a)
+	status := m.busy
+	if status == "" && !a.projects.loaded && a.projects.loading {
+		status = "Loading projects…"
+	}
+	return renderModal(a, "Projects", nil, status, rows, &m.nav, &m.pr,
+		"Enter manage · Esc close", w, h)
+}
+
+type projectDetailModal struct {
+	projectID string
+	nav       listNav
+	pr        promptState
+	busy      string
+}
+
+func (m *projectDetailModal) Animating(*app) bool { return m.busy != "" }
+
+func (m *projectDetailModal) find(a *app) *wire.Project {
+	for _, p := range sessionutil.OpenProjects(a.projects.data) {
+		if p.ProjectID == m.projectID {
+			cp := p
+			return &cp
+		}
+	}
+	return nil
+}
+
+func (m *projectDetailModal) rows(pr *wire.Project) []modalRow {
+	if pr == nil {
+		return nil
+	}
+	rows := []modalRow{{label: "Environment & secrets"}}
+	if pr.ProjectID != wire.DefaultProjectID {
+		rows = append(rows,
+			modalRow{label: "Rename project", value: pr.Name},
+			modalRow{label: "Delete project", value: "sessions move to Default", danger: true},
+		)
+	}
+	return rows
+}
+
+func (m *projectDetailModal) Update(a *app, msg tea.Msg) tea.Cmd {
+	if pm, ok := msg.(projectMutatedMsg); ok {
+		m.busy = ""
+		if pm.err == nil && pm.deletedID == m.projectID {
+			a.popModal()
+		}
+		return nil
+	}
+	if cmd, handled := m.pr.update(a, msg, m.busy != ""); handled {
+		return cmd
+	}
+	k, ok := msg.(tea.KeyPressMsg)
+	if !ok {
+		return nil
+	}
+	ks := k.String()
+	if ks == "esc" {
+		a.popModal()
+		return nil
+	}
+	if m.busy != "" {
+		return nil
+	}
+	pr := m.find(a)
+	if pr == nil {
+		a.popModal()
+		return nil
+	}
+	rows := m.rows(pr)
+	if m.nav.key(ks, len(rows)) {
+		return nil
+	}
+	if ks != "enter" {
+		return nil
+	}
+	m.nav.clamp(len(rows))
+	switch m.nav.sel {
+	case 0:
+		owner := api.EnvironmentOwner{Kind: "projects", ID: pr.ProjectID}
+		a.pushModal(&envModal{owner: owner, title: "Project env · " + pr.Name})
+		return a.loadEnv(owner)
+	case 1:
+		proj := *pr
+		m.pr.openInput("Rename project:", proj.Name, false, false, func(a *app, name string) tea.Cmd {
+			if name == "" {
+				return nil
+			}
+			in := api.SettingsOfProject(proj)
+			in.Name = name
+			m.busy = "Renaming project…"
+			return call(func(ctx context.Context) (*wire.Project, error) {
+				return a.api.UpdateProject(ctx, proj.ProjectID, in)
+			}, func(_ *wire.Project, err error) tea.Msg {
+				return projectMutatedMsg{say: "Renamed project", err: err}
+			})
+		})
+	case 2:
+		proj := *pr
+		m.pr.openConfirm("Delete project "+proj.Name+"? Sessions move to Default.", func(a *app) tea.Cmd {
+			m.busy = "Deleting project " + proj.Name + "…"
+			return call(func(ctx context.Context) (struct{}, error) {
+				return struct{}{}, a.api.DeleteProject(ctx, proj.ProjectID)
+			}, func(_ struct{}, err error) tea.Msg {
+				return projectMutatedMsg{say: "Deleted project " + proj.Name, err: err, deletedID: proj.ProjectID}
+			})
+		})
+	}
+	return nil
+}
+
+func (m *projectDetailModal) View(a *app, w, h int) []string {
+	pr := m.find(a)
+	title := "Project"
+	if pr != nil {
+		title = "Project · " + pr.Name
+	}
+	return renderModal(a, title, nil, m.busy, m.rows(pr), &m.nav, &m.pr,
+		"Enter select · Esc back", w, h)
 }
 
 // ---------------------------------------------------------------- /usage
 
-type usagePanelState struct {
+type usageLoadedMsg struct {
+	gen       uint64
+	report    *wire.UsageReport
+	workspace *wire.WorkspaceUsage
+	balance   *wire.BillingAccount
+	err       error
+}
+
+type usageModal struct {
 	days      int
 	tab       int
+	reqGen    uint64
+	loading   string
 	report    *wire.UsageReport
 	workspace *wire.WorkspaceUsage
 	balance   *wire.BillingAccount
 }
 
 func (a *app) openUsageOverlay() tea.Cmd {
-	st := &usagePanelState{days: 30}
-	var ov *listOverlay
-	load := func() tea.Cmd {
-		days := st.days
-		tz := sessionutil.TimeZone()
-		ov.reqGen++
-		gen := ov.reqGen
-		ov.loading = "Loading usage…"
-		return func() tea.Msg {
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cancel()
-			rep, err := a.api.Usage(ctx, days, tz)
-			if err != nil {
-				return effectMsg(func(a *app) tea.Cmd {
-					lo, ok := a.ov.(*listOverlay)
-					if !ok || lo.id != ov.id || lo.reqGen != gen {
-						return nil
-					}
-					lo.loading = ""
-					a.flash(err.Error(), true)
-					return nil
-				})
+	m := &usageModal{days: 30}
+	a.openModal(m)
+	return m.load(a)
+}
+
+func (m *usageModal) Animating(*app) bool { return m.loading != "" }
+
+func (m *usageModal) load(a *app) tea.Cmd {
+	days := m.days
+	tz := sessionutil.TimeZone()
+	m.reqGen++
+	gen := m.reqGen
+	m.loading = "Loading usage…"
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		rep, err := a.api.Usage(ctx, days, tz)
+		if err != nil {
+			return usageLoadedMsg{gen: gen, err: err}
+		}
+		ws, err := a.api.WorkspaceUsage(ctx, days, tz)
+		if err != nil {
+			return usageLoadedMsg{gen: gen, err: err}
+		}
+		bal, _ := a.api.Billing(ctx)
+		return usageLoadedMsg{gen: gen, report: rep, workspace: ws, balance: bal}
+	}
+}
+
+func (m *usageModal) Update(a *app, msg tea.Msg) tea.Cmd {
+	switch msg := msg.(type) {
+	case usageLoadedMsg:
+		if msg.gen != m.reqGen {
+			return nil
+		}
+		m.loading = ""
+		if msg.err != nil {
+			a.flash(msg.err.Error(), true)
+			return nil
+		}
+		m.report, m.workspace, m.balance = msg.report, msg.workspace, msg.balance
+		return nil
+	case tea.KeyPressMsg:
+		switch msg.String() {
+		case "esc":
+			a.popModal()
+		case "tab":
+			m.tab = 1 - m.tab
+		case "left", "right":
+			ranges := []int{7, 30, 90}
+			i := slices.Index(ranges, m.days)
+			if i < 0 {
+				i = 1
 			}
-			ws, err := a.api.WorkspaceUsage(ctx, days, tz)
-			if err != nil {
-				return effectMsg(func(a *app) tea.Cmd {
-					lo, ok := a.ov.(*listOverlay)
-					if !ok || lo.id != ov.id || lo.reqGen != gen {
-						return nil
-					}
-					lo.loading = ""
-					a.flash(err.Error(), true)
-					return nil
-				})
+			if msg.String() == "left" {
+				i = max(0, i-1)
+			} else {
+				i = min(len(ranges)-1, i+1)
 			}
-			bal, _ := a.api.Billing(ctx)
-			return effectMsg(func(a *app) tea.Cmd {
-				lo, ok := a.ov.(*listOverlay)
-				if !ok || lo.id != ov.id || lo.reqGen != gen {
-					return nil
-				}
-				st.report, st.workspace, st.balance = rep, ws, bal
-				lo.loading = ""
-				return nil
-			})
+			if ranges[i] != m.days {
+				m.days = ranges[i]
+				m.report, m.workspace = nil, nil
+				return m.load(a)
+			}
 		}
 	}
-	ov = &listOverlay{
-		kind:                  ovUsage,
-		title:                 fmt.Sprintf("Usage · last %d days", st.days),
-		hint:                  "←/→ range (7/30/90d) · Tab switch view · Esc close",
-		loading:               "Loading usage…",
-		allowKeysWhileLoading: true,
-		headerFn: func(a *app, w int) []Line {
-			if st.report == nil || st.workspace == nil {
-				return nil
+	return nil
+}
+
+func (m *usageModal) View(a *app, w, h int) []string {
+	var header []Line
+	if m.report != nil && m.workspace != nil {
+		bal := "—"
+		if m.balance != nil {
+			bal = sessionutil.Money(m.balance.BalanceUSDNanos)
+		}
+		t, r := m.workspace.Totals, m.report.Totals
+		header = []Line{
+			{S("  Compute:   ", SMuted), S(sessionutil.Money(t.ChargedUSDNanos), SText.Bold(true)), S(fmt.Sprintf("  (%dh %02dm · %d runs · %s balance)", t.BilledMinutes/60, t.BilledMinutes%60, t.Runs, bal), SFaint)},
+			{S("  Inference: ", SMuted), S(sessionutil.Tokens(r.ProcessedTokens)+" tokens", SText.Bold(true)), S(fmt.Sprintf("  (%s API equiv)", sessionutil.Money(r.APIEquivalentCost.Nanodollars())), SFaint)},
+		}
+		if m.tab == 0 {
+			header = append(header, Line{S("  By model (Tab for sessions):", SFaint)})
+			for i, b := range m.report.Models {
+				if i >= 6 {
+					break
+				}
+				header = append(header, spread(
+					Line{S("    "+b.Model, SSec)},
+					Line{S(sessionutil.Tokens(b.Metrics.ProcessedTokens)+" tok · "+sessionutil.Money(b.Metrics.APIEquivalentCost.Nanodollars()), SFaint)}, w))
 			}
-			bal := "—"
-			if st.balance != nil {
-				bal = sessionutil.Money(st.balance.BalanceUSDNanos)
-			}
-			t, m := st.workspace.Totals, st.report.Totals
-			lines := []Line{
-				{S("  Compute:   ", SMuted), S(sessionutil.Money(t.ChargedUSDNanos), SText.Bold(true)), S(fmt.Sprintf("  (%dh %02dm · %d runs · %s balance)", t.BilledMinutes/60, t.BilledMinutes%60, t.Runs, bal), SFaint)},
-				{S("  Inference: ", SMuted), S(sessionutil.Tokens(m.ProcessedTokens)+" tokens", SText.Bold(true)), S(fmt.Sprintf("  (%s API equiv)", sessionutil.Money(m.APIEquivalentCost.Nanodollars())), SFaint)},
-			}
-			if st.tab == 0 {
-				lines = append(lines, Line{S("  By model (Tab for sessions):", SFaint)})
-				for i, b := range st.report.Models {
-					if i >= 6 {
+		} else {
+			header = append(header, Line{S("  By session (Tab for models):", SFaint)})
+			for i, ws := range m.workspace.Workspaces {
+				if i >= 6 {
+					break
+				}
+				name := ws.SessionID
+				for _, s := range a.sessions {
+					if s.SessionID == ws.SessionID {
+						name = sessionTitle(s)
 						break
 					}
-					lines = append(lines, spread(
-						Line{S("    "+b.Model, SSec)},
-						Line{S(sessionutil.Tokens(b.Metrics.ProcessedTokens)+" tok · "+sessionutil.Money(b.Metrics.APIEquivalentCost.Nanodollars()), SFaint)}, w))
 				}
-			} else {
-				lines = append(lines, Line{S("  By session (Tab for models):", SFaint)})
-				for i, ws := range st.workspace.Workspaces {
-					if i >= 6 {
-						break
-					}
-					name := ws.SessionID
-					for _, s := range a.sessions {
-						if s.SessionID == ws.SessionID {
-							name = sessionTitle(s)
-							break
-						}
-					}
-					lines = append(lines, spread(
-						Line{S("    "+ansi.Truncate(name, max(12, w/2), "…"), SSec)},
-						Line{S(fmt.Sprintf("%dm · %s", ws.BilledMinutes, sessionutil.Money(ws.ChargedUSDNanos)), SFaint)}, w))
-				}
+				header = append(header, spread(
+					Line{S("    "+ansi.Truncate(name, max(12, w/2), "…"), SSec)},
+					Line{S(fmt.Sprintf("%dm · %s", ws.BilledMinutes, sessionutil.Money(ws.ChargedUSDNanos)), SFaint)}, w))
 			}
-			return lines
-		},
-		onKey: func(a *app, k tea.KeyPressMsg) (tea.Cmd, bool) {
-			switch k.String() {
-			case "tab":
-				st.tab = 1 - st.tab
-				return nil, true
-			case "left", "right":
-				ranges := []int{7, 30, 90}
-				i := slices.Index(ranges, st.days)
-				if i < 0 {
-					i = 1
-				}
-				if k.String() == "left" {
-					i = max(0, i-1)
-				} else {
-					i = min(len(ranges)-1, i+1)
-				}
-				if ranges[i] != st.days {
-					st.days = ranges[i]
-					st.report, st.workspace = nil, nil
-					ov.title = fmt.Sprintf("Usage · last %d days", st.days)
-					return load(), true
-				}
-				return nil, true
-			}
-			return nil, false
-		},
+		}
 	}
-	a.openOverlay(ov)
-	return load()
+	return renderModal(a, fmt.Sprintf("Usage · last %d days", m.days), header, m.loading, nil, nil, nil,
+		"←/→ range (7/30/90d) · Tab switch view · Esc close", w, h)
 }
 
 // ---------------------------------------------------------------- /billing
 
-type billingPanelState struct {
+type billingLoadedMsg struct {
+	gen     uint64
+	balance *wire.BillingAccount
+	history []wire.BillingEntry
+	err     error
+}
+
+type termsAcceptedMsg struct{ err error }
+
+type billingModal struct {
 	balance *wire.BillingAccount
 	history []wire.BillingEntry
 	loaded  bool
 	loadErr string
+	reqGen  uint64
+	loading string
+	busy    string
+	nav     listNav
+	pr      promptState
 }
 
 func (a *app) openBillingOverlay() tea.Cmd {
-	st := &billingPanelState{}
-	var ov *listOverlay
-	var reload func() tea.Cmd
-	ov = &listOverlay{
-		kind:    ovBilling,
-		title:   "Billing & Credits",
-		hint:    "Enter select · Esc close",
-		loading: "Loading billing…",
-		animating: func(a *app) bool {
-			return !st.loaded
-		},
-		headerFn: func(a *app, w int) []Line {
-			if st.loadErr != "" {
-				return []Line{{S("  ✕ Could not load billing: "+st.loadErr, SDanger)}}
-			}
-			if st.balance == nil {
-				return nil
-			}
-			terms := "accepted (" + st.balance.TermsVersion + ")"
-			if !st.balance.TermsAccepted {
-				terms = "not accepted"
-			}
-			return []Line{
-				{S("  Balance: ", SMuted), S(sessionutil.Money(st.balance.BalanceUSDNanos), SOk.Bold(true)), S("  ·  rate "+sessionutil.Money(st.balance.WorkspaceRateUSDNanosPerHour)+"/hr awake", SFaint)},
-				{S("  Terms:   ", SMuted), S(terms, SSec)},
-			}
-		},
-		refresh: func(a *app, o *listOverlay) {
-			o.items = []listItem{
-				{label: "Buy credits (opens checkout in browser)", run: func(a *app) tea.Cmd {
-					o.input = &inputPrompt{
-						label:  "Amount in USD (e.g. 25):",
-						editor: Editor{SingleLine: true},
-						submit: func(a *app, val string) tea.Cmd {
-							dollars, err := strconv.ParseFloat(strings.TrimPrefix(strings.TrimSpace(val), "$"), 64)
-							if err != nil || math.IsNaN(dollars) || math.IsInf(dollars, 0) || dollars <= 0 {
-								a.flash("Enter a positive dollar amount", true)
-								return nil
-							}
-							cents := int64(math.Round(dollars * 100))
-							if cents <= 0 {
-								a.flash("Enter a positive dollar amount", true)
-								return nil
-							}
-							ver := ""
-							if st.balance != nil {
-								ver = st.balance.TermsVersion
-							}
-							tok := o.beginBusy("Opening checkout…")
-							return call(func(ctx context.Context) (*wire.Checkout, error) {
-								return a.api.Checkout(ctx, sessionutil.RandomID("cli_", 8), cents, ver)
-							}, func(ch *wire.Checkout, err error) tea.Msg {
-								if err != nil {
-									return doneMsg{err: err, busy: tok}
-								}
-								return doneMsg{say: "Checkout opened: " + ch.URL, openURL: ch.URL, busy: tok}
-							})
-						},
-					}
-					return nil
-				}},
-				{label: "View billing history", valueFn: func(a *app) string {
-					if !st.loaded {
-						return Spinner[a.frame%len(Spinner)] + " loading…"
-					}
-					if st.loadErr != "" {
-						return "unavailable"
-					}
-					return fmt.Sprintf("%d entries", len(st.history))
-				}, run: func(a *app) tea.Cmd {
-					var lines []Line
-					for _, e := range st.history {
-						lines = append(lines, Line{
-							S(PadRight(e.EffectiveAt.Local().Format("2 Jan 15:04"), 14), SFaint),
-							S(PadRight(e.Kind, 20), SSec),
-							S(sessionutil.Money(e.AmountUSDNanos), SText),
-						})
-					}
-					if len(lines) == 0 {
-						lines = []Line{{S("No billing entries yet.", SFaint)}}
-					}
-					o.viewer = &textViewer{title: "Billing history", lines: lines}
-					return nil
-				}},
-			}
-			if st.balance != nil && !st.balance.TermsAccepted {
-				ver := st.balance.TermsVersion
-				o.items = append(o.items, listItem{label: "Accept Terms of Service (" + ver + ")", run: func(a *app) tea.Cmd {
-					tok := o.beginBusy("Accepting Terms of Service…")
-					return call(func(ctx context.Context) (struct{}, error) {
-						return struct{}{}, a.api.AcceptTerms(ctx, ver)
-					}, func(_ struct{}, err error) tea.Msg {
-						return effectMsg(func(a *app) tea.Cmd {
-							a.endBusy(tok)
-							if err != nil {
-								a.flash(err.Error(), true)
-								return nil
-							}
-							a.flash("Terms accepted", false)
-							return reload()
-						})
-					})
-				}})
-			}
-		},
+	m := &billingModal{}
+	a.openModal(m)
+	return m.load(a)
+}
+
+func (m *billingModal) Animating(*app) bool {
+	return m.busy != "" || m.loading != "" || !m.loaded
+}
+
+func (m *billingModal) load(a *app) tea.Cmd {
+	m.reqGen++
+	gen := m.reqGen
+	m.loading = "Loading billing…"
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		bal, err := a.api.Billing(ctx)
+		if err != nil {
+			return billingLoadedMsg{gen: gen, err: err}
+		}
+		hist, _ := a.api.BillingHistory(ctx, "")
+		var entries []wire.BillingEntry
+		if hist != nil {
+			entries = hist.Entries
+		}
+		return billingLoadedMsg{gen: gen, balance: bal, history: entries}
 	}
-	reload = func() tea.Cmd {
-		ov.reqGen++
-		gen := ov.reqGen
-		ov.loading = "Loading billing…"
-		return func() tea.Msg {
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cancel()
-			bal, err := a.api.Billing(ctx)
-			if err != nil {
-				return effectMsg(func(a *app) tea.Cmd {
-					lo, ok := a.ov.(*listOverlay)
-					if !ok || lo.id != ov.id || lo.reqGen != gen {
-						return nil
-					}
-					st.loaded = true
-					st.loadErr = err.Error()
-					lo.loading = ""
-					lo.sync(a)
-					a.flash(err.Error(), true)
-					return nil
-				})
-			}
-			hist, _ := a.api.BillingHistory(ctx, "")
-			var entries []wire.BillingEntry
-			if hist != nil {
-				entries = hist.Entries
-			}
-			return effectMsg(func(a *app) tea.Cmd {
-				lo, ok := a.ov.(*listOverlay)
-				if !ok || lo.id != ov.id || lo.reqGen != gen {
-					return nil
-				}
-				st.balance, st.history, st.loaded, st.loadErr = bal, entries, true, ""
-				lo.loading = ""
-				lo.sync(a)
+}
+
+func (m *billingModal) rows(a *app) []modalRow {
+	histVal := fmt.Sprintf("%d entries", len(m.history))
+	if !m.loaded {
+		histVal = Spinner[a.frame%len(Spinner)] + " loading…"
+	} else if m.loadErr != "" {
+		histVal = "unavailable"
+	}
+	rows := []modalRow{
+		{label: "Buy credits (opens checkout in browser)"},
+		{label: "View billing history", value: histVal},
+	}
+	if m.balance != nil && !m.balance.TermsAccepted {
+		rows = append(rows, modalRow{label: "Accept Terms of Service (" + m.balance.TermsVersion + ")"})
+	}
+	return rows
+}
+
+func (m *billingModal) Update(a *app, msg tea.Msg) tea.Cmd {
+	switch msg := msg.(type) {
+	case billingLoadedMsg:
+		if msg.gen != m.reqGen {
+			return nil
+		}
+		m.loading = ""
+		m.loaded = true
+		if msg.err != nil {
+			m.loadErr = msg.err.Error()
+			a.flash(msg.err.Error(), true)
+			return nil
+		}
+		m.balance, m.history, m.loadErr = msg.balance, msg.history, ""
+		return nil
+	case openURLMsg:
+		m.busy = ""
+		return nil
+	case termsAcceptedMsg:
+		m.busy = ""
+		if msg.err != nil {
+			a.flash(msg.err.Error(), true)
+			return nil
+		}
+		a.flash("Terms accepted", false)
+		return m.load(a)
+	}
+	if cmd, handled := m.pr.update(a, msg, m.busy != ""); handled {
+		return cmd
+	}
+	k, ok := msg.(tea.KeyPressMsg)
+	if !ok {
+		return nil
+	}
+	ks := k.String()
+	if ks == "esc" {
+		a.popModal()
+		return nil
+	}
+	if m.busy != "" {
+		return nil
+	}
+	rows := m.rows(a)
+	if m.nav.key(ks, len(rows)) {
+		return nil
+	}
+	if ks != "enter" {
+		return nil
+	}
+	m.nav.clamp(len(rows))
+	switch m.nav.sel {
+	case 0:
+		m.pr.openInput("Amount in USD (e.g. 25):", "", false, false, func(a *app, val string) tea.Cmd {
+			dollars, err := strconv.ParseFloat(strings.TrimPrefix(strings.TrimSpace(val), "$"), 64)
+			if err != nil || math.IsNaN(dollars) || math.IsInf(dollars, 0) || dollars <= 0 {
+				a.flash("Enter a positive dollar amount", true)
 				return nil
+			}
+			cents := int64(math.Round(dollars * 100))
+			if cents <= 0 {
+				a.flash("Enter a positive dollar amount", true)
+				return nil
+			}
+			ver := ""
+			if m.balance != nil {
+				ver = m.balance.TermsVersion
+			}
+			m.busy = "Opening checkout…"
+			return call(func(ctx context.Context) (*wire.Checkout, error) {
+				return a.api.Checkout(ctx, sessionutil.RandomID("cli_", 8), cents, ver)
+			}, func(ch *wire.Checkout, err error) tea.Msg {
+				url := ""
+				if ch != nil {
+					url = ch.URL
+				}
+				return openURLMsg{url: url, say: "Checkout opened: " + url, err: err}
+			})
+		})
+	case 1:
+		var lines []Line
+		for _, e := range m.history {
+			lines = append(lines, Line{
+				S(PadRight(e.EffectiveAt.Local().Format("2 Jan 15:04"), 14), SFaint),
+				S(PadRight(e.Kind, 20), SSec),
+				S(sessionutil.Money(e.AmountUSDNanos), SText),
+			})
+		}
+		if len(lines) == 0 {
+			lines = []Line{{S("No billing entries yet.", SFaint)}}
+		}
+		m.pr.openViewer("Billing history", lines)
+	case 2:
+		if m.balance != nil {
+			ver := m.balance.TermsVersion
+			m.busy = "Accepting Terms of Service…"
+			return call(func(ctx context.Context) (struct{}, error) {
+				return struct{}{}, a.api.AcceptTerms(ctx, ver)
+			}, func(_ struct{}, err error) tea.Msg {
+				return termsAcceptedMsg{err: err}
 			})
 		}
 	}
-	a.openOverlay(ov)
-	return reload()
+	return nil
+}
+
+func (m *billingModal) View(a *app, w, h int) []string {
+	var header []Line
+	if m.loadErr != "" {
+		header = []Line{{S("  ✕ Could not load billing: "+m.loadErr, SDanger)}}
+	} else if m.balance != nil {
+		terms := "accepted (" + m.balance.TermsVersion + ")"
+		if !m.balance.TermsAccepted {
+			terms = "not accepted"
+		}
+		header = []Line{
+			{S("  Balance: ", SMuted), S(sessionutil.Money(m.balance.BalanceUSDNanos), SOk.Bold(true)), S("  ·  rate "+sessionutil.Money(m.balance.WorkspaceRateUSDNanosPerHour)+"/hr awake", SFaint)},
+			{S("  Terms:   ", SMuted), S(terms, SSec)},
+		}
+	}
+	status := m.busy
+	if status == "" {
+		status = m.loading
+	}
+	return renderModal(a, "Billing & Credits", header, status, m.rows(a), &m.nav, &m.pr,
+		"Enter select · Esc close", w, h)
 }
 
 // ---------------------------------------------------------------- /account
 
-type accountPanelState struct {
+type accountLoadedMsg struct {
+	github   *wire.GitHubAccount
+	identity *wire.GitSettings
+	err      error
+}
+
+type accountModal struct {
 	github   *wire.GitHubAccount
 	identity *wire.GitSettings
 	loaded   bool
 	loadErr  string
+	loading  string
+	busy     string
+	nav      listNav
 }
 
 func (a *app) openAccountOverlay() tea.Cmd {
-	st := &accountPanelState{}
-	ov := &listOverlay{
-		kind:    ovAccount,
-		title:   "Account & Preferences",
-		hint:    "Enter toggle/open · Esc close",
-		loading: "Loading account info…",
-		animating: func(a *app) bool {
-			return !st.loaded
-		},
-		headerFn: func(a *app, w int) []Line {
-			email := a.api.Email()
-			if email == "" {
-				email = "(signed in)"
-			}
-			line := Line{S("  Signed in as ", SMuted), S(email, SText.Bold(true)), S("  ·  barad "+a.opts.Version, SFaint)}
-			if a.updateVersion != "" {
-				line = append(line, S("  ("+a.updateVersion+" available — run `barad update`)", SWarn))
-			}
-			return []Line{line}
-		},
-		refresh: func(a *app, o *listOverlay) {
-			enterMode := "Enter sends (Shift/Alt+Enter newline)"
-			if a.prefs.Newline {
-				enterMode = "Enter newline (Alt+Enter sends)"
-			}
-			o.items = []listItem{
-				{label: "Theme", value: a.prefs.Theme + " (" + activeTheme + ")", run: func(a *app) tea.Cmd {
-					prevTheme := activeTheme
-					i := slices.Index(Themes, a.prefs.Theme)
-					next := Themes[(i+1)%len(Themes)]
-					a.updatePrefs(func(p *prefs.Prefs) { p.Theme = next })
-					applyTheme(resolveTheme(a.prefs.Theme, a.terminalLight))
-					o.sync(a)
-					if activeTheme != prevTheme && a.conv != nil && a.conv.initialized {
-						return a.resetScrollback(a.conv.id)
-					}
-					return nil
-				}},
-				{label: "Composer Enter key", value: enterMode, run: func(a *app) tea.Cmd {
-					a.updatePrefs(func(p *prefs.Prefs) { p.Newline = !p.Newline })
-					o.sync(a)
-					return nil
-				}},
-				{label: "Tool output verbosity (Ctrl+T)", value: a.prefs.Work.String(), run: func(a *app) tea.Cmd {
-					cmd := a.cycleWork()
-					o.sync(a)
-					return cmd
-				}},
-				{label: "GitHub", valueFn: func(a *app) string {
-					if !st.loaded {
-						return Spinner[a.frame%len(Spinner)] + " loading…"
-					}
-					if st.loadErr != "" {
-						return "error loading status"
-					}
-					if st.github != nil && st.github.SignedIn {
-						return "signed in as " + st.github.Login
-					}
-					return "signed out"
-				}, run: func(a *app) tea.Cmd {
-					tok := o.beginBusy("Starting GitHub sign-in…")
-					return call(func(ctx context.Context) (*wire.GitHubLink, error) {
-						return a.api.GitHubSignIn(ctx)
-					}, func(l *wire.GitHubLink, err error) tea.Msg {
-						if err != nil {
-							return doneMsg{err: err, busy: tok}
-						}
-						return doneMsg{say: "Opened GitHub sign-in: " + l.URL, openURL: l.URL, busy: tok}
-					})
-				}},
-				{label: "Git commit identity", valueFn: func(a *app) string {
-					if !st.loaded {
-						return Spinner[a.frame%len(Spinner)] + " loading…"
-					}
-					if st.identity == nil {
-						return "—"
-					}
-					author, _ := api.Identity(*st.identity)
-					return author
-				}, run: func(a *app) tea.Cmd {
-					a.flash("Edit with: barad git identity --name … --email …", false)
-					return nil
-				}},
-			}
-		},
-	}
-	a.openOverlay(ov)
-	ov.reqGen++
-	gen := ov.reqGen
+	m := &accountModal{loading: "Loading account info…"}
+	a.openModal(m)
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
@@ -1617,20 +1526,118 @@ func (a *app) openAccountOverlay() tea.Cmd {
 		if err == nil {
 			id, _ = a.api.GitSettings(ctx)
 		}
-		return effectMsg(func(a *app) tea.Cmd {
-			lo, ok := a.ov.(*listOverlay)
-			if !ok || lo.id != ov.id || lo.reqGen != gen {
-				return nil
-			}
-			st.loaded = true
-			if err != nil {
-				st.loadErr = err.Error()
-			} else {
-				st.github, st.identity = gh, id
-			}
-			lo.loading = ""
-			lo.sync(a)
-			return nil
-		})
+		return accountLoadedMsg{github: gh, identity: id, err: err}
 	}
+}
+
+func (m *accountModal) Animating(*app) bool {
+	return m.busy != "" || m.loading != "" || !m.loaded
+}
+
+func (m *accountModal) rows(a *app) []modalRow {
+	enterMode := "Enter sends (Shift/Alt+Enter newline)"
+	if a.prefs.Newline {
+		enterMode = "Enter newline (Alt+Enter sends)"
+	}
+	ghVal := "signed out"
+	if !m.loaded {
+		ghVal = Spinner[a.frame%len(Spinner)] + " loading…"
+	} else if m.loadErr != "" {
+		ghVal = "error loading status"
+	} else if m.github != nil && m.github.SignedIn {
+		ghVal = "signed in as " + m.github.Login
+	}
+	idVal := "—"
+	if !m.loaded {
+		idVal = Spinner[a.frame%len(Spinner)] + " loading…"
+	} else if m.identity != nil {
+		idVal, _ = api.Identity(*m.identity)
+	}
+	return []modalRow{
+		{label: "Theme", value: a.prefs.Theme + " (" + activeTheme + ")"},
+		{label: "Composer Enter key", value: enterMode},
+		{label: "Tool output verbosity (Ctrl+T)", value: a.prefs.Work.String()},
+		{label: "GitHub", value: ghVal},
+		{label: "Git commit identity", value: idVal},
+	}
+}
+
+func (m *accountModal) Update(a *app, msg tea.Msg) tea.Cmd {
+	switch msg := msg.(type) {
+	case accountLoadedMsg:
+		m.loading = ""
+		m.loaded = true
+		if msg.err != nil {
+			m.loadErr = msg.err.Error()
+		} else {
+			m.github, m.identity = msg.github, msg.identity
+		}
+		return nil
+	case openURLMsg:
+		m.busy = ""
+		return nil
+	case tea.KeyPressMsg:
+		ks := msg.String()
+		if ks == "esc" {
+			a.popModal()
+			return nil
+		}
+		if m.busy != "" {
+			return nil
+		}
+		rows := m.rows(a)
+		if m.nav.key(ks, len(rows)) {
+			return nil
+		}
+		if ks != "enter" {
+			return nil
+		}
+		m.nav.clamp(len(rows))
+		switch m.nav.sel {
+		case 0:
+			prevTheme := activeTheme
+			i := slices.Index(Themes, a.prefs.Theme)
+			next := Themes[(i+1)%len(Themes)]
+			a.updatePrefs(func(p *prefs.Prefs) { p.Theme = next })
+			applyTheme(resolveTheme(a.prefs.Theme, a.terminalLight))
+			if activeTheme != prevTheme && a.conv != nil && a.conv.initialized {
+				return a.resetScrollback()
+			}
+		case 1:
+			a.updatePrefs(func(p *prefs.Prefs) { p.Newline = !p.Newline })
+		case 2:
+			return a.cycleWork()
+		case 3:
+			m.busy = "Starting GitHub sign-in…"
+			return call(func(ctx context.Context) (*wire.GitHubLink, error) {
+				return a.api.GitHubSignIn(ctx)
+			}, func(l *wire.GitHubLink, err error) tea.Msg {
+				url := ""
+				if l != nil {
+					url = l.URL
+				}
+				return openURLMsg{url: url, say: "Opened GitHub sign-in: " + url, err: err}
+			})
+		case 4:
+			a.flash("Edit with: barad git identity --name … --email …", false)
+		}
+	}
+	return nil
+}
+
+func (m *accountModal) View(a *app, w, h int) []string {
+	email := a.api.Email()
+	if email == "" {
+		email = "(signed in)"
+	}
+	line := Line{S("  Signed in as ", SMuted), S(email, SText.Bold(true)), S("  ·  barad "+a.opts.Version, SFaint)}
+	if a.updateVersion != "" {
+		line = append(line, S("  ("+a.updateVersion+" available — run `barad update`)", SWarn))
+	}
+	status := m.busy
+	if status == "" {
+		status = m.loading
+	}
+	return renderModal(a, "Account & Preferences", []Line{line}, status, m.rows(a), &m.nav, nil,
+		"Enter toggle/open · Esc close", w, h)
 }

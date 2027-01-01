@@ -11,7 +11,6 @@ import (
 	"github.com/barad-io/barad/internal/api"
 	"github.com/barad-io/barad/internal/prefs"
 	"github.com/barad-io/barad/internal/sessionutil"
-	"github.com/barad-io/barad/internal/tui"
 	"github.com/barad-io/barad/wire"
 )
 
@@ -128,7 +127,7 @@ var sessionsLog = command{
 						parts = append(parts, m.Text)
 					}
 				}
-				_, err := fmt.Fprintln(c.out, c.safeOut(strings.Join(parts, "\n\n")))
+				_, err := fmt.Fprintln(c.out, strings.Join(parts, "\n\n"))
 				return err
 			}
 			return c.json(msgs)
@@ -145,7 +144,7 @@ var sessionsLog = command{
 }
 
 // conversation reads a session's conversation: its newest page, or all of it.
-func (c *call) conversation(id string, all bool) ([]tui.Message, error) {
+func (c *call) conversation(id string, all bool) ([]sessionutil.PlainMessage, error) {
 	sync, err := c.api.Sync(c.ctx, id, true, 0, 0)
 	if err != nil {
 		return nil, err
@@ -159,17 +158,17 @@ func (c *call) conversation(id string, all bool) ([]tui.Message, error) {
 		sync.Turns = append(older.Turns, sync.Turns...)
 		sync.TranscriptBeforeCursor, sync.TranscriptHasOlder = older.BeforeCursor, older.HasOlder
 	}
-	return tui.Plain(sync), nil
+	return sessionutil.Plain(sync.Session, sync.Items, sync.Turns), nil
 }
 
 // lastReply is what the agent said after your last message: its replies,
 // and how the turn ended if not well.
-func lastReply(msgs []tui.Message) []tui.Message {
+func lastReply(msgs []sessionutil.PlainMessage) []sessionutil.PlainMessage {
 	i := len(msgs)
 	for i > 0 && msgs[i-1].From != "you" {
 		i--
 	}
-	var out []tui.Message
+	var out []sessionutil.PlainMessage
 	for _, m := range msgs[i:] {
 		if m.From != "compacted" {
 			out = append(out, m)
@@ -183,7 +182,7 @@ func lastReply(msgs []tui.Message) []tui.Message {
 
 // print writes messages as a conversation: who and when on a line, then
 // the text, indented.
-func (c *call) print(msgs []tui.Message) {
+func (c *call) print(msgs []sessionutil.PlainMessage) {
 	for i, m := range msgs {
 		if i > 0 {
 			fmt.Fprintln(c.out)
@@ -196,11 +195,7 @@ func (c *call) print(msgs []tui.Message) {
 			head += fmt.Sprintf("  ·  %s", count(m.Steps, "step"))
 		}
 		fmt.Fprintln(c.out, head)
-		text := m.Text
-		if _, tty := c.outTerminal(); tty {
-			text = tui.SanitizeTerminalText(text)
-		}
-		for _, line := range strings.Split(strings.TrimRight(text, "\n"), "\n") {
+		for _, line := range strings.Split(strings.TrimRight(m.Text, "\n"), "\n") {
 			fmt.Fprintln(c.out, "  "+line)
 		}
 	}
@@ -267,7 +262,7 @@ var send = command{
 // prints its reply. A turn that failed is an error.
 func (c *call) waitForReply(s wire.Session, before string) error {
 	if _, ok := c.outTerminal(); ok && !c.asJSON {
-		fmt.Fprintf(c.out, "Waiting for %s to reply… (Ctrl+C stops waiting; the agent carries on)\n\n", c.safeOut(sessionName(s)))
+		fmt.Fprintf(c.out, "Waiting for %s to reply… (Ctrl+C stops waiting; the agent carries on)\n\n", sessionName(s))
 	}
 	for {
 		select {

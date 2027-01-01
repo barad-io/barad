@@ -15,6 +15,7 @@ import (
 	"github.com/barad-io/barad/internal/api"
 	"github.com/barad-io/barad/internal/fakeapi"
 	"github.com/barad-io/barad/internal/prefs"
+	"github.com/barad-io/barad/internal/sessionutil"
 	"github.com/barad-io/barad/wire"
 )
 
@@ -22,20 +23,16 @@ func setupApp(t *testing.T, opts Options) (*app, *fakeapi.API) {
 	t.Helper()
 	f := fakeapi.New(0)
 	t.Cleanup(f.Srv.Close)
-	open := OpenURL
-	OpenURL = func(string) error { return nil }
-	t.Cleanup(func() { OpenURL = open })
+	open := sessionutil.OpenURL
+	sessionutil.OpenURL = func(string) error { return nil }
+	t.Cleanup(func() { sessionutil.OpenURL = open })
 	c := f.SignIn(t, t.TempDir())
 	a := newApp(c, opts)
 	a.w, a.h = 100, 32
 	// Drive initial commands synchronously.
 	runCmd(a, a.list())
-	if a.conv != nil && a.sb.isClearing() {
-		_, next := a.Update(scrollbackClearedMsg{id: a.conv.id, gen: a.sb.gen})
-		runCmd(a, next)
-	}
-	if a.sb.phase == sbShrinking {
-		_, next := a.Update(flushPendingMsg{gen: a.sb.gen})
+	for a.conv != nil && a.sb.phase != sbReady {
+		_, next := a.Update(sbSettleMsg{gen: a.sb.gen})
 		runCmd(a, next)
 	}
 	runCmd(a, a.loadAgents())
@@ -227,8 +224,8 @@ func TestOSC7501PerPaneStatusLifecycle(t *testing.T) {
 func TestSlashCommandsAndOverlays(t *testing.T) {
 	a, _ := setupApp(t, Options{})
 	// Default launch opens fuzzy session picker.
-	if _, ok := a.ov.(*pickerOverlay); !ok {
-		t.Fatalf("expected pickerOverlay on default launch, got %T", a.ov)
+	if _, ok := a.topModal().(*pickerOverlay); !ok {
+		t.Fatalf("expected pickerOverlay on default launch, got %T", a.topModal())
 	}
 	pickerView := ansi.Strip(a.View().Content)
 	if !strings.Contains(pickerView, "Fix the flaky checkout test") || !strings.Contains(pickerView, "+ New session") {
@@ -267,7 +264,7 @@ func TestSlashCommandsAndOverlays(t *testing.T) {
 		typeStr(a, slash)
 		_, cmd = a.Update(press("enter"))
 		runCmd(a, cmd)
-		if a.ov == nil {
+		if a.topModal() == nil {
 			t.Fatalf("%s did not open overlay", slash)
 		}
 		// Render at narrow Rex split width (34 cols) to verify zero panics & graceful truncation.
@@ -299,7 +296,7 @@ func TestAuthGateBannerAndQueuedPrompt(t *testing.T) {
 func TestPickerGroupsCtrlRReadToggleAndDefaultModelDisplay(t *testing.T) {
 	a, _ := setupApp(t, Options{})
 	// Inject a discovered model on agy ("gemini-4-neon") with DefaultModel="default".
-	a.agents = append(a.agents[:3], wire.AgentSpec{
+	a.agents.data = append(a.agents.data[:3], wire.AgentSpec{
 		ID: "agy", Label: "Antigravity", DefaultModel: "default",
 		Models: []wire.AgentModelSpec{
 			{ID: "default", Label: "CLI Default", SupportsReasoningEffort: true, Efforts: []wire.ReasoningEffort{"low", "high"}, DefaultEffort: "high"},
@@ -314,7 +311,7 @@ func TestPickerGroupsCtrlRReadToggleAndDefaultModelDisplay(t *testing.T) {
 	}
 
 	// 2. Pressing Space types a space into the filter box (does NOT toggle read/unread).
-	p := a.ov.(*pickerOverlay)
+	p := a.topModal().(*pickerOverlay)
 	rows := p.filtered(a)
 	p.sel = len(rows) - 1 // pick a RESTING session with a finished turn
 	target := rows[p.sel]
@@ -370,7 +367,7 @@ func TestPickerGroupsCtrlRReadToggleAndDefaultModelDisplay(t *testing.T) {
 	}
 
 	// 4. Default model displays actual resolved model name in parentheses.
-	a.ov = nil
+	a.closeModals()
 	a.toast = ""
 	a.conv = newConversation(wire.Session{
 		SessionID: "ses_agy", Name: "Agy test", Agent: "agy", RuntimeVersion: 2, Model: "default", ReasoningEffort: "high", MachineStatus: wire.MachineStatusHydrated,
@@ -399,13 +396,15 @@ func TestLoadingIndicators(t *testing.T) {
 
 	// 1. /new repo picker shows loading indicator while repos are fetching (NOT "No GitHub repositories connected").
 	_ = a.openNewSession("")
-	ns := a.ov.(*listOverlay)
-	if !a.reposLoading {
-		t.Fatal("expected openNewSession to start reposLoading")
+	ns := a.topModal().(*newSessionModal)
+	if !a.repos.loading {
+		t.Fatal("expected openNewSession to start repos.loading")
 	}
-	for _, it := range ns.items {
-		if it.label == "Repos" {
-			_ = it.run(a)
+	fields, _ := ns.rows(a)
+	for i, f := range fields {
+		if f == nsRepos {
+			ns.nav.sel = i
+			_ = ns.Update(a, press("enter"))
 			break
 		}
 	}
@@ -423,7 +422,7 @@ func TestLoadingIndicators(t *testing.T) {
 	if !strings.Contains(settingsView, "loading…") {
 		t.Fatalf("expected loading indicator in /settings while repos/env load:\n%s", settingsView)
 	}
-	a.openOverlay(a.newReposOverlay(a.conv.id))
+	a.openModal(&reposModal{sessionID: a.conv.id})
 	settingsRepoView := ansi.Strip(a.View().Content)
 	if !strings.Contains(settingsRepoView, "Loading GitHub repositories…") {
 		t.Fatalf("expected repo loading indicator in /settings -> Git repositories:\n%s", settingsRepoView)
@@ -440,24 +439,24 @@ func TestLoadingIndicators(t *testing.T) {
 	}
 
 	// 4. /model shows loading indicator when agents are still loading and when saving.
-	a.agents = nil
-	a.agentsLoading = true
+	a.agents.data = nil
+	a.agents.loading = true
 	_ = a.openModelOverlay()
 	modelLoadingView := ansi.Strip(a.View().Content)
 	if !strings.Contains(modelLoadingView, "Loading models…") {
 		t.Fatalf("expected /model loading indicator:\n%s", modelLoadingView)
 	}
-	a.agentsLoading = false
+	a.agents.loading = false
 	_ = a.openModelOverlay()
-	mo := a.ov.(*listOverlay)
-	mo.loading = "Saving model settings…"
+	mo := a.topModal().(*modelModal)
+	mo.busy = "Saving model settings…"
 	modelSavingView := ansi.Strip(a.View().Content)
 	if !strings.Contains(modelSavingView, "Saving model settings…") {
 		t.Fatalf("expected /model saving indicator:\n%s", modelSavingView)
 	}
 
 	// 5. Initial session sync shows "Loading conversation…" before first sync completes.
-	a.ov = nil
+	a.closeModals()
 	a.conv.initialized = false
 	syncView := ansi.Strip(a.View().Content)
 	if !strings.Contains(syncView, "Loading conversation…") {
@@ -493,7 +492,8 @@ func TestTranscriptPgUpPgDnNavigation(t *testing.T) {
 
 	// Press PgUp -> enters on-demand transcript pager (AltScreen=true, MouseModeNone).
 	_, _ = a.Update(press("pgup"))
-	if a.transcript == nil {
+	pager, ok := a.topModal().(*transcriptPager)
+	if !ok {
 		t.Fatal("expected PgUp to open transcript pager")
 	}
 	v := a.View()
@@ -510,21 +510,21 @@ func TestTranscriptPgUpPgDnNavigation(t *testing.T) {
 
 	// Scroll up to top with Home, then down to bottom with End.
 	_, _ = a.Update(press("home"))
-	if a.transcript.scroll != 0 {
-		t.Fatalf("expected Home to jump to top (0), got %d", a.transcript.scroll)
+	if pager.scroll != 0 {
+		t.Fatalf("expected Home to jump to top (0), got %d", pager.scroll)
 	}
 	_, _ = a.Update(press("down"))
-	if a.transcript.scroll != 1 {
-		t.Fatalf("expected Down to scroll to line 1, got %d", a.transcript.scroll)
+	if pager.scroll != 1 {
+		t.Fatalf("expected Down to scroll to line 1, got %d", pager.scroll)
 	}
 	_, _ = a.Update(press("end"))
-	if a.transcript.scroll == 0 {
+	if pager.scroll == 0 {
 		t.Fatal("expected End to scroll down to bottom of multi-page transcript")
 	}
 
 	// Pressing PgDn when already at the bottom exits cleanly back to primary buffer.
 	_, _ = a.Update(press("pgdown"))
-	if a.transcript != nil {
+	if a.topModal() != nil {
 		t.Fatal("expected PgDn at bottom to exit transcript pager")
 	}
 	if a.View().AltScreen {
@@ -536,11 +536,11 @@ func TestTranscriptPgUpPgDnNavigation(t *testing.T) {
 
 	// Re-open with PgUp and exit with Esc.
 	_, _ = a.Update(press("pgup"))
-	if a.transcript == nil {
+	if _, ok := a.topModal().(*transcriptPager); !ok {
 		t.Fatal("expected second PgUp to open transcript pager")
 	}
 	_, _ = a.Update(press("esc"))
-	if a.transcript != nil {
+	if a.topModal() != nil {
 		t.Fatal("expected Esc to exit transcript pager")
 	}
 }
@@ -553,8 +553,8 @@ func TestSessionSwitchClearsScrollback(t *testing.T) {
 	if a.sb.isClearing() {
 		t.Fatal("expected initial scrollback clear to have finished in setupApp")
 	}
-	// Switching to a different session must gate flushCommitted until ClearScreen
-	// flushes, then flush cleanly once scrollbackClearedMsg arrives.
+	// Switching to a different session must gate reconcileScrollback until ClearScreen
+	// flushes, then flush cleanly once sbSettleMsg arrives.
 	var other wire.Session
 	for _, s := range a.sessions {
 		if s.SessionID != a.conv.id {
@@ -572,21 +572,21 @@ func TestSessionSwitchClearsScrollback(t *testing.T) {
 	// Drive sync while clearing is still active -> header must wait.
 	runCmd(a, cmd)
 	if a.sb.headerPrinted {
-		t.Fatal("flushCommitted must wait until scrollbackClearedMsg arrives")
+		t.Fatal("reconcileScrollback must wait until sbSettleMsg arrives")
 	}
-	// Once scrollbackClearedMsg arrives, clearing finishes and header prints.
-	_, next := a.Update(scrollbackClearedMsg{id: other.SessionID, gen: a.sb.gen})
+	// Once sbSettleMsg arrives, clearing finishes and header prints.
+	_, next := a.Update(sbSettleMsg{gen: a.sb.gen})
 	if a.sb.isClearing() {
-		t.Fatal("expected scrollbackClearedMsg to finish clearing")
+		t.Fatal("expected sbSettleMsg to finish clearing")
 	}
 	if !a.sb.headerPrinted || next == nil {
-		t.Fatalf("expected flushCommitted to print new session header after clear (headerPrinted=%v, next=%v)", a.sb.headerPrinted, next != nil)
+		t.Fatalf("expected reconcileScrollback to print new session header after clear (headerPrinted=%v, next=%v)", a.sb.headerPrinted, next != nil)
 	}
 
 	// Re-selecting the ALREADY-attached session in the picker must NOT reset
 	// headerPrinted/committed or duplicate scrollback.
-	if len(a.sb.pending) > 0 {
-		_, _ = a.Update(flushPendingMsg{gen: a.sb.gen})
+	if a.sb.phase != sbReady {
+		_, _ = a.Update(sbSettleMsg{gen: a.sb.gen})
 	}
 	prevCommitted := len(a.sb.committed)
 	a.comp.Insert("keep my draft")
@@ -842,6 +842,8 @@ func TestCtrlDQuitsAndCtrlCDoesNotQuit(t *testing.T) {
 
 func TestDeferredFlushAfterTallLiveView(t *testing.T) {
 	a, _ := setupApp(t, Options{SessionQuery: "checkout"})
+	_ = a.View()
+	idleChromeLines := a.sb.lastViewLines
 	// Simulate a tall streaming turn currently rendered in the live primary View().
 	now := time.Now()
 	a.conv.session.CurrentTurnID = "t_live"
@@ -855,12 +857,12 @@ func TestDeferredFlushAfterTallLiveView(t *testing.T) {
 		TranscriptNextCursor: 91,
 	})
 	_ = a.View()
-	if a.sb.lastViewLines <= a.sb.lastChromeLines {
-		t.Fatalf("expected tall live view (>chrome %d lines), got %d", a.sb.lastChromeLines, a.sb.lastViewLines)
+	if a.sb.lastViewLines <= idleChromeLines {
+		t.Fatalf("expected tall live view (>chrome %d lines), got %d", idleChromeLines, a.sb.lastViewLines)
 	}
 
-	// Turn finishes: flushCommitted must defer Println into sb.pending so
-	// View() shrinks to idle chrome before insertAbove runs (preventing blank rows below status bar).
+	// Turn finishes: reconcileScrollback must enter sbShrinking without marking
+	// the turn committed yet, so View() shrinks to 1 line before raw CRLF writes.
 	a.conv.session.CurrentTurnID = ""
 	a.conv.applySync(&api.Sync{
 		Session: a.conv.session,
@@ -870,23 +872,23 @@ func TestDeferredFlushAfterTallLiveView(t *testing.T) {
 		},
 		TranscriptNextCursor: 91,
 	})
-	_ = a.flushCommitted()
-	if len(a.sb.pending) == 0 || a.sb.phase != sbShrinking {
-		t.Fatalf("expected settled turn to stage lines in sb.pending and enter sbShrinking (pending=%d phase=%v)", len(a.sb.pending), a.sb.phase)
+	_ = a.reconcileScrollback()
+	if a.sb.committed["turn:t_live"] || a.sb.phase != sbShrinking {
+		t.Fatalf("expected settled turn to defer commit and enter sbShrinking (committed=%v phase=%v)", a.sb.committed["turn:t_live"], a.sb.phase)
 	}
 	// While sbShrinking, View() collapses to a single-line status footer so
 	// Bubble Tea parks the relative cursor at y == 0 without flashing a blank void.
 	if got := a.View().Content; got == "" || strings.Contains(got, "\n") {
 		t.Fatalf("expected single-line footer View() during sbShrinking, got %q", got)
 	}
-	// flushPendingMsg drains sb.pending with raw CRLF (no CSI IL) and restores normal View().
-	_, drainCmd := a.Update(flushPendingMsg{gen: a.sb.gen})
-	if len(a.sb.pending) != 0 || drainCmd == nil || a.sb.phase != sbReady {
-		t.Fatalf("expected flushPendingMsg to drain sb.pending and return to sbReady (rem=%d, cmd=%v, phase=%v)", len(a.sb.pending), drainCmd != nil, a.sb.phase)
+	// sbSettleMsg commits and writes with raw CRLF (no CSI IL) and restores normal View().
+	_, drainCmd := a.Update(sbSettleMsg{gen: a.sb.gen})
+	if !a.sb.committed["turn:t_live"] || drainCmd == nil || a.sb.phase != sbReady {
+		t.Fatalf("expected sbSettleMsg to commit turn and return to sbReady (committed=%v, cmd=%v, phase=%v)", a.sb.committed["turn:t_live"], drainCmd != nil, a.sb.phase)
 	}
 	_ = a.View()
-	if a.sb.lastViewLines != a.sb.lastChromeLines {
-		t.Fatalf("expected idle View() == chrome (%d lines) after drain, got %d", a.sb.lastChromeLines, a.sb.lastViewLines)
+	if a.sb.lastViewLines != idleChromeLines {
+		t.Fatalf("expected idle View() == chrome (%d lines) after drain, got %d", idleChromeLines, a.sb.lastViewLines)
 	}
 }
 
@@ -912,14 +914,14 @@ func TestFreshLaunchAtomicFlushAndResetNoDoubleClear(t *testing.T) {
 	}
 	// Running initial sync flushes immediately without entering sbShrinking and clears needsClear.
 	runCmd(a, attachCmd)
-	if a.sb.phase != sbReady || len(a.sb.pending) != 0 || a.sb.needsClear || !a.sb.headerPrinted {
-		t.Fatalf("expected immediate atomic flush on fresh launch (phase=%v pending=%d needsClear=%v header=%v)",
-			a.sb.phase, len(a.sb.pending), a.sb.needsClear, a.sb.headerPrinted)
+	if a.sb.phase != sbReady || a.sb.needsClear || !a.sb.headerPrinted {
+		t.Fatalf("expected immediate atomic flush on fresh launch (phase=%v needsClear=%v header=%v)",
+			a.sb.phase, a.sb.needsClear, a.sb.headerPrinted)
 	}
 
 	// 2. Subsequent reset (e.g. Ctrl+T / resize reflow) clears once in scheduleReset and
 	// does NOT leave needsClear=true (avoiding a duplicate CSI 2J/3J on re-flush).
-	if cmd := a.sb.scheduleReset(a.conv.id, false); cmd == nil {
+	if cmd := a.sb.scheduleReset(false); cmd == nil {
 		t.Fatal("expected scheduleReset cmd")
 	}
 	if !a.sb.isClearing() || a.sb.needsClear {
@@ -929,9 +931,9 @@ func TestFreshLaunchAtomicFlushAndResetNoDoubleClear(t *testing.T) {
 	if got := ansi.Strip(a.View().Content); got == "" || strings.Contains(got, "\n") || strings.Contains(got, "Loading conversation") {
 		t.Fatalf("expected 1-line footer during in-place sbClearing, got %q", got)
 	}
-	_, flushCmd := a.Update(scrollbackClearedMsg{id: a.conv.id, gen: a.sb.gen})
+	_, flushCmd := a.Update(sbSettleMsg{gen: a.sb.gen})
 	if flushCmd == nil || a.sb.phase != sbReady || a.sb.needsClear {
-		t.Fatalf("expected immediate re-flush after scrollbackClearedMsg (cmd=%v phase=%v needsClear=%v)",
+		t.Fatalf("expected immediate re-flush after sbSettleMsg (cmd=%v phase=%v needsClear=%v)",
 			flushCmd != nil, a.sb.phase, a.sb.needsClear)
 	}
 
@@ -966,13 +968,16 @@ func TestActiveTurnCollapsesParallelToolsAndCommitsOnce(t *testing.T) {
 	if !strings.Contains(v1, "+3 more running") {
 		t.Fatalf("expected 4 parallel tools to render in 1 compact line with '+3 more running':\n%s", v1)
 	}
-	// While turn is active, flushCommitted commits user:100 but keeps turn:t_burst live.
-	_ = a.flushCommitted()
+	// While turn is active, reconcileScrollback commits user:100 (after shrink if needed) but keeps turn:t_burst live.
+	_ = a.reconcileScrollback()
+	if a.sb.phase == sbShrinking {
+		_, _ = a.Update(sbSettleMsg{gen: a.sb.gen})
+	}
 	if !a.sb.committed["user:100"] || a.sb.committed["turn:t_burst"] {
 		t.Fatalf("expected user:100 committed and turn:t_burst live, got committed=%v", a.sb.committed)
 	}
 
-	// 2. Turn finishes -> flushCommitted commits turn:t_burst cleanly once.
+	// 2. Turn finishes -> reconcileScrollback commits turn:t_burst cleanly once.
 	a.conv.session.CurrentTurnID = ""
 	a.conv.applySync(&api.Sync{
 		Session: a.conv.session,
@@ -986,7 +991,10 @@ func TestActiveTurnCollapsesParallelToolsAndCommitsOnce(t *testing.T) {
 		},
 		TranscriptNextCursor: 109,
 	})
-	_ = a.flushCommitted()
+	_ = a.reconcileScrollback()
+	if a.sb.phase == sbShrinking {
+		_, _ = a.Update(sbSettleMsg{gen: a.sb.gen})
+	}
 	if !a.sb.committed["turn:t_burst"] {
 		t.Fatalf("expected turn:t_burst committed after completion, got %v", a.sb.committed)
 	}
@@ -1153,7 +1161,7 @@ func TestComposerDraftsAreSessionSpecificAndPersist(t *testing.T) {
 	picker := &pickerOverlay{}
 	var pickerText strings.Builder
 	for _, l := range picker.View(a, 100, 20) {
-		pickerText.WriteString(ansi.Strip(l.Paint(nil, 0)))
+		pickerText.WriteString(ansi.Strip(l))
 		pickerText.WriteByte('\n')
 	}
 	if !strings.Contains(pickerText.String(), "draft") {
@@ -1226,9 +1234,6 @@ func TestComposerDraftsAreSessionSpecificAndPersist(t *testing.T) {
 
 func TestUserPromptBeforeTurnStartsNeverSwallowsActiveTurn(t *testing.T) {
 	a, _ := setupApp(t, Options{SessionQuery: "ses_checkout"})
-	if len(a.sb.pending) > 0 {
-		_, _ = a.Update(flushPendingMsg{gen: a.sb.gen})
-	}
 	now := time.Now()
 
 	// 1. User prompt arrives in /sync BEFORE session.CurrentTurnID is set.
@@ -1242,12 +1247,12 @@ func TestUserPromptBeforeTurnStartsNeverSwallowsActiveTurn(t *testing.T) {
 		},
 		TranscriptNextCursor: 500,
 	})
-	_ = a.flushCommitted()
+	_ = a.reconcileScrollback()
+	if a.sb.phase == sbShrinking {
+		_, _ = a.Update(sbSettleMsg{gen: a.sb.gen})
+	}
 	if !a.sb.committed["user:500"] {
 		t.Fatalf("expected immutable user prompt user:500 to commit cleanly, got %v", a.sb.committed)
-	}
-	if a.sb.phase == sbShrinking {
-		_, _ = a.Update(flushPendingMsg{gen: a.sb.gen})
 	}
 
 	// 2. Turn starts and streams reasoning + tool calls: because turns have their
@@ -1262,7 +1267,7 @@ func TestUserPromptBeforeTurnStartsNeverSwallowsActiveTurn(t *testing.T) {
 		},
 		TranscriptNextCursor: 502,
 	})
-	_ = a.flushCommitted()
+	_ = a.reconcileScrollback()
 	if a.sb.committed["turn:turn_web_links"] {
 		t.Fatal("active turn must not commit while still running")
 	}
@@ -1282,7 +1287,7 @@ func TestUserPromptBeforeTurnStartsNeverSwallowsActiveTurn(t *testing.T) {
 		},
 		TranscriptNextCursor: 503,
 	})
-	_ = a.flushCommitted()
+	_ = a.reconcileScrollback()
 	if a.sb.committed["user:503"] {
 		t.Fatal("subsequent user item must wait in View() until prior moving turn commits so order stays chronological")
 	}
@@ -1298,7 +1303,10 @@ func TestUserPromptBeforeTurnStartsNeverSwallowsActiveTurn(t *testing.T) {
 		},
 		TranscriptNextCursor: 505,
 	})
-	_ = a.flushCommitted()
+	_ = a.reconcileScrollback()
+	if a.sb.phase == sbShrinking {
+		_, _ = a.Update(sbSettleMsg{gen: a.sb.gen})
+	}
 	if !a.sb.committed["turn:turn_web_links"] || !a.sb.committed["user:503"] {
 		t.Fatalf("expected turn:turn_web_links and user:503 committed in order, got %v", a.sb.committed)
 	}
@@ -1306,9 +1314,6 @@ func TestUserPromptBeforeTurnStartsNeverSwallowsActiveTurn(t *testing.T) {
 
 func TestAutonomousTurnRendersLiveAfterCompletedExchange(t *testing.T) {
 	a, _ := setupApp(t, Options{SessionQuery: "ses_checkout"})
-	if len(a.sb.pending) > 0 {
-		_, _ = a.Update(flushPendingMsg{gen: a.sb.gen})
-	}
 	now := time.Now()
 
 	// Autonomous turn starts with no new ItemKindUser after prior turn completed.
@@ -1321,7 +1326,7 @@ func TestAutonomousTurnRendersLiveAfterCompletedExchange(t *testing.T) {
 		},
 		TranscriptNextCursor: 600,
 	})
-	_ = a.flushCommitted()
+	_ = a.reconcileScrollback()
 	if a.sb.committed["turn:turn_auto"] {
 		t.Fatal("active autonomous turn must remain live in View()")
 	}
@@ -1333,9 +1338,6 @@ func TestAutonomousTurnRendersLiveAfterCompletedExchange(t *testing.T) {
 
 func TestDuplexBackgroundTasksSteeringAutonomousAndRegate(t *testing.T) {
 	a, _ := setupApp(t, Options{SessionQuery: "ses_checkout"})
-	if len(a.sb.pending) > 0 {
-		_, _ = a.Update(flushPendingMsg{gen: a.sb.gen})
-	}
 	now := time.Now()
 
 	// 1. Background tasks running with no foreground turn: live banner with labels,
@@ -1475,9 +1477,6 @@ func TestDuplexBackgroundTasksSteeringAutonomousAndRegate(t *testing.T) {
 
 func TestSteeredTurnPreservesChronologicalUserAndAssistantOrder(t *testing.T) {
 	a, _ := setupApp(t, Options{SessionQuery: "ses_checkout"})
-	if len(a.sb.pending) > 0 {
-		_, _ = a.Update(flushPendingMsg{gen: a.sb.gen})
-	}
 	now := time.Now()
 	sess := a.conv.session
 	sess.CurrentTurnID = "t_steer"
@@ -1497,13 +1496,13 @@ func TestSteeredTurnPreservesChronologicalUserAndAssistantOrder(t *testing.T) {
 		},
 		TranscriptNextCursor: 904,
 	})
-	_ = a.flushCommitted()
+	_ = a.reconcileScrollback()
+	if a.sb.phase == sbShrinking {
+		_, _ = a.Update(sbSettleMsg{gen: a.sb.gen})
+	}
 	// Initial prompt commits immediately, while pre-steer segment, steers, and post-steer segment stay live in order.
 	if !a.sb.committed["user:900"] {
 		t.Fatal("expected initial user prompt user:900 to commit")
-	}
-	if a.sb.phase == sbShrinking {
-		_, _ = a.Update(flushPendingMsg{gen: a.sb.gen})
 	}
 	if a.sb.committed["turn:t_steer"] || a.sb.committed["user:902"] || a.sb.committed["user:903"] || a.sb.committed["turn:t_steer:904"] {
 		t.Fatalf("expected active steered turn segments to wait until settled, committed=%v", a.sb.committed)
@@ -1580,11 +1579,11 @@ func TestSteeredTurnPreservesChronologicalUserAndAssistantOrder(t *testing.T) {
 
 func TestPickerHighlightsFullRowIncludingRightMeta(t *testing.T) {
 	a, _ := setupApp(t, Options{})
-	p, ok := a.ov.(*pickerOverlay)
+	p, ok := a.topModal().(*pickerOverlay)
 	if !ok {
-		t.Fatalf("expected pickerOverlay, got %T", a.ov)
+		t.Fatalf("expected pickerOverlay, got %T", a.topModal())
 	}
-	lines := p.View(a, 140, 20)
+	lines := p.bodyLines(a, 140, 20)
 	var selectedRow, unselectedRow Line
 	for _, l := range lines {
 		plain := ansi.Strip(l.Paint(nil, 0))
@@ -1664,7 +1663,7 @@ func TestPickerOrderingStabilityAndSelectionAnchor(t *testing.T) {
 	// 1. UpdatedAt bumps never reorder sessions; equal timestamps break ties deterministically.
 	a.sessions = []wire.Session{sTieB, sOld, sTieA, sNew}
 	p := &pickerOverlay{}
-	a.ov = p
+	a.openModal(p)
 	rows := p.filtered(a)
 	got := []string{rows[0].SessionID, rows[1].SessionID, rows[2].SessionID, rows[3].SessionID}
 	want := []string{"ses_newer", "ses_older", "ses_tie_a", "ses_tie_b"}
@@ -1681,7 +1680,7 @@ func TestPickerOrderingStabilityAndSelectionAnchor(t *testing.T) {
 
 	// 2. Cursor stays anchored to the same session when another session jumps to a higher group above it.
 	_ = p.View(a, 120, 20)
-	_ = p.Key(a, tea.KeyPressMsg{Code: tea.KeyDown}) // move highlight from ses_newer -> ses_older
+	_ = p.Update(a, tea.KeyPressMsg{Code: tea.KeyDown}) // move highlight from ses_newer -> ses_older
 	if p.selID != "ses_older" {
 		t.Fatalf("expected selID=ses_older after down key, got %q (sel=%d)", p.selID, p.sel)
 	}
@@ -1702,9 +1701,6 @@ func TestPickerOrderingStabilityAndSelectionAnchor(t *testing.T) {
 
 func TestComposerErgonomicsHistoryEditorDeepAtAndPopQueue(t *testing.T) {
 	a, fake := setupApp(t, Options{SessionQuery: "ses_checkout"})
-	if len(a.sb.pending) > 0 {
-		_, _ = a.Update(flushPendingMsg{gen: a.sb.gen})
-	}
 	now := time.Now()
 
 	// 1. Prompt history (Up/Down) recalls previous session prompts and restores unsent draft.
@@ -1834,9 +1830,6 @@ func TestComposerErgonomicsHistoryEditorDeepAtAndPopQueue(t *testing.T) {
 
 func TestCycleWorkRedrawsAlreadyCommittedSession(t *testing.T) {
 	a, _ := setupApp(t, Options{SessionQuery: "ses_checkout"})
-	if len(a.sb.pending) > 0 {
-		_, _ = a.Update(flushPendingMsg{gen: a.sb.gen})
-	}
 	if !a.sb.headerPrinted || len(a.sb.committed) == 0 {
 		t.Fatalf("expected session already drawn before Ctrl+T (header=%v, committed=%d)", a.sb.headerPrinted, len(a.sb.committed))
 	}
@@ -1853,10 +1846,10 @@ func TestCycleWorkRedrawsAlreadyCommittedSession(t *testing.T) {
 	if a.sb.headerPrinted || len(a.sb.committed) != 0 {
 		t.Fatalf("expected Ctrl+T to reset committed state before redraw (header=%v, committed=%d)", a.sb.headerPrinted, len(a.sb.committed))
 	}
-	// Once scrollbackClearedMsg lands, flushCommitted re-draws all settled blocks immediately.
-	_, flushCmd := a.Update(scrollbackClearedMsg{id: a.conv.id, gen: a.sb.gen})
+	// Once sbSettleMsg lands, reconcileScrollback re-draws all settled blocks immediately.
+	_, flushCmd := a.Update(sbSettleMsg{gen: a.sb.gen})
 	if !a.sb.headerPrinted || len(a.sb.committed) == 0 || flushCmd == nil {
-		t.Fatalf("expected session to re-draw after scrollbackClearedMsg (header=%v, committed=%d, cmd=%v)", a.sb.headerPrinted, len(a.sb.committed), flushCmd != nil)
+		t.Fatalf("expected session to re-draw after sbSettleMsg (header=%v, committed=%d, cmd=%v)", a.sb.headerPrinted, len(a.sb.committed), flushCmd != nil)
 	}
 
 	// 2. Toggling tool verbosity inside /account (alt screen) defers redraw until exiting alt screen.
@@ -1865,16 +1858,16 @@ func TestCycleWorkRedrawsAlreadyCommittedSession(t *testing.T) {
 	if !a.sb.clearAfterAlt {
 		t.Fatal("expected cycleWork inside alt-screen overlay to set clearAfterAlt=true")
 	}
-	// Closing overlay exits alt screen -> altExitedMsg triggers clear -> scrollbackClearedMsg re-draws.
+	// Closing overlay exits alt screen -> sbSettleMsg triggers clear -> sbSettleMsg re-draws.
 	_, exitCmd := a.Update(press("esc"))
 	if exitCmd == nil || a.sb.phase != sbExitingAlt {
 		t.Fatalf("expected closing overlay to enter sbExitingAlt (phase=%v, cmd=%v)", a.sb.phase, exitCmd != nil)
 	}
-	_, clearCmd := a.Update(altExitedMsg{gen: a.sb.gen, sessionID: a.conv.id, clearScrollback: true})
+	_, clearCmd := a.Update(sbSettleMsg{gen: a.sb.gen})
 	if clearCmd == nil || !a.sb.isClearing() {
-		t.Fatalf("expected altExitedMsg to trigger scrollback clear (phase=%v, cmd=%v)", a.sb.phase, clearCmd != nil)
+		t.Fatalf("expected sbSettleMsg after alt exit to trigger scrollback clear (phase=%v, cmd=%v)", a.sb.phase, clearCmd != nil)
 	}
-	_, redrawCmd := a.Update(scrollbackClearedMsg{id: a.conv.id, gen: a.sb.gen})
+	_, redrawCmd := a.Update(sbSettleMsg{gen: a.sb.gen})
 	if !a.sb.headerPrinted || len(a.sb.committed) == 0 || redrawCmd == nil {
 		t.Fatalf("expected primary scrollback redraw after closing /account (header=%v, committed=%d, cmd=%v)", a.sb.headerPrinted, len(a.sb.committed), redrawCmd != nil)
 	}
@@ -1903,11 +1896,11 @@ func TestAdaptiveTickZeroStaleContent(t *testing.T) {
 	a.tickInterval = idleTickEvery
 
 	// 2. Open picker -> slow 5s tick so relative ago() timestamps stay fresh.
-	a.ov = &pickerOverlay{}
+	a.openModal(&pickerOverlay{})
 	if got := a.desiredTickInterval(); got != slowTickEvery {
 		t.Fatalf("expected slowTickEvery (%v) with open picker, got %v", slowTickEvery, got)
 	}
-	a.ov = nil
+	a.closeModals()
 
 	// 3. Another active session -> slow 5s tick for fallback list refresh.
 	a.sessions = append(a.sessions, wire.Session{SessionID: "ses_other", CurrentTurnID: "turn_other", MachineStatus: wire.MachineStatusHydrated})
@@ -1961,19 +1954,17 @@ func TestCodexWebSearchAndFullFSFilesOverlay(t *testing.T) {
 	}
 
 	// 2. Full-FS /files overlay shows "../" at /workspace (leading to "/") and hides it at "/".
-	fake := fakeapi.New(0)
-	defer fake.Srv.Close()
-	c := fake.SignIn(t, t.TempDir())
-	a := newApp(c, Options{})
-	ovWS := &listOverlay{kind: ovFiles}
-	a.populateFilesOverlay(ovWS, "ses_checkout", "/workspace", []wire.FileEntry{{Name: "notes.txt", Type: "file", Size: 18}})
-	if len(ovWS.items) < 2 || ovWS.items[0].label != "../" || ovWS.items[0].value != "/" {
-		t.Fatalf("expected ../ -> / at /workspace, got %+v", ovWS.items)
+	ovWS := &filesModal{sessionID: "ses_checkout"}
+	ovWS.populate("/workspace", []wire.FileEntry{{Name: "notes.txt", Type: "file", Size: 18}})
+	wsRows := ovWS.rows()
+	if len(wsRows) < 2 || wsRows[0].label != "../" || wsRows[0].value != "/" {
+		t.Fatalf("expected ../ -> / at /workspace, got %+v", wsRows)
 	}
-	ovRoot := &listOverlay{kind: ovFiles}
-	a.populateFilesOverlay(ovRoot, "ses_checkout", "/", []wire.FileEntry{{Name: "workspace", Type: "directory"}})
-	if len(ovRoot.items) != 1 || ovRoot.items[0].label == "../" {
-		t.Fatalf("expected no ../ at /, got %+v", ovRoot.items)
+	ovRoot := &filesModal{sessionID: "ses_checkout"}
+	ovRoot.populate("/", []wire.FileEntry{{Name: "workspace", Type: "directory"}})
+	rootRows := ovRoot.rows()
+	if len(rootRows) != 1 || rootRows[0].label == "../" {
+		t.Fatalf("expected no ../ at /, got %+v", rootRows)
 	}
 }
 
@@ -2035,8 +2026,9 @@ func TestScrollbackAutoBackfillAndPagerSync(t *testing.T) {
 		t.Fatalf("expected openTranscriptPager on short transcript to trigger loadOlder (cmd=%v loading=%v)", openCmd != nil, a.conv.loadingOlder)
 	}
 	a.conv.loadingOlder = false
-	a.transcript.scroll = 0
-	upCmd := a.transcript.Key(a, tea.KeyPressMsg{Code: tea.KeyUp})
+	pager := a.topModal().(*transcriptPager)
+	pager.scroll = 0
+	upCmd := pager.Update(a, tea.KeyPressMsg{Code: tea.KeyUp})
 	if upCmd == nil || !a.conv.loadingOlder {
 		t.Fatalf("expected Up at top of pager to trigger loadOlder (cmd=%v loading=%v)", upCmd != nil, a.conv.loadingOlder)
 	}

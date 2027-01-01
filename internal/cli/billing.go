@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/barad-io/barad/internal/sessionutil"
-	"github.com/barad-io/barad/internal/tui"
 	"github.com/barad-io/barad/wire"
 )
 
@@ -34,7 +33,7 @@ var billingStatus = command{
 		}
 		fmt.Fprintf(c.out, "Credits     %s left\nWorkspaces  %s an hour while awake; asleep they are free\nTerms       %s, %s\n            %s\n",
 			sessionutil.Money(b.BalanceUSDNanos), sessionutil.Money(b.WorkspaceRateUSDNanosPerHour),
-			tui.SanitizeTerminalText(b.TermsVersion), terms, tui.SanitizeTerminalText(b.TermsURL))
+			b.TermsVersion, terms, b.TermsURL)
 		return nil
 	},
 }

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/barad-io/barad/internal/api"
+	"github.com/barad-io/barad/internal/sessionutil"
 	"github.com/barad-io/barad/wire"
 )
 
@@ -645,7 +646,7 @@ func readPayload(it wire.TranscriptItem) readItem {
 		}
 		r.text, r.media = p.Text, p.Media
 	case wire.ItemKindReasoning:
-		r.text = reasoningSummary(it.Payload)
+		r.text = sessionutil.ReasoningSummary(it.Payload)
 	case wire.ItemKindToolCall:
 		var p struct {
 			Kind                   string          `json:"kind"`
@@ -695,9 +696,9 @@ func readPayload(it wire.TranscriptItem) readItem {
 	case wire.ItemKindToolResult:
 		r.res = readResult(&it)
 	case wire.ItemKindAssistant:
-		r.text = payloadText(it.Payload)
+		r.text = sessionutil.PayloadText(it.Payload)
 	case wire.ItemKindProviderOutput:
-		r.text = providerMessageText(it.Payload)
+		r.text = sessionutil.ProviderMessageText(it.Payload)
 	case wire.ItemKindContextCompaction:
 		var p struct {
 			Status string `json:"status"`
@@ -709,133 +710,6 @@ func readPayload(it wire.TranscriptItem) readItem {
 		}
 	}
 	return r
-}
-
-func payloadText(raw json.RawMessage) string {
-	var s string
-	if json.Unmarshal(raw, &s) == nil {
-		return s
-	}
-	var p struct {
-		Text string `json:"text"`
-	}
-	_ = json.Unmarshal(raw, &p)
-	return p.Text
-}
-
-func providerMessageText(raw json.RawMessage) string {
-	var p struct {
-		Type          string `json:"type"`
-		ClaudeContent *struct {
-			Type      string `json:"type"`
-			Text      string `json:"text"`
-			Citations []struct {
-				URL, Title string
-			} `json:"citations"`
-		} `json:"claude_content"`
-		Content []struct {
-			Type        string `json:"type"`
-			Text        string `json:"text"`
-			Refusal     string `json:"refusal"`
-			Annotations []struct {
-				URL, Title string
-			} `json:"annotations"`
-		} `json:"content"`
-	}
-	if json.Unmarshal(raw, &p) != nil {
-		return ""
-	}
-	type source struct{ title, url string }
-	var text string
-	var sources []source
-	switch {
-	case p.Type == "claude_content" && p.ClaudeContent != nil:
-		if p.ClaudeContent.Type != "text" {
-			return ""
-		}
-		text = p.ClaudeContent.Text
-		for _, c := range p.ClaudeContent.Citations {
-			sources = append(sources, source{c.Title, c.URL})
-		}
-	case p.Type == "message":
-		for _, part := range p.Content {
-			switch part.Type {
-			case "output_text":
-				text += part.Text
-			case "refusal":
-				text += part.Refusal
-			}
-			for _, a := range part.Annotations {
-				sources = append(sources, source{a.Title, a.URL})
-			}
-		}
-	default:
-		return ""
-	}
-	seen := map[string]bool{}
-	var lines []string
-	for _, s := range sources {
-		if s.url == "" || seen[s.url] {
-			continue
-		}
-		seen[s.url] = true
-		title := strings.TrimSpace(s.title)
-		if title == "" {
-			title = "Source"
-		}
-		lines = append(lines, fmt.Sprintf("- %s: %s", title, s.url))
-	}
-	if len(lines) > 0 {
-		text += "\n\nSources:\n" + strings.Join(lines, "\n")
-	}
-	return text
-}
-
-func reasoningSummary(raw json.RawMessage) string {
-	var p struct {
-		Type          string `json:"type"`
-		Text          string `json:"text"`
-		ClaudeContent *struct {
-			Type     string `json:"type"`
-			Thinking string `json:"thinking"`
-		} `json:"claude_content"`
-		Summary json.RawMessage `json:"summary"`
-	}
-	if json.Unmarshal(raw, &p) != nil {
-		return ""
-	}
-	if p.Type == "claude_content" {
-		if p.ClaudeContent != nil && p.ClaudeContent.Type == "thinking" {
-			return p.ClaudeContent.Thinking
-		}
-		return ""
-	}
-	var s string
-	if json.Unmarshal(p.Summary, &s) == nil && s != "" {
-		return s
-	}
-	if p.Text != "" {
-		return p.Text
-	}
-	var parts []json.RawMessage
-	if json.Unmarshal(p.Summary, &parts) != nil {
-		return ""
-	}
-	var texts []string
-	for _, part := range parts {
-		var t string
-		if json.Unmarshal(part, &t) == nil && t != "" {
-			texts = append(texts, t)
-			continue
-		}
-		var o struct {
-			Text string `json:"text"`
-		}
-		if json.Unmarshal(part, &o) == nil && o.Text != "" {
-			texts = append(texts, o.Text)
-		}
-	}
-	return strings.Join(texts, "\n\n")
 }
 
 // ---------------------------------------------------------------- tool results

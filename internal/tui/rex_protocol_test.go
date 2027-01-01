@@ -140,8 +140,11 @@ func TestOSC7577ResumeProtocolSingleSession(t *testing.T) {
 }
 
 func TestRexChromeSyncAndSanitize(t *testing.T) {
-	if got := sanitizeRexLabel("  hello\t\n\x1bworld  "); got != "hello world" {
+	if got := sanitizeRexLabel("  hello\t\n\x1b[31mworld\x1b[0m  "); got != "hello world" {
 		t.Fatalf("sanitizeRexLabel = %q, want %q", got, "hello world")
+	}
+	if got := sanitizeRexLabel("ok\x1b]52;c;cHduZWQ=\x07title"); got != "oktitle" {
+		t.Fatalf("sanitizeRexLabel(OSC52) = %q, want %q", got, "oktitle")
 	}
 	if got := sanitizeRexLabel("   \n\t "); got != "barad" {
 		t.Fatalf("empty sanitizeRexLabel = %q, want barad", got)
@@ -221,8 +224,8 @@ func TestSingleSessionModeBehavior(t *testing.T) {
 	}
 
 	// Ctrl+P is a no-op in single-session mode.
-	if cmd := a.handleKey(press("ctrl+p")); cmd != nil || a.ov != nil {
-		t.Fatalf("expected ctrl+p no-op in single-session mode, ov=%T", a.ov)
+	if cmd := a.handleKey(press("ctrl+p")); cmd != nil || a.topModal() != nil {
+		t.Fatalf("expected ctrl+p no-op in single-session mode, modal=%T", a.topModal())
 	}
 
 	// Slash autocomplete hides /sessions and /new.
@@ -233,11 +236,11 @@ func TestSingleSessionModeBehavior(t *testing.T) {
 	}
 
 	// Explicitly running /sessions or /new shows toast and does not open overlays.
-	if _, ok := a.runSlash("/sessions"); !ok || a.ov != nil || !strings.Contains(a.toast, "Single-session") {
-		t.Fatalf("expected /sessions rejection toast, ov=%T toast=%q", a.ov, a.toast)
+	if _, ok := a.runSlash("/sessions"); !ok || a.topModal() != nil || !strings.Contains(a.toast, "Single-session") {
+		t.Fatalf("expected /sessions rejection toast, modal=%T toast=%q", a.topModal(), a.toast)
 	}
-	if _, ok := a.runSlash("/new"); !ok || a.ov != nil || !strings.Contains(a.toast, "Single-session") {
-		t.Fatalf("expected /new rejection toast, ov=%T toast=%q", a.ov, a.toast)
+	if _, ok := a.runSlash("/new"); !ok || a.topModal() != nil || !strings.Contains(a.toast, "Single-session") {
+		t.Fatalf("expected /new rejection toast, modal=%T toast=%q", a.topModal(), a.toast)
 	}
 
 	// Composer placeholder omits Ctrl+P sessions.
@@ -261,19 +264,19 @@ func TestSingleSessionModeBehavior(t *testing.T) {
 		t.Fatalf("expected nil otherSessionsBadge in single-session mode, got %d segs", len(badge))
 	}
 
-	// Session rename via doneMsg triggers rexChrome sync.
+	// Session rename via sessionMutatedMsg triggers rexChrome sync.
 	updated := a.conv.session
 	updated.Name = "Checkout v2"
-	_, cmd := a.Update(doneMsg{session: &updated})
+	_, cmd := a.Update(sessionMutatedMsg{session: &updated})
 	runTeaCmd(cmd)
 	if len(renamed) != 1 || renamed[0] != "Checkout v2" {
 		t.Fatalf("renamed = %v, want [Checkout v2]", renamed)
 	}
 
-	// Archiving/deleting (doneMsg{detachSessionID: ...}) exits cleanly without opening pickerOverlay.
-	_, detachCmd := a.Update(doneMsg{detachSessionID: a.conv.id})
-	if a.ov != nil {
-		t.Fatalf("expected no pickerOverlay on single-session detach, got %T", a.ov)
+	// Deleting (sessionDeletedMsg) exits cleanly without opening pickerOverlay.
+	_, detachCmd := a.Update(sessionDeletedMsg{sessionID: a.conv.id})
+	if a.topModal() != nil {
+		t.Fatalf("expected no pickerOverlay on single-session detach, got %T", a.topModal())
 	}
 	if detachCmd == nil {
 		t.Fatal("expected quit cmd on single-session detach")
@@ -282,8 +285,8 @@ func TestSingleSessionModeBehavior(t *testing.T) {
 	// Missing session on startup in single-session mode sets exit error instead of pickerOverlay.
 	a2 := newApp(a.api, Options{SessionQuery: "ses_missing", SingleSession: true})
 	_, missCmd := a2.Update(sessionsMsg{sessions: a.sessions})
-	if a2.ov != nil {
-		t.Fatalf("expected no pickerOverlay when single-session target missing, got %T", a2.ov)
+	if a2.topModal() != nil {
+		t.Fatalf("expected no pickerOverlay when single-session target missing, got %T", a2.topModal())
 	}
 	if a2.exit == nil || missCmd == nil {
 		t.Fatalf("expected exit error and quit cmd, exit=%v", a2.exit)
@@ -336,7 +339,7 @@ func TestWindowSizeReflowsFlushedScrollback(t *testing.T) {
 	a.sb = newScrollbackState()
 
 	// Flush at narrow 80-col width -> transcriptWidth = 78.
-	if cmd := a.flushCommitted(); cmd == nil {
+	if cmd := a.reconcileScrollback(); cmd == nil {
 		t.Fatal("expected initial flush cmd")
 	}
 	if a.sb.flushedWidth != 78 {
@@ -368,9 +371,9 @@ func TestWindowSizeReflowsFlushedScrollback(t *testing.T) {
 	}
 
 	// Completing scrollback clear immediately re-flushes at 198 cols (200 - 2).
-	_, reflushedCmd := a.Update(scrollbackClearedMsg{id: a.conv.id, gen: a.sb.gen})
+	_, reflushedCmd := a.Update(sbSettleMsg{gen: a.sb.gen})
 	if reflushedCmd == nil {
-		t.Fatal("expected re-flush cmd after scrollbackClearedMsg")
+		t.Fatal("expected re-flush cmd after sbSettleMsg")
 	}
 	if a.sb.flushedWidth != 198 {
 		t.Fatalf("reflushedWidth = %d, want 198", a.sb.flushedWidth)

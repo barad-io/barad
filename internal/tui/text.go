@@ -1,17 +1,15 @@
 package tui
 
 import (
-	"fmt"
 	"image/color"
-	"net/url"
-	"os/exec"
 	"regexp"
-	"runtime"
 	"strings"
 	"unicode/utf8"
 
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
+
+	"github.com/barad-io/barad/internal/sessionutil"
 )
 
 // Seg is a run of text in one style. PreStyled is set only by trusted internal
@@ -31,78 +29,14 @@ func S(text string, style lipgloss.Style) Seg { return Seg{Text: text, Style: st
 // PS wraps text already painted by a trusted internal renderer.
 func PS(text string) Seg { return Seg{Text: text, PreStyled: true} }
 
-var utf8C1Replacer = strings.NewReplacer(
-	"\u009b", "\x1b[", // CSI
-	"\u009d", "\x1b]", // OSC
-	"\u0090", "\x1bP", // DCS
-	"\u0098", "\x1bX", // SOS
-	"\u009e", "\x1b^", // PM
-	"\u009f", "\x1b_", // APC
-	"\u009c", "\x1b\\", // ST
-)
-
-// SanitizeTerminalText strips ANSI/OSC/DCS escape sequences and C0/C1 control
-// characters (preserving \n and \t) so untrusted remote text can never inject
-// terminal control sequences (OSC 52 clipboard writes, OSC 8 spoofed links,
-// cursor motion, or CR line overwrites) into the user's host terminal.
-func SanitizeTerminalText(s string) string {
-	if s == "" {
-		return ""
-	}
-	hasEsc := false
-	hasUTF8C1 := false
-	clean := true
-	for i := 0; i < len(s); {
-		b := s[i]
-		if b < 0x80 {
-			if b == 0x1b {
-				hasEsc = true
-				clean = false
-			} else if b == '\r' || (b < 0x20 && b != '\n' && b != '\t') || b == 0x7f {
-				clean = false
-			}
-			i++
-			continue
-		}
-		r, sz := utf8.DecodeRuneInString(s[i:])
-		if r == utf8.RuneError && sz == 1 {
-			if b >= 0x80 && b <= 0x9f {
-				hasEsc = true
-				clean = false
-			}
-		} else if r >= 0x80 && r <= 0x9f {
-			hasUTF8C1 = true
-			hasEsc = true
-			clean = false
-		}
-		i += sz
-	}
-	if clean {
-		return s
-	}
-	if hasUTF8C1 {
-		s = utf8C1Replacer.Replace(s)
-	}
-	if hasEsc {
-		s = ansi.Strip(s)
-	}
-	var b strings.Builder
-	b.Grow(len(s))
-	for _, r := range s {
-		if r == '\r' || (r < 0x20 && r != '\n' && r != '\t') || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
-			continue
-		}
-		b.WriteRune(r)
-	}
-	return b.String()
-}
-
 func (s Seg) safeText() string {
 	if s.PreStyled {
 		return s.Text
 	}
-	return SanitizeTerminalText(s.Text)
+	return sessionutil.SanitizeText(s.Text)
 }
+
+var singleLineReplacer = strings.NewReplacer("\n", " ", "\t", " ")
 
 func (l Line) Width() int {
 	w := 0
@@ -112,13 +46,17 @@ func (l Line) Width() int {
 	return w
 }
 
-// Paint renders a line on bg (nil keeps the terminal's native background),
-// padded or cut to width when width > 0.
+// Paint renders a single terminal row on bg (nil keeps the terminal's native
+// background), padded or cut to width when width > 0. Any stray newlines or
+// tabs in non-PreStyled segments are flattened so one Line never spills rows.
 func (l Line) Paint(bg color.Color, width int) string {
 	var b strings.Builder
 	used := 0
 	for _, s := range l {
 		text := s.safeText()
+		if !s.PreStyled && strings.ContainsAny(text, "\n\t") {
+			text = singleLineReplacer.Replace(text)
+		}
 		if width > 0 {
 			room := width - used
 			if room <= 0 {
@@ -330,33 +268,10 @@ func highlightLine(l Line, bg color.Color, w int) Line {
 
 // linked attaches an OSC 8 hyperlink when address is a safe web or mailto URL.
 func linked(st lipgloss.Style, address string) lipgloss.Style {
-	if !openable(address) {
+	if !sessionutil.Openable(address) {
 		return st
 	}
 	return st.Hyperlink(address)
-}
-
-func openable(address string) bool {
-	if address == "" || !utf8.ValidString(address) {
-		return false
-	}
-	for _, r := range address {
-		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
-			return false
-		}
-	}
-	u, err := url.Parse(address)
-	if err != nil {
-		return false
-	}
-	switch u.Scheme {
-	case "https", "http":
-		return u.Host != ""
-	case "mailto":
-		return u.Opaque != ""
-	default:
-		return false
-	}
 }
 
 var bareURL = regexp.MustCompile(`https?://[^\s<>"'` + "`" + `]+[^\s<>"'.,;:!?)\]}` + "`" + `]`)
@@ -370,18 +285,4 @@ func linkify(text string, st lipgloss.Style) []Seg {
 		last = m[1]
 	}
 	return append(out, S(text[last:], st))
-}
-
-// OpenURL hands a safe URL to the system's browser. Tests replace it.
-var OpenURL = func(address string) error {
-	if !openable(address) {
-		return fmt.Errorf("refusing to open unsupported URL %q", address)
-	}
-	switch runtime.GOOS {
-	case "darwin":
-		return exec.Command("open", address).Start()
-	case "windows":
-		return exec.Command("rundll32", "url.dll,FileProtocolHandler", address).Start()
-	}
-	return exec.Command("xdg-open", address).Start()
 }

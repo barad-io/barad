@@ -11,10 +11,8 @@ import (
 )
 
 // transcriptPager is an on-demand full-height transcript reader entered via PgUp
-// when attached to a session. It temporarily switches Bubble Tea v2 to the
-// alternate screen (preserving primary scrollback and composer draft untouched)
-// and exits cleanly back to the primary-buffer inline viewport on Esc, q, or
-// pressing PgDn at the bottom.
+// when attached to a session. It implements overlay on app.modals so alt-screen
+// transitions, primary scrollback preservation, and composer drafts share one path.
 type transcriptPager struct {
 	scroll int
 
@@ -28,6 +26,8 @@ type transcriptPager struct {
 	cacheFrame   int
 	cacheTheme   string
 }
+
+func (p *transcriptPager) Animating(*app) bool { return false }
 
 func (p *transcriptPager) bodyHeight(termH int) int {
 	return max(4, termH-2)
@@ -91,25 +91,19 @@ func (a *app) openTranscriptPager() tea.Cmd {
 	pageStep := max(1, bodyH-2)
 	if maxScroll > 0 {
 		p.scroll = max(0, maxScroll-pageStep)
-	} else {
-		p.scroll = 0
 	}
-	a.transcript = p
+	a.openModal(p)
 	if maxScroll == 0 && a.conv.hasOlder && !a.conv.loadingOlder {
 		return a.loadOlder()
 	}
 	return nil
 }
 
-func (a *app) exitTranscriptPager() tea.Cmd {
-	if a.transcript == nil {
+func (p *transcriptPager) Update(a *app, msg tea.Msg) tea.Cmd {
+	k, ok := msg.(tea.KeyPressMsg)
+	if !ok {
 		return nil
 	}
-	a.transcript = nil
-	return nil
-}
-
-func (p *transcriptPager) Key(a *app, k tea.KeyPressMsg) tea.Cmd {
 	lines := p.lines(a)
 	bodyH := p.bodyHeight(a.h)
 	maxScroll := max(0, len(lines)-bodyH)
@@ -121,7 +115,7 @@ func (p *transcriptPager) Key(a *app, k tea.KeyPressMsg) tea.Cmd {
 
 	switch k.String() {
 	case "esc", "q":
-		return a.exitTranscriptPager()
+		a.popModal()
 	case "pgup", "b":
 		if p.scroll == 0 && a.conv != nil && a.conv.hasOlder && !a.conv.loadingOlder {
 			return a.loadOlder()
@@ -134,7 +128,8 @@ func (p *transcriptPager) Key(a *app, k tea.KeyPressMsg) tea.Cmd {
 		p.scroll = max(0, p.scroll-halfStep)
 	case "pgdown", "pgdn":
 		if p.scroll >= maxScroll {
-			return a.exitTranscriptPager()
+			a.popModal()
+			return nil
 		}
 		p.scroll = min(maxScroll, p.scroll+pageStep)
 	case "f", "space", " ":
@@ -170,8 +165,12 @@ func (p *transcriptPager) Key(a *app, k tea.KeyPressMsg) tea.Cmd {
 	return nil
 }
 
-func (p *transcriptPager) View(a *app, w, h int) string {
+func (p *transcriptPager) View(a *app, w, h int) []string {
+	if a.conv == nil {
+		return nil
+	}
 	w = max(w, 32)
+	h = max(h, 8)
 	bodyH := p.bodyHeight(h)
 	lines := p.lines(a)
 	maxScroll := max(0, len(lines)-bodyH)
@@ -201,9 +200,7 @@ func (p *transcriptPager) View(a *app, w, h int) string {
 	prefixW := ansi.StringWidth("── " + mark + " ")
 	titleBudget := max(8, maxLeft-prefixW)
 	titleStr := sessionTitle(s)
-	if ansi.StringWidth(titleStr)+ansi.StringWidth(meta) <= titleBudget {
-		// Both fit cleanly.
-	} else {
+	if ansi.StringWidth(titleStr)+ansi.StringWidth(meta) > titleBudget {
 		meta = ""
 		titleStr = ansi.Truncate(titleStr, titleBudget, "…")
 	}
@@ -251,5 +248,5 @@ func (p *transcriptPager) View(a *app, w, h int) string {
 	right := Line{S(ansi.Truncate(hint, avail, "…"), SFaint)}
 	out = append(out, spread(left, right, w).Paint(nil, 0))
 
-	return strings.Join(out, "\n")
+	return out
 }

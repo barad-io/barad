@@ -16,7 +16,6 @@ import (
 
 	"github.com/barad-io/barad/internal/sessionutil"
 	"github.com/barad-io/barad/internal/shell"
-	"github.com/barad-io/barad/internal/tui"
 	"github.com/barad-io/barad/internal/tunnel"
 	"github.com/barad-io/barad/wire"
 )
@@ -25,8 +24,9 @@ import (
 // web app's Terminal and Files tabs give them.
 
 var shellCommand = command{
-	usage: "shell SESSION [-- CMD...]",
-	about: "open a login shell in a session's workspace, or run CMD non-interactively (waking if asleep)",
+	usage:  "shell SESSION [-- CMD...]",
+	about:  "open a login shell in a session's workspace, or run CMD non-interactively (waking if asleep)",
+	rawOut: true,
 	run: func(c *call) error {
 		s, err := c.sessionArg(true)
 		if err != nil {
@@ -104,7 +104,7 @@ var tunnelCommand = command{
 				if !c.asJSON {
 					msg := err.Error()
 					if term.IsTerminal(int(os.Stderr.Fd())) {
-						msg = tui.SanitizeTerminalText(msg)
+						msg = sessionutil.SanitizeText(msg)
 					}
 					fmt.Fprintf(os.Stderr, "tunnel :%d: %s\n", port, msg)
 				}
@@ -132,7 +132,7 @@ var tunnelCommand = command{
 			if label == "" {
 				label = s.SessionID
 			}
-			fmt.Fprintf(c.out, "Tunneling %s:\n", c.safeOut(label))
+			fmt.Fprintf(c.out, "Tunneling %s:\n", label)
 			for _, f := range forwards {
 				fmt.Fprintf(c.out, "  %s -> vm:%d\n", f.LocalAddr(), f.RemotePort)
 			}
@@ -148,8 +148,9 @@ var tunnelCommand = command{
 }
 
 var loginAgentCommand = command{
-	usage: "login-agent SESSION",
-	about: "sign in to a session's native coding agent harness inside its workspace terminal",
+	usage:  "login-agent SESSION",
+	about:  "sign in to a session's native coding agent harness inside its workspace terminal",
+	rawOut: true,
 	run: func(c *call) error {
 		s, err := c.sessionArg(true)
 		if err != nil {
@@ -247,8 +248,9 @@ var filesList = command{
 }
 
 var filesCat = command{
-	usage: "files cat SESSION PATH",
-	about: "print a file in a session's workspace",
+	usage:  "files cat SESSION PATH",
+	about:  "print a file in a session's workspace",
+	rawOut: true,
 	run: func(c *call) error {
 		s, err := c.awake()
 		if err != nil {
